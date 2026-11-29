@@ -5,6 +5,7 @@ Watch GitHub activity in a narrow terminal pane.
 [![CI](https://github.com/juan294/gh-glance/actions/workflows/ci.yml/badge.svg?branch=develop&event=push)](https://github.com/juan294/gh-glance/actions/workflows/ci.yml?query=branch%3Adevelop+event%3Apush)
 [![npm version](https://img.shields.io/npm/v/gh-glance)](https://www.npmjs.com/package/gh-glance)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![CodeQL](https://github.com/juan294/gh-glance/actions/workflows/codeql.yml/badge.svg?branch=develop)](https://github.com/juan294/gh-glance/actions/workflows/codeql.yml)
 
 Keep Actions, issues, pull requests, and available security alerts beside your editor. The dashboard picks up the GitHub repository from the current directory and uses the account already selected in the GitHub CLI.
 
