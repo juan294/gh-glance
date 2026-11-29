@@ -2034,7 +2034,8 @@ test("a GraphQL-only minute claim does not poll an exhausted core observer", (t)
 
 test("the shared probe wrapper publishes once and failed probes pause only background work", async (t) => {
   const { scope } = sandbox(t);
-  const leaseId = randomUUID();
+  // This lease has a future core phase when the probe fails at NOW + 1.
+  const leaseId = "00000000-0000-4000-8000-000000000001";
   registerLease(scope, lease(leaseId));
   let reads = 0;
   const refreshed = await refreshSharedBudget(scope, leaseId, null, {
@@ -2073,6 +2074,11 @@ test("the shared probe wrapper publishes once and failed probes pause only backg
     costs: { core: 0, graphql: 2 },
   }));
   assert.equal(active.value.status, "scheduled");
+
+  const dueAt = coreBackground.value.notBefore;
+  const coreDue = readIntentDecision(scope, coreBackground.value.intentId, dueAt);
+  assert.equal(coreDue.value.status, "scheduled");
+  assert.equal(coreDue.value.notBefore, dueAt);
 
   const malformedBox = sandbox(t, { authIdentity: "auth-malformed" });
   const malformedLeaseId = randomUUID();
