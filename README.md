@@ -8,7 +8,7 @@ Watch GitHub activity in a narrow terminal pane.
 
 Keep Actions, issues, pull requests, and available security alerts beside your editor. The dashboard picks up the GitHub repository from the current directory and uses the account already selected in the GitHub CLI.
 
-<a href="https://chapa.thecreativetoken.com/u/juan294"><img src="https://chapa.thecreativetoken.com/u/juan294/badge.svg" alt="Juan González’s Chapa impact badge" width="360" /></a>
+<a href="https://chapa.thecreativetoken.com/u/juan294"><img src="https://chapa.thecreativetoken.com/u/juan294/badge.svg" alt="Juan González’s Chapa impact badge" width="100%" /></a>
 
 ## Get started
 
