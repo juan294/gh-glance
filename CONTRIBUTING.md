@@ -316,7 +316,7 @@ refactor: extract the row-height calculation
 - Keep the npm package CLI-only. Do not expose the internal named test seams
   through `exports`; use direct source imports from this repository in tests.
 - Run `npm run lint` and `npm test` before submitting a PR.
-- The sample output block in `README.md` is generated from the real candidate
+- The sample output block in `docs/user-manual.md` is generated from the real candidate
   under the deterministic PTY fixture. If you change a column, a limit, or the
   status bar, regenerate it rather than editing it by hand -- it drifted out of
   date once already. Run

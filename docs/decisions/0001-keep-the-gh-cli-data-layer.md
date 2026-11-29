@@ -161,5 +161,5 @@ storage GET. Optional TypeSafe interpretation is another explicit network path,
 enabled only with `--jev`, an API key and scoped consent. Its observations and
 badges are not acquisition authority and do not change GitHub facts or exact
 attention membership/order. These bounded paths do not replace the ordinary
-`gh` data layer. See [selected CI evidence](../../README.md#selected-ci-evidence)
+`gh` data layer. See [selected CI evidence](../user-manual.md#selected-ci-evidence)
 and the [security model](../../SECURITY.md#security-model).
