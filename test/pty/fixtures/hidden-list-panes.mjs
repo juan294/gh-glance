@@ -27,10 +27,11 @@ export function hiddenListFixture(t, overrides = {}) {
   const gate = join(root, "quit");
   const panes = [];
   const env = { GH_GLANCE_FIXTURE_STATE: path, GH_GLANCE_ATTENTION_FILE: source, GH_CONFIG_DIR: root };
-  function start(name, { repo = "acme/widget", tab = "actions", refresh = 2, background = "all", changeAt = 0, live = false, extraEnv = {} } = {}) {
+  function start(name, { repo = "acme/widget", tab = "actions", refresh = 2, background = "all", changeAt = 0, live = false, extraEnv = {}, settle = 215 } = {}) {
     const mutate = changeAt ? `sleep ${changeAt}; cp '${updated}' '${source}.next' && mv '${source}.next' '${source}'; ` : "";
-    const pane = captureAsync({ cols: 120, rows: 22, signal: "none", settle: 215, configHome: root,
-      args: `--repo ${repo} --tab ${tab} --refresh ${refresh} --background ${background}`,
+    const mode = background === null ? "" : ` --background ${background}`;
+    const pane = captureAsync({ cols: 120, rows: 22, signal: "none", settle, configHome: root,
+      args: `--repo ${repo} --tab ${tab} --refresh ${refresh}${mode}`,
       stdin: `printf '%s' "$GH_GLANCE_CAPTURE_OUT" > '${join(root, name)}.screen'; ` + mutate +
         `while [ ! -f '${gate}' ]; do sleep .2; done; printf q`,
       env: { ...env, GH_GLANCE_FIXTURE_PANE: name, GH_GLANCE_CAPTURE_LIVE_FLUSH: live ? "1" : "0", ...extraEnv } });
@@ -42,8 +43,8 @@ export function hiddenListFixture(t, overrides = {}) {
     return Promise.all(panes);
   }
   t.after(async () => { try { await stop(); } finally { rmSync(root, { recursive: true, force: true }); } });
-  function events() {
-    return JSON.parse(readFileSync(path, "utf8")).events.filter(e => e.type === "start");
+  function events(type = "start") {
+    return JSON.parse(readFileSync(path, "utf8")).events.filter(event => event.type === type);
   }
   function reads(operation, pane) {
     return events().filter(e => e.graphqlOperation === operation && (!pane || e.pane === pane));

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- All four data tabs now refresh by default. Standalone panes sharing the same GitHub access check up to 32 repositories for Issues and Pull request changes every 30 seconds when quota permits. At the default refresh floor, budget up to 120 one-point change checks per hour, plus four row fetches per quiet hidden list or up to 30 per continuously changing hidden list. Hidden Actions and Security now make more conditional REST requests. Use `--background on-demand` to keep the previous behavior. After upgrading, restart every pane together. The new build migrates the shared quota ledger to protocol 9, and older builds refuse that ledger.
+
 ## [0.21.0] - 2026-11-28
 
 ### Added

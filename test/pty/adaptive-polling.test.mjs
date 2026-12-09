@@ -342,19 +342,20 @@ test("PAGE-01 a list nobody scrolls never asks for a second page", (t) => {
 });
 
 
-test("default on-demand tabs stop after opening and refresh again with r", (t) => {
+test("HL-11 on-demand tabs stop after opening and refresh again with r", (t) => {
   const box = fixture(t, { apiEntities: { [RUNS_PATH]: { sequence: [{ etag: '"running"',
     body: readFileSync(join(HERE, "fixtures", "actions-runs-running.json"), "utf8") }] } } });
   const result = capture({
     cols: 110, rows: 24, signal: "none", settle: 65,
     stdin: waitForActionsRuns(3) + "printf 2; " + waitForIssuePages(1) +
       "sleep 12; printf r; " + waitForIssuePages(2) + "sleep 4; printf q",
-    args: "--repo acme/widget --refresh 2", configHome: box.root,
+    args: "--repo acme/widget --refresh 2 --background on-demand", configHome: box.root,
     env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1", GH_GLANCE_FIXTURE_STATE: box.statePath },
   });
   const state = box.read();
   const issues = graphqlEvents(state, "issues.page");
   assert.equal(issues.length, 2, "secondary data must only load on opening and explicit refresh");
+  assert.equal(graphqlEvents(state, "lists.keys").length, 0, "on-demand must not read shared keys");
   assert.ok(issues[1].at - issues[0].at >= 11_000, "secondary tab polled before the key press");
   assert.ok(pathEvents(state, RUNS_PATH).length >= 3, "active Actions must keep updating");
   assert.equal(graphqlEvents(state, "pulls.page").length, 0, "unopened PRs must not fetch");
@@ -376,7 +377,7 @@ test("cached secondary age advances while no new observation is requested", (t) 
     cols: 110, rows: 24, signal: "none", settle: 25,
     stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Cached") { ok=1 }') +
       "sleep 5; printf q",
-    args: "--repo acme/widget --refresh 2 --tab issues", configHome: box.root,
+    args: "--repo acme/widget --refresh 2 --tab issues --background on-demand", configHome: box.root,
     env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1", GH_GLANCE_FIXTURE_STATE: box.statePath },
   });
   const frame = result.finalFrame.lines.join("\n");

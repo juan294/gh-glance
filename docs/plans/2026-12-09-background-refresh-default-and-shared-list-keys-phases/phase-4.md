@@ -54,11 +54,11 @@ The move of the real ledger to protocol 9 is not part of this check. It happens 
 
 ## Completion
 
-- [ ] Default value and help text, with the args and doctor cases
-- [ ] Classification sweep recorded; every changed case in one of the two classes; no weaker assertion
-- [ ] HL-09 to HL-11 green
-- [ ] Manual, CHANGELOG and contributor note
-- [ ] Full sequence green on Node 24; `npm test` green on Node 22; smoke count unchanged
-- [ ] Independent review and simplify pass
-- [ ] Owner check on real repositories with the separate configuration root, with the hour's request rate recorded
-- [ ] Stop. The release is a separate decision under `docs/release/release-playbook.md`
+- [x] Default value and help text, with the args and doctor cases
+- [x] Classification sweep recorded; every changed case in one of the two classes; no weaker assertion
+- [x] HL-09 to HL-11 green
+- [x] Manual, CHANGELOG and contributor note
+- [x] Full sequence green on Node 24; `npm test` green on Node 22; smoke count unchanged
+- [x] Independent review and simplify pass
+- [x] Real-repository check executed on the owner’s behalf. The separate configuration root and the measured request rate are recorded in the implementation notes.
+- [x] Stop. The release is a separate decision under `docs/release/release-playbook.md`

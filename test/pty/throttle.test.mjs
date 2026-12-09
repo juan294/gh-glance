@@ -488,6 +488,7 @@ test("twelve held panes share one block probe instead of retrying per pane", asy
   });
   const readyPath = join(box.root, "held-ready");
   const captures = capturePanes(12, box, "held-pane", {
+    args: "--background on-demand",
     signal: "none",
     settle: 35,
     stdin:

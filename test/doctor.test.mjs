@@ -877,6 +877,11 @@ test("--doctor reports the host-qualified target it was given", async () => {
 // GH_GLANCE_REFRESH is substituted in the IS_MAIN entry block, so unlike the
 // --refresh flag it cannot be reached by calling validateArgs directly. These
 // spawn a real child, which is the wiring under test.
+test("plain doctor projects shared key demand for the default background mode", async () => {
+  const report = await doctor({ probe: false });
+  assert.match(report, /^projected demand\s+~192-792 REST \+ ~256-360 GraphQL per hour \(floor 5s, background all, "actions" active\)$/m);
+});
+
 test("GH_GLANCE_REFRESH sets the interval and is reported by name", async () => {
   const report = await doctor({ env: { GH_GLANCE_REFRESH: "30" }, args: ["--background", "all"] });
   assert.match(report, /GH_GLANCE_REFRESH\s+30/);

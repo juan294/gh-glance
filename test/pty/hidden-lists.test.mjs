@@ -3,10 +3,11 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { assertKeyCadence, hiddenListFixture, until } from "./fixtures/hidden-list-panes.mjs";
 
-for (const [id, description, peers] of [
+for (const [id, description, peers, background = "all"] of [
   ["HL-01", "one pane refreshes changed hidden Issues", []],
   ["HL-02", "two repositories share key reads and only the changed list fetches", ["acme/other"]],
   ["HL-03", "two panes share one changed row acquisition and display its count", ["acme/widget"]],
+  ["HL-09", "the default pane refreshes changed hidden Issues", [], null],
 ]) {
   test(`${id} ${description}`, async (t) => {
     const alternateEpochs = peers.includes("acme/other");
@@ -14,7 +15,7 @@ for (const [id, description, peers] of [
       { offsetMs: 75_000, graphql: { resetOffsetMs: 580_000 } },
       { offsetMs: 150_000, graphql: { resetOffsetMs: 600_000 } },
     ] } : {});
-    box.start("widget", { changeAt: 35 });
+    box.start("widget", { changeAt: 35, background });
     for (const repo of peers) box.start("peer", { repo });
     await until(() => box.reads("lists.keys").length, 15_000, "no initial shared key read");
     const distinct = new Set(["acme/widget", ...peers]).size;

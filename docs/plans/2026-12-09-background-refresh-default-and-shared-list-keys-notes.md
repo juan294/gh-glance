@@ -61,3 +61,54 @@ The revised tests classify actual Issues, PR, Actions and Security requests by o
 All five adjusted governor cases passed together in 280 seconds. The orphan case passed in 145 seconds and crash recovery in 117 seconds. The final gate uses tree `86522231335381e9c11ee57c2ccfb01a4eecc55d`. Its complete results are recorded in `phase3-r2`, with the focused check in `phase3-governor-r2.log`.
 
 Phase 3 passed lint, syntax, both 1,182-case unit suites and all 19 efficiency cases. The full terminal run passed 290 cases, with one optional historical reproduction skipped, in 3,651 seconds. The four healthy-list cases took 488 seconds. The five recovery and cancellation cases took 374 seconds. The two files stay below the per-file timeout. The owner was sent the real before-switch and after-switch frames. Phase 4 can change the default.
+
+## Phase 4
+
+The phase starts from `9e99e30`. A private executable assertion failed first on the previous default. With the new default and help text, the same assertion passed for implicit all, explicit on-demand, and the help output. The code under classification is Git blob `b44699f94e68c67e772e7d3c9aa5470cc5c94159` for `index.mjs`. All tracked tests exactly matched the phase 3 commit when the complete unit and PTY classification sweep started. Logs are in `phase4-classify`. The user manual, contributing note and Unreleased changelog entry were updated. The published `v0.21.0` tag already contains its own release section below Unreleased.
+
+The coordinator captured all 14 original dashboard frames, then checked process identities against the earlier inventory. Thirteen repositories and one setup pane were present. The private watchdog recorded the identities before suspension. The separate configuration root for the candidate hour is in `live-tools/r3dbf8c12`. All candidate dashboards started without a background option, using the existing working directories. Product SHA-256 `d015b2b7c8c2e9278d4e0b2229dc2bca17777f594edc918e284b578daa1f8de9` identifies this run.
+
+The issue-check pane showed one open issue after its opening snapshot and remained on Actions. Once the hidden list was eligible, the coordinator closed issue 198. Its tab count dropped to zero within 14 seconds of the close command returning. After switching tabs, the first captured frame at 56 ms showed “No open issues”. The coordinator returned the pane to Actions. Doctor reported healthy shared keys, 52 of 128 slots, and a projected 256 to 360 reserved GraphQL points per hour for its displayed scope and mode. The controlled issue is closed. Phase 3 used the opening change and phase 4 used the closing change.
+
+### Live fleet hour
+
+The measured window ran from 15:41 to 16:41 Madrid time on 2026-12-09 (3,600.096 seconds). The 14 panes covered 13 repositories and one setup screen. The development dashboards made 2,822 HTTP requests. The historical 0.21.0 baseline was 1,720 requests per hour over 26 hours with 15 panes. The difference is 1,102 requests per hour (64.1%); the two samples have different pane counts and observation durations.
+
+| GraphQL operation | Requests | Measured points |
+| --- | ---: | ---: |
+| Shared list keys | 112 | 112 |
+| Issues rows | 53 | 53 |
+| Pull request rows | 55 | 55 |
+| Quota observer | 60 | 60 |
+| Total | 280 | 280 |
+
+Shared keys and rows used 220 points. The plan’s corresponding ceilings for 13 repositories are 224 in a quiet hour and 900 with continuous changes. The observer accounts for the remaining 60 points. The lowest balance reported by a list response was 4,048 points against a 1,000-point reserve. There were 2,542 REST requests. Every in-window request had a status and every GraphQL request had a measured cost. One pane request fell outside the window. No capture showed a new pause or tab error against the baseline. The setup pane stayed in setup. The private evidence includes the request trace, parsed aggregate, screen samples and fingerprints.
+
+The watchdog resumed the same 14 process identities that it paused. Both controllers exited cleanly. The installed coordination files matched their original fingerprints before resumption, including the protocol 8 ledger. All 14 original terminal panes were available for capture after resumption.
+
+### Classification of unchanged tests
+
+The sweep used Node 24.23.0. The complete unit suite took 190 seconds and the complete terminal suite took 3,737 seconds. Both commands exited 1. Two unit tests and eight terminal tests failed. No tracked tests changed before the sweep finished. The terminal suite passed its other 282 cases and skipped its optional historical reproduction. Each failing assertion was assigned as follows.
+
+| Case | Classification | Change |
+| --- | --- | --- |
+| Help describes refresh as a shared-governor floor | Follows the default | Expect all as the default. Keep the floor and shared-grant checks. |
+| Projected hourly demand is a policy-derived range | Follows the default | Use the standalone-all range for the no-flag case and retain explicit on-demand comparisons. |
+| On-demand tabs stop after opening and refresh again with r | Keeps on-demand | Pass `--background on-demand`. Keep the request counts and verify zero shared key reads. |
+| Cached secondary age advances while no new observation is requested | Keeps on-demand | Pass `--background on-demand`. Keep the existing smoke case and its age assertions. |
+| COL on-demand, real collector refreshes secondary data exactly on request | Keeps on-demand | Pass `--background on-demand` to the client. Keep its exact refresh count and cached/shared display assertions. |
+| TF-18 connected terminal focus-in sends no collector refresh | Keeps on-demand | Pass `--background on-demand`. Preserve the cached view, one Issues read and zero client GitHub calls. |
+| P1-F09 future source clock renders Cached without a fabricated footer age | Keeps on-demand | Pass `--background on-demand` in the shared arguments for warm and restarted panes. Keep the source-clock checks. |
+| TF-10/11/12 focus-in checks a stale selected tab once and only when stale | Keeps on-demand | Pass `--background on-demand`. Retain the one-shot secondary observation and focus timing assertions. |
+| TF-13/16 quiet Actions focus-in is a free conditional check | Keeps on-demand | Pass `--background on-demand`. Keep the four Actions checks and the absence of hidden-page requests. |
+| Twelve held panes share one block probe | Keeps on-demand | Pass `--background on-demand`. The held Actions panes still must make zero data requests and show the shared reset. |
+
+The reviewed product uses Git blob `bd082376706765a9aa670ed8f06cbe80647552ca`. Its difference from the live hour is help text that identifies the four data tabs and distinguishes timed polling from change-triggered checks. The no-flag connected test verifies the collector’s background demand, and the explicit-off test verifies its absence. The old runtime failed all three new no-flag witnesses. On Node 24 the final focused checks passed 216 unit and 11 terminal cases. The new Security test observed the three opening slots and then three conditional 304 responses on the five-minute cadence with zero core units. Review and simplification findings are closed. The complete final gate uses tree `6ce37d48f25c06483275349b42b7e6dbc03f7609` before handoff documentation. Checks and versions are retained in `phase4-final/results.json`.
+
+The first final terminal run had one failure in 4,159 seconds. TF-01/02/03 passed during classification, but an independent scheduled `lists.keys` read landed inside its 400 ms focus-report comparison on the final run. The trace showed the Actions selection and visible view stayed intact. The test’s strict global zero-call assertion needs explicit on-demand mode. TF-17 uses the same global assertion while Notifications is open, so it now selects that mode as well. Neither assertion was weakened. TF-14 and TF-15 count only Issues requests and needed no change. The independent reviewer approved both repairs. The initial final gate also passed all seven smoke cases.
+
+Only those two terminal test arguments changed after tree `6ce37d48f25c06483275349b42b7e6dbc03f7609`. On corrected tree `f9b292f2a72def10737b51bcaba106694e5632bb`, the coordinator reran the focus cases, lint, the entire terminal suite and smoke. The product, unit selection, compatibility script and efficiency inputs retained their results from the initial final gate.
+
+Phase 4 passed all required checks. Node 22.22.2 and Node 24.23.0 each passed 1,184 unit tests. Compatibility, lint, syntax and all 19 efficiency cases passed. The final complete terminal suite passed 292 cases in 4,214 seconds. It skipped one optional installed-0.15.2 reproduction. All seven smoke cases passed in 45 seconds. The final suite took 563 seconds longer than the phase 3 run of 3,651 seconds. The added coverage includes a real five-minute Security revalidation and the no-flag hidden Issues refresh. The optional historical skip is the same one recorded in previous phases.
+
+The deliverable is local integration into `develop`. During verification, the remote-tracking branch acquired the independent CI pin `9313991`. The implementation is based on the owner’s local integration branch. The installed dashboards have resumed and the controlled test issue is closed. Retain the private evidence directory for this acceptance record. It contains request summaries, terminal frames and the original untracked plan files. The task worktree, its dependency symlink, and its temporary branch can be removed after verifying the local fast-forward.

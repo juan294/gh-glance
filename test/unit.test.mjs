@@ -2746,14 +2746,16 @@ test("projected hourly demand is a policy-derived range, not one fixed figure", 
       graphql: { min: 120, max: 120 },
     });
   }
-  // The default budgets automatic active Actions only. Secondary observations
-  // are requested by the user and do not contribute a recurring hourly cost.
-  assert.deepEqual(projectedHourlyCost("actions"), {
+  for (const key of ["actions", "issues", "prs", "security"]) {
+    assert.deepEqual(projectedHourlyCost(key), projectedHourlyCost(key, { background: "all" }));
+  }
+  // On-demand budgets automatic active Actions only.
+  assert.deepEqual(projectedHourlyCost("actions", { background: "on-demand" }), {
     rest: { min: 120, max: 720 },
     graphql: { min: 0, max: 0 },
   });
   for (const key of ["issues", "prs", "security"]) {
-    assert.deepEqual(projectedHourlyCost(key), {
+    assert.deepEqual(projectedHourlyCost(key, { background: "on-demand" }), {
       rest: { min: 0, max: 0 },
       graphql: { min: 0, max: 0 },
     });

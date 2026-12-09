@@ -261,7 +261,7 @@ for (const [name, selector, message, expected, forbidden] of [
 test("P1-F09: a future source clock renders Cached without a fabricated footer age", (t) => {
   const box = fixture(t);
   const options = { cols: 100, rows: 24, signal: "none", settle: 30,
-    args: "--repo acme/widget --tab security", configHome: box.root,
+    args: "--repo acme/widget --tab security --background on-demand", configHome: box.root,
     env: { GH_GLANCE_FIXTURE_STATE: box.statePath, GH_GLANCE_CAPTURE_LIVE_FLUSH: "1", NO_COLOR: "1" } };
   const warm = capture({ ...options, stdin: waitFor("Cached") +
     waitForAwk('"$XDG_CONFIG_HOME/gh-glance/dashboard-cache.json"', '/"security"/ { ok=1 }', 180) + "printf q" });

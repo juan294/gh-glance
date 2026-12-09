@@ -97,7 +97,7 @@ test("TF-01/02/03 focus reports change nothing in any view, never quit, and are 
   // before flushing it as a bare Escape. The split below stays well inside it.
   const result = capture({
     ...dimensions, signal: "none", settle: 60, configHome: box.root,
-    args: "--repo acme/widget --refresh 300",
+    args: "--repo acme/widget --refresh 300 --background on-demand",
     env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1", GH_GLANCE_FIXTURE_STATE: box.statePath },
     stdin: driver(box.root, `
 const tabBar = () => frame().find((line) => line.includes("1:Actions")) ?? "";
@@ -199,7 +199,7 @@ test("TF-10/11/12 focus-in checks a stale selected tab once, in place, and only 
   const dimensions = { cols: 110, rows: 24 };
   const result = capture({
     ...dimensions, signal: "none", settle: 75, configHome: box.root,
-    args: "--repo acme/widget --refresh 2",
+    args: "--repo acme/widget --refresh 2 --background on-demand",
     env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1", GH_GLANCE_FIXTURE_STATE: box.statePath },
     stdin: driver(box.root, REQUESTS + `
 await until(() => screen().includes("ci: pin actions"));
@@ -259,7 +259,7 @@ test("TF-13/16 a quiet Actions focus-in is a free conditional check that keeps t
   const dimensions = { cols: 100, rows: 24 };
   const result = capture({
     ...dimensions, signal: "none", settle: 75, configHome: box.root,
-    args: "--repo acme/widget --refresh 2 --tab actions",
+    args: "--repo acme/widget --refresh 2 --tab actions --background on-demand",
     env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1", GH_GLANCE_FIXTURE_STATE: box.statePath },
     stdin: driver(box.root, REQUESTS + `
 // Three observations at the 2 s floor make the tab quiet (two unchanged);
@@ -366,7 +366,7 @@ test("TF-17 focus-in while Notifications is open fetches nothing", (t) => {
   const dimensions = { cols: 110, rows: 24 };
   const result = capture({
     ...dimensions, signal: "none", settle: 45, configHome: box.root,
-    args: "--repo acme/widget --refresh 2",
+    args: "--repo acme/widget --refresh 2 --background on-demand",
     env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1", GH_GLANCE_FIXTURE_STATE: box.statePath },
     stdin: driver(box.root, REQUESTS + `
 await until(() => screen().includes("ci: pin actions"));

@@ -78,8 +78,10 @@ test("COL-03: a real local dashboard renders shared collector data without GitHu
     hold: null, meta: { at: Date.now(), truncated: false }, securityNotes: [],
     securityBlind: false, capabilities: {} };
   const demands = [];
+  const subscriptions = [];
   const runtime = {
-    subscribe({ resource, onSnapshot }) {
+    subscribe({ resource, demand, onSnapshot }) {
+      subscriptions.push({ resource, demand });
       queueMicrotask(() => onSnapshot(snapshot));
       return { updateDemand(demand) { demands.push({ resource, demand }); }, refresh() {}, inspect() {}, close() {} };
     },
@@ -91,16 +93,26 @@ test("COL-03: a real local dashboard renders shared collector data without GitHu
     runtime,
   });
   t.after(() => service.close());
-  const result = await captureAsync({
-    cols: 80, rows: 20, signal: "none", settle: 12, configHome: root,
-    args: "--connect local --repo acme/widget --tab actions --background off",
-    stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Shared") { ok=1 }') + "printf 2; sleep .3; printf q",
-  });
-  assert.ok(result.liveScreen.statusHistory.some((line) => /Shared/.test(line)));
-  assert.ok(result.liveScreen.statusHistory.every((line) => !/Watching.*(?:stale|Disconnected)/i.test(line)));
-  assert.doesNotMatch(result.raw, /API budget paused|budget-reset/);
-  assert.ok(demands.some(({ resource, demand }) => resource === "actions" && demand.active === false));
-  assert.ok(demands.some(({ resource, demand }) => resource === "issues" && demand.active === true));
+  for (const [option, background] of [["--background off", false], ["", true]]) {
+    subscriptions.length = 0;
+    demands.length = 0;
+    const result = await captureAsync({
+      cols: 80, rows: 20, signal: "none", settle: 12, configHome: root,
+      args: `--connect local --repo acme/widget --tab actions ${option}`,
+      stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Shared") { ok=1 }') + "printf 2; sleep .3; printf q",
+    });
+    assert.ok(result.liveScreen.statusHistory.some((line) => /Shared/.test(line)));
+    assert.ok(result.liveScreen.statusHistory.every((line) => !/Watching.*(?:stale|Disconnected)/i.test(line)));
+    assert.doesNotMatch(result.raw, /API budget paused|budget-reset/);
+    assert.deepEqual(subscriptions.map(({ resource }) => resource).sort(), ["actions", "issues", "prs", "security"]);
+    for (const { resource, demand } of subscriptions) {
+      assert.equal(demand.background, background);
+      assert.equal(demand.active, resource === "actions");
+    }
+    assert.ok(demands.every(({ demand }) => demand.background === background));
+    assert.ok(demands.some(({ resource, demand }) => resource === "actions" && demand.active === false));
+    assert.ok(demands.some(({ resource, demand }) => resource === "issues" && demand.active === true));
+  }
 });
 
 test("COL-03: a cold local connection renders Disconnected before any snapshot", async (t) => {
@@ -175,7 +187,7 @@ test("COL on-demand: real collector refreshes secondary data exactly on request"
   assert.match(stderr, /collector listening/);
   const result = await captureAsync({
     cols: 80, rows: 20, signal: "none", settle: 40, configHome: root,
-    args: "--connect local --repo acme/widget --tab issues --refresh 2",
+    args: "--connect local --repo acme/widget --tab issues --refresh 2 --background on-demand",
     env: { PATH: fixturePath, GH_GLANCE_FIXTURE_LOG: clientCalls },
     stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Cached") { ok=1 }', 200) +
       "sleep 6; printf r; sleep 6; printf q",
@@ -219,7 +231,7 @@ test("TF-18 terminal focus-in in connected mode sends no collector refresh", asy
   assert.match(stderr, /collector listening/);
   const result = await captureAsync({
     cols: 80, rows: 20, signal: "none", settle: 45, configHome: root,
-    args: "--connect local --repo acme/widget --tab issues --refresh 2",
+    args: "--connect local --repo acme/widget --tab issues --refresh 2 --background on-demand",
     env: { PATH: fixturePath, GH_GLANCE_FIXTURE_LOG: clientCalls },
     // Past the 15 s minimum age, then long enough for a refresh to reach the server.
     stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Cached") { ok=1 }', 200) +

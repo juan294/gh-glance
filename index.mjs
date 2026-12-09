@@ -231,7 +231,7 @@ const runtime = {
   host: null,
   repoExplicit: false,
   refreshMs: REFRESH_MS,
-  background: "on-demand",
+  background: "all",
   verbose: false,
   connect: null,
   initialTabIndex: 0,
@@ -12837,17 +12837,20 @@ Options:
                            data-residency tenant (e.g. tenant.ghe.com/acme/api)
                            and is unnecessary when running inside a clone of
                            that repository.
-  --refresh <seconds>      Minimum active-tab poll interval (${MIN_REFRESH_SECONDS}-${MAX_REFRESH_SECONDS},
-                           default ${REFRESH_MS / 1000}). A floor, never a ceiling:
+  --refresh <seconds>      Minimum timed poll interval for the active tab
+                           (${MIN_REFRESH_SECONDS}-${MAX_REFRESH_SECONDS} seconds, default ${REFRESH_MS / 1000}). At the default,
                            a quiet tab slows to ${POLL_QUIET_MS.actions / 1000}s (${POLL_QUIET_MS.security / 1000}s for Security),
                            and running Actions are checked every ${POLL_ACTIVE_CI_MS / 1000}s.
                            Safe shared grants may run later.
+                           A shared change check can refresh
+                           selected Issues or Pull requests sooner.
   --tab <name>             Tab to start on: ${TAB_KEYS.join(", ")}.
-  --background <mode>      ${BACKGROUND_MODES.join(" or ")} (default on-demand).
-                           on-demand watches active Actions; other tabs refresh
+  --background <mode>      ${BACKGROUND_MODES.join(" or ")} (default all).
+                           all refreshes every data tab. In standalone mode a
+                           shared check detects changes to Issues and Pull requests.
+                           on-demand watches active Actions. Other tabs refresh
                            when opened or with r, then keep cached results.
-                           all polls every tab; off polls the selected tab.
-                           \`off\` never requests data
+                           off polls the selected tab. It never requests data
                            for a tab you are not looking at; its count stays at
                            the last known value and visibly ages.
                            In standalone mode, when the terminal reports focus,
@@ -12882,11 +12885,12 @@ Run it from inside a locally cloned GitHub repository; the repo is inferred
 from the git remote, the same way \`gh\` does it. Requires the \`gh\` CLI
 (2.20 or newer), authenticated via \`gh auth login\`.
 
-By default, active Actions is considered every ${REFRESH_MS / 1000}s while its
-content is changing, then every ${POLL_QUIET_MS.actions / 1000}s once two checks in a row come back
-unchanged. Secondary tabs check on opening or r and retain cached results.
-With --background all, inactive tabs are considered about every
-${Math.max(REFRESH_MS * BACKGROUND_EVERY, POLL_BACKGROUND_MS.actions) / 1000}s (Security is slower). Quota-consuming
+By default every data tab refreshes. Active Actions checks every ${REFRESH_MS / 1000}s while
+its content changes, then every ${POLL_QUIET_MS.actions / 1000}s after two unchanged checks.
+Standalone panes share one change check for Issues and Pull requests. Hidden
+lists refresh when they change and at least every ${LIST_KEYS_MAX_AGE_MS / 60_000} minutes when quota allows.
+With --background on-demand, secondary tabs check on opening or r and keep
+cached results. With --background off, only the selected tab polls. Quota-consuming
 calls still need a shared, resource-specific grant that preserves a hard reserve.
 Scheduled checks and manual refresh do not bypass that safety check: neither
 refresh key can spend past the reserve.

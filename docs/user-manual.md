@@ -216,9 +216,7 @@ result and its original check time. “Needs an update” describes overdue data
 it does not by itself mean a network request failed. Unknown or future source
 clocks show “Last-check time unavailable”.
 
-With the default on-demand policy, Issues, Pull requests and Security show a
-saved view between checks. Press `r` to check again; opening the tab also follows
-the normal refresh policy. These tabs do not promise continuous polling.
+By default, Issues, Pull requests and Security continue to refresh while you work on another tab. Opening a tab shows its latest saved rows. Press `r` to request a fresh check. With `--background on-demand`, opening a secondary tab or pressing `r` requests an observation.
 
 ### From a clone
 
@@ -427,9 +425,9 @@ pane definition. Flags are there when you want them:
 | Flag | Effect |
 |---|---|
 | `-R`, `--repo [host/]owner/name` | Watch a specific repository instead of the current directory's. Works from anywhere -- you do not need a local clone. The optional host targets a GitHub Enterprise or EMU data-residency tenant, e.g. `tenant.ghe.com/acme/widget`. |
-| `--refresh <seconds>` | Minimum automatic poll interval, 2-3600, default 5. A floor, never a ceiling: a tab whose content is unchanged twice in a row slows to 30 seconds (60 for Security), and Actions with a running or queued job is checked every 5. Safe shared grants can make any check later. |
+| `--refresh <seconds>` | Minimum interval for ordinary timed polls, 2–3600 seconds, default 5. Quiet active tabs slow down after two unchanged checks. A shared change check can refresh the selected Issues or Pull requests tab sooner. The governor may delay a request. |
 | `--tab <name>` | Start on `actions`, `issues`, `prs` or `security`. |
-| `--background <mode>` | `on-demand` (default): active Actions updates automatically; Issues, PRs and Security use cached data and check when opened or refreshed with `r`. Unopened tabs make no data requests. `all` continuously polls active and inactive tabs; `off` continuously polls only the selected tab. In standalone mode, returning to the pane checks the selected tab if its data is at least 15 seconds old, when the terminal reports focus (see [Rate limit](#rate-limit)). |
+| `--background <mode>` | `all` (default) watches the selected tab and the other data tabs. Standalone panes share a change check for Issues and Pull requests. `on-demand` watches active Actions and checks secondary tabs when you open them or press `r`. `off` watches only the selected tab. See [Rate limit](#rate-limit) for focus checks and timing. |
 | `--jev` | Enable optional semantic Focus, CI observations and attention badges in an interactive standalone dashboard. Requires `TYPESAFE_API_KEY` and explicit scoped consent; startup and ordinary refresh send no model requests. |
 | `--jev-max-requests <n>` | Set the per-process model-call cap, 1-10000 (default 100); requires `--jev`. |
 | `--verbose` | Log one line per dashboard `gh` call to stderr, with timing and outcome. Credential lookup and the account-identity proof are deliberately excluded, so that they cannot log anything derived from a token. stderr must be redirected: `gh-glance --verbose 2>gh-glance.log`. |
@@ -663,7 +661,7 @@ Environment variables work too, and the flags take precedence:
 | `GH_HOST=<host>` | When no explicit `--repo` overrides it, send every call and the account governor to a GitHub Enterprise or EMU host instead of `github.com`. |
 | `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` | Used by the default `gh` provider with `gh`'s host-specific precedence. gh-glance never logs or stores the raw values. One-way credential digests keep private rows access-partitioned; credentials GitHub verifies as the same principal share its quota ledger. App-provider children remove these variables before setting their memory-only installation token. |
 | `GH_CONFIG_DIR` | Selects `gh`'s account configuration and contributes its normalized identity to the cache and governor namespaces. Separate values can isolate simultaneous panes on different accounts; see [No account pinning](#limitations). |
-| `GH_GLANCE_REFRESH=<seconds>` | Minimum active-tab poll interval, 2-3600. Sets the floor for every pane in a shell; `--refresh` takes precedence. See [Rate limit](#rate-limit). |
+| `GH_GLANCE_REFRESH=<seconds>` | Sets the minimum interval for ordinary timed polls in every pane in the shell, from 2 to 3600 seconds. `--refresh` takes precedence. See [Rate limit](#rate-limit). |
 | `GH_GLANCE_GITHUB_STATUS=off` | Turn off the GitHub platform status check in Events. An `http(s)` URL instead points it at another Statuspage `summary.json` endpoint. Any other value also turns it off and says so in the view. |
 | `GH_GLANCE_ICONS=unicode` | Unicode status glyphs and single-cell text substitutes for Nerd Font row icons |
 | `GH_GLANCE_ICONS=ascii` | ASCII-only status and row icons |
@@ -881,17 +879,11 @@ printed if `gh-glance` crashes.
 
 ## Rate limit
 
-The default five seconds is a healthy single-pane floor, not an unconditional
-request frequency. Each check first needs an atomic grant from the private
-governor shared by local panes using the same effective host and account
-namespace. Beyond that floor, the cadence follows what the repository is
-actually doing. By default only active Actions polls automatically. Secondary
-views show Cached with source age after their requested observation; open the tab
-or press `r` to check again. Opening can reuse a fresh shared snapshot. An
-outstanding request continues through admission delays and transient failures.
-Cached tab counts are last known values, not live counts. `--background all`
-restores continuous polling of all tabs; `--background off` continuously polls
-only the selected tab.
+The default interval for ordinary timed polls is five seconds. Before fetching tab data, a pane needs a grant from the governor shared by local panes on the same host and account. By default, the dashboard watches all four data tabs. With `--background on-demand`, only active Actions polls continuously. Other tabs show the last known rows and source age until you open the tab or press `r`. A fresh shared snapshot can satisfy that request. With `--background off`, only the selected tab polls continuously.
+
+### Shared change check for Issues and Pull requests
+
+Standalone panes using the same GitHub access share one small GraphQL request for up to 32 repositories. A pane without a repository stays on its setup screen and sends no change check. At the normal 30-second interval, the panes make up to 120 shared requests per hour. GitHub charged one GraphQL point per request in measurements. A change to a list causes one pane to fetch its rows. The other panes on that repository use the result. A quiet hidden list gets a full check every 15 minutes when the governor permits it. If the change check fails, panes return to timed refresh when the last good result is more than 150 seconds old. When the governor defers a check to protect quota, panes keep using the last good result until checks resume. Doctor shows when a repository is using timed refresh. Use `--background on-demand` or `--background off` to turn off the shared check. Connected panes use their collector’s timed refresh.
 
 In standalone mode, when the terminal reports focus, returning to the pane
 checks the selected tab if its data is at least 15 seconds old. Cached rows
@@ -909,7 +901,8 @@ The following cadence table applies to automatically polled tabs:
 | Actions with a running or queued run | `max(floor, 5s)` |
 | Active Actions, Issues or Pull Requests unchanged twice | `max(floor, 30s)` |
 | Active Security unchanged twice | `max(floor, 60s)` |
-| Inactive Actions, Issues or Pull Requests | `max(12 x floor, 120s)` |
+| Hidden Issues or Pull requests, standalone default | A change can bring the check forward to `max(12 x floor, 120s)` after the last fetch. A full check is due at 15 minutes in either case. |
+| Inactive Actions, or inactive Issues and Pull requests on timed refresh | `max(12 x floor, 120s)` |
 | Inactive Security | `max(12 x floor, 300s)` |
 | `--background off`, any inactive tab | Never |
 
@@ -1073,16 +1066,7 @@ SIGINT, or a sample gap over 15 seconds makes the report nonqualifying. A sleep
 gap requires a new uninterrupted window. A schema 1 manifest supports a
 diagnostic `--once` read only; it cannot qualify a run.
 
-Under the default `--background on-demand`, only the active Actions tab is
-watched continuously; Issues, Pull Requests and Security are fetched when
-opened or on `r`. Declare only those continuously active Actions panes in a
-monitored window, and check secondary views with separate one-shot assertions:
-a perpetual cadence oracle over an intentionally idle tab would report a false
-stall. A bounded release canary (one already running Actions pane, at most five
-minutes and 20 extra admissions per resource above the quota floor) is planned
-offline by `planCanary` in `scripts/release-policy.mjs`, which emits exactly
-such a schema 2 manifest and the stop rule; it cannot qualify the 24-hour
-windows.
+The default watches all four data tabs. Give each monitored subscription a cadence that matches its tab and mode. With `--background on-demand`, monitor active Actions continuously and check the other tabs with one-shot assertions when opened or refreshed. The bounded release canary observes one already running Actions pane for up to five minutes, with at most 20 extra admissions per resource above the quota floor. The offline `planCanary` function in `scripts/release-policy.mjs` produces its schema 2 manifest and stop rule. A full monitored window requires 24 hours.
 
 Provider-limit exclusions require `--external-evidence` pointing to an
 append-only JSON trace with `schema: 1` and an `events` array. Each `raw-http`

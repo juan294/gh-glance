@@ -346,6 +346,8 @@ this code.
 
 ## PTY suite timing
 
+A PTY case that depends on a particular background mode sets `--background` explicitly in its `args`.
+
 `npm run test:pty` runs one file at a time with a **per-file** timeout of
 fifteen minutes (`--test-timeout=900000`). That ceiling is not arbitrary padding: `test/pty/status.test.mjs`
 takes around four minutes on a developer laptop, and a two-core CI runner is
