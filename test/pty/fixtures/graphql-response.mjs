@@ -20,8 +20,10 @@ const DIR = dirname(fileURLToPath(import.meta.url));
 const SYNTHETIC_ROWS = Number.parseInt(process.env.GH_GLANCE_FIXTURE_GRAPHQL_ROWS ?? "", 10);
 
 function attentionFixture(){try{return process.env.GH_GLANCE_ATTENTION_FILE?JSON.parse(readFileSync(process.env.GH_GLANCE_ATTENTION_FILE,'utf8')):{};}catch{return {};}}
-function rows(name) {
-  const overridden=attentionFixture().sources?.[name.replace('.json','')];if(Array.isArray(overridden))return overridden;
+function rows(name, repository, config = attentionFixture()) {
+  const source = name.replace(".json", "");
+  const overridden = config.repositories?.[repository]?.sources?.[source] ?? config.sources?.[source];
+  if (Array.isArray(overridden)) return overridden;
   const real = JSON.parse(readFileSync(join(DIR, name), "utf8"));
   if (!Number.isSafeInteger(SYNTHETIC_ROWS) || SYNTHETIC_ROWS <= real.length) return real;
   return Array.from({ length: SYNTHETIC_ROWS }, (_, index) => {
@@ -30,7 +32,7 @@ function rows(name) {
   });
 }
 
-export const GRAPHQL_COSTS = { "graphql.observer": 1, "repository.identity": 1, "issues.page": 2, "pulls.page": 2, "attention.details":2 };
+export const GRAPHQL_COSTS = { "lists.keys": 1, "graphql.observer": 1, "repository.identity": 1, "issues.page": 2, "pulls.page": 2, "attention.details":2 };
 
 // Returns the parsed shape, or a rejection describing why the document was
 // refused. GitHub answers a rejected query with HTTP 200 and an errors array,
@@ -86,6 +88,26 @@ export function graphqlResponseFor(parsed, { host = "github.com", budget = null 
     url: `https://${host}/${repository}`,
     viewerPermission: "READ",
   };
+  if (shape.operation === "lists.keys") {
+    const config = attentionFixture();
+    const data = { rateLimit };
+    const errors = [];
+    for (const [i, target] of shape.repositories.entries()) {
+      const alias = shape.aliases[i];
+      if (config.repositories?.[target]?.unavailable) {
+        data[alias] = null;
+        errors.push({ type: "NOT_FOUND", path: [alias], message: `Could not resolve repository ${target}` });
+        continue;
+      }
+      const keys = (name) => {
+        const items = rows(name, target, config);
+        return { totalCount: items.length, nodes: items.slice(0, 10).map(({ number, updatedAt }) => ({ number, updatedAt })) };
+      };
+      data[alias] = { issues: keys("issues.json"), pullRequests: keys("prs.json") };
+    }
+    const body = JSON.stringify(errors.length ? { data, errors } : { data });
+    return { operation: shape.operation, status: 200, cost, body, exitCode: errors.length ? 1 : 0 };
+  }
   if (shape.operation === "graphql.observer") {
     return { operation: shape.operation, status: 200, cost, body: JSON.stringify({ data: { rateLimit } }) };
   }
@@ -96,7 +118,7 @@ export function graphqlResponseFor(parsed, { host = "github.com", budget = null 
     const config=attentionFixture();if(process.env.GH_GLANCE_ATTENTION_EVENTS)appendFileSync(process.env.GH_GLANCE_ATTENTION_EVENTS,JSON.stringify({kind:'start',numbers:shape.candidates.map(c=>c.number)})+'\n');if(config.delay)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,config.delay);
     const viewerId=Number(process.env.GH_GLANCE_FIXTURE_USER_ID??1),login=process.env.GH_GLANCE_FIXTURE_LOGIN??'octocat',connection=(nodes=[])=>({totalCount:nodes.length,pageInfo:{hasNextPage:false},nodes});
     const slots={};for(const candidate of shape.candidates){
-      const issue=rows('issues.json').find(r=>r.number===candidate.number),pr=rows('prs.json').find(r=>r.number===candidate.number),row=issue??pr;
+      const issue=rows('issues.json',repository,config).find(r=>r.number===candidate.number),pr=rows('prs.json',repository,config).find(r=>r.number===candidate.number),row=issue??pr;
       slots[candidate.alias]=Object.hasOwn(config.details??{},candidate.number)?config.details[candidate.number]:!row?null:{__typename:issue?'Issue':'PullRequest',id:`${issue?'I':'PR'}_${row.number}`,number:row.number,closed:false,updatedAt:row.updatedAt,viewerDidAuthor:!issue,assignees:connection([{id:`U_${viewerId}`,login}]),...(!issue?{isDraft:row.isDraft??false,reviewDecision:row.reviewDecision??null,reviewRequests:connection([{requestedReviewer:{__typename:'User',id:`U_${viewerId}`,login}}])}:{})};
     }
     const data={viewer:config.viewer??{id:`U_${viewerId}`,databaseId:viewerId,login},repository:{...base,...slots},rateLimit};
@@ -114,7 +136,7 @@ export function graphqlResponseFor(parsed, { host = "github.com", budget = null 
   }
   if(['issues.page','pulls.page'].includes(shape.operation)&&attentionFixture().sourceDelay)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,attentionFixture().sourceDelay);
   if (shape.operation === "issues.page") {
-    const issues = connection(rows("issues.json"), (row) => ({
+    const issues = connection(rows("issues.json", repository), (row) => ({
       id: `I_${row.number}`,
       number: row.number,
       title: row.title,
@@ -126,7 +148,7 @@ export function graphqlResponseFor(parsed, { host = "github.com", budget = null 
     return { operation: shape.operation, status: 200, cost, body: JSON.stringify({ data: { repository: { ...base, issues }, rateLimit } }) };
   }
   if (shape.operation === "pulls.page") {
-    const pullRequests = connection(rows("prs.json"), (row) => ({
+    const pullRequests = connection(rows("prs.json", repository), (row) => ({
       id: `PR_${row.number}`,
       number: row.number,
       title: row.title,

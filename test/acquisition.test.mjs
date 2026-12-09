@@ -2462,3 +2462,56 @@ test("rejected or unwritable disk candidates preserve the previous generation an
   assert.equal(read().generation, next.generation);
   assert.equal(read().rows[0].displayTitle, "smaller");
 });
+
+test("ST-01 a shared change timestamp refreshes stale rows only once", async (t) => {
+  const box = fixture(t);
+  const engines = [createAcquisitionEngine(box), createAcquisitionEngine(box)];
+  t.after(() => engines.forEach(engine => engine.close()));
+  const ids = engines.map(engine => engine.subscribe(query(), { active: false, floorMs: 5000 }).value.id);
+  let calls = 0;
+  const acquire = async () => { calls++; return snapshot("rows", { at: box.now() }); };
+  assert.equal((await engines[0].refresh(ids[0], { acquire })).value.role, "producer");
+  assert.equal((await engines[1].refresh(ids[1], { newerThan: NOW - 1, acquire })).value.reason, "fresh");
+  box.setNow(NOW + 100);
+  const outcomes = await Promise.all(engines.map((engine, i) => engine.refresh(ids[i], { newerThan: NOW + 100, acquire })));
+  assert.equal(outcomes.filter(r => r.value.role === "producer").length, 1);
+  assert.equal((await engines[1].refresh(ids[1], { newerThan: NOW + 100, acquire })).value.reason, "fresh");
+  assert.equal(calls, 2);
+});
+
+test("ST-02 live targets deduplicate and sort only repositories in the same access partition", (t) => {
+  const box = fixture(t);
+  const kill = pid => { if (pid === 12) throw Object.assign(new Error("dead"), { code: "ESRCH" }); };
+  const engine = createAcquisitionEngine({ ...box, pid: 11, kill });
+  const departed = createAcquisitionEngine({ ...box, pid: 12, kill });
+  t.after(() => { engine.close(); departed.close(); });
+  const demand = { active: true, floorMs: 5000 };
+  for (const q of [query("R_z"), query("R_z", "issues"), query("R_A"), query("R_b", "actions", { accessKey: "b".repeat(64) }),
+    query("R_enterprise", "actions", { host: "enterprise.example" })]) {
+    assert.equal(engine.subscribe(q, demand).ok, true);
+  }
+  assert.equal(departed.subscribe(query("R_dead"), demand).ok, true);
+  assert.deepEqual(engine.liveTargets({ host: "github.com", accessKey: ACCESS }), ["acme/a", "acme/dead", "acme/z"]);
+  box.setNow(NOW + 600_000);
+  assert.deepEqual(engine.liveTargets({ host: "github.com", accessKey: ACCESS }), ["acme/a", "acme/z"]);
+});
+
+test("ST-03 the open total survives artifact adoption independently of the row digest", async (t) => {
+  const box = fixture(t);
+  const engine = createAcquisitionEngine(box);
+  t.after(() => engine.close());
+  const demand = { active: false, floorMs: 5000 };
+  const sub = engine.subscribe(query(), demand).value.id;
+  const digests = [];
+  for (const [extra, expected] of [[{ totalCount: 7 }, 7], [{}, null], [{ totalCount: -1 }, null], [{ totalCount: 1.5 }, null]]) {
+    assert.equal((await engine.refresh(sub, { force: true, acquire: () => ({ ...snapshot("same"), ...extra }) })).ok, true);
+    const follower = createAcquisitionEngine(box);
+    t.after(() => follower.close());
+    const subscription = follower.subscribe(query(), demand, null, { resumeFreshSnapshot: true });
+    assert.equal(subscription.ok, true);
+    const adopted = subscription.value.snapshot;
+    assert.equal(adopted.totalCount, expected);
+    digests.push(adopted.contentDigest);
+  }
+  assert.equal(new Set(digests).size, 1);
+});

@@ -68,3 +68,4 @@ const meter = JSON.parse(response.body).data?.rateLimit;
 process.stdout.write(graphqlHeaders(response.status, meter
   ? { limit: meter.limit, used: meter.used, remaining: meter.remaining, resetMs: Date.parse(meter.resetAt) }
   : {}) + response.body);
+process.exitCode = response.exitCode ?? 0;

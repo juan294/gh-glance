@@ -1045,13 +1045,15 @@ test("a real reset resumes all panes, while atomic external burn limits the next
     core: { limit: LIMIT, used: LIMIT, remaining: 0, resetMs: 0, resetOffsetMs: 10_000 },
     resetSequence: [{
       offsetMs: 10_500,
-      core: { used: 0, remaining: LIMIT, resetOffsetMs: 25_000 },
+      // This is an absolute offset from setup. Keep the replacement epoch
+      // open through observer recovery and the subsequent 11 s debit check.
+      core: { used: 0, remaining: LIMIT, resetOffsetMs: 60_000 },
     }],
   });
   const burnReady = join(burnBox.root, "burn-ready");
   const burnCaptures = [startPane(burnBox, "burn-0", {
     readyPath: burnReady,
-    settle: 35,
+    settle: 65,
   })];
 
   let burned;
@@ -1064,7 +1066,7 @@ test("a real reset resumes all panes, while atomic external burn limits the next
     burnEpoch = initial.epochs.core;
     burnBoundary = initial.budgets.core.resetMs + BUDGET_RESET_GRACE_MS;
     burnCaptures.push(...Array.from({ length: 11 }, (_, offset) =>
-      startPane(burnBox, `burn-${offset + 1}`, { readyPath: burnReady, settle: 35 })));
+      startPane(burnBox, `burn-${offset + 1}`, { readyPath: burnReady, settle: 65 })));
     await new Promise((resolve) => setTimeout(
       resolve,
       Math.max(0, anchored.createdAt + 10_700 - Date.now()),

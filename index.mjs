@@ -1089,6 +1089,11 @@ const GRAPHQL_OBSERVER_POINTS = 1;
 // 50 rows per page and no more than three pages preserves the existing
 // LIST_LIMIT of 150 while making every page a separately admitted request.
 const GRAPHQL_PAGE_SIZE = 50;
+const LIST_KEYS_SLOTS = 32;
+const LIST_KEYS_PAIRS = 10;
+// The 2026-12-09 probe cost one point for 1 to 32 slots with 10 or 50 pairs.
+// Reserve a second point because settlement rejects a cost above the reservation.
+const GRAPHQL_KEYS_POINTS = 2;
 // Two hours: comfortably past any real primary window, and short enough that a
 // nonsense timestamp cannot park the budget in a reset that never arrives.
 const GRAPHQL_MAX_RESET_MS = 2 * 60 * 60 * 1000;
@@ -1172,7 +1177,70 @@ c24:issueOrPullRequest(number:$n24) @include(if:$use24){__typename ... on Issue{
 rateLimit{cost limit used remaining resetAt}
 }`;
 
+function listKeysQuery(slots) {
+  const declarations = ["$k:Int!"];
+  const fields = [];
+  const connection = "(first:$k,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount nodes{number updatedAt}}";
+  for (let i = 0; i < slots; i++) {
+    declarations.push(`$o${i}:String!`, `$n${i}:String!`, `$u${i}:Boolean!`);
+    fields.push(`r${i}:repository(owner:$o${i},name:$n${i}) @include(if:$u${i}){issues${connection} pullRequests${connection}}`);
+  }
+  return `query(${declarations.join(",")}){\n${fields.join("\n")}\nrateLimit{cost limit used remaining resetAt}\n}`;
+}
+
+function listKeyVariables(repositories) {
+  if (!Array.isArray(repositories) || repositories.length > LIST_KEYS_SLOTS ||
+      new Set(repositories).size !== repositories.length) throw new Error("invalid list key targets");
+  const variables = { k: LIST_KEYS_PAIRS };
+  for (let i = 0; i < LIST_KEYS_SLOTS; i++) {
+    const used = i < repositories.length;
+    const slug = repositories[i];
+    if (used && (typeof slug !== "string" || REPO_PATTERN.exec(slug)?.[0] !== slug ||
+        slug !== slug.toLowerCase())) throw new Error("invalid list key repository");
+    const [owner, name] = used ? slug.split("/") : ["-", "-"];
+    variables[`o${i}`] = owner;
+    variables[`n${i}`] = name;
+    variables[`u${i}`] = used;
+  }
+  return { variables, slots: [...repositories] };
+}
+
+function validListKeyPair(pair) {
+  return Number.isSafeInteger(pair?.number) && pair.number > 0 && typeof pair.updatedAt === "string";
+}
+
+function parseListKeyConnection(connection) {
+  if (!Number.isSafeInteger(connection?.totalCount) || connection.totalCount < 0 ||
+      !Array.isArray(connection.nodes) || !connection.nodes.every(validListKeyPair)) return null;
+  const pairs = connection.nodes.slice(0, LIST_KEYS_PAIRS).map(({ number, updatedAt }) => ({ number, updatedAt }));
+  return { total: connection.totalCount, pairs };
+}
+
+function parseListKeys(page, slots) {
+  const repositories = {};
+  if (page?.status !== 200 || !isRecord(page.data)) return { usable: false, repositories };
+  // gh can exit nonzero for one missing slot while returning data for the others.
+  for (const [i, repository] of slots.entries()) {
+    const slot = page.data[`r${i}`];
+    const issues = parseListKeyConnection(slot?.issues);
+    const prs = parseListKeyConnection(slot?.pullRequests);
+    repositories[repository] = issues && prs ? { state: "ok", issues, prs } : { state: "unavailable" };
+  }
+  return { usable: true, repositories };
+}
+
+function listKeysVerdict({ entry, observedAt, held }) {
+  if (!Number.isSafeInteger(entry?.total) || entry.total < 0 || !Array.isArray(entry.pairs) ||
+      !entry.pairs.every(validListKeyPair)) return "unknown";
+  if (!Array.isArray(held.rows)) return "changed";
+  if (held.lastSuccessAt >= observedAt) return "same";
+  if (held.total !== entry.total) return "changed";
+  const updated = new Map(held.rows.map(row => [row.number, row.updatedAt]));
+  return entry.pairs.every(pair => updated.get(pair.number) === pair.updatedAt) ? "same" : "changed";
+}
+
 const GRAPHQL_QUERIES = Object.freeze({
+  keys: { query: listKeysQuery(LIST_KEYS_SLOTS), connection: null, points: GRAPHQL_KEYS_POINTS },
   attention: {query:ATTENTION_DETAILS_QUERY,connection:null,points:2},
   repository: { query: REPOSITORY_QUERY, connection: null, points: GRAPHQL_OBSERVER_POINTS },
   issues: { query: ISSUE_PAGE_QUERY, connection: "issues", points: GRAPHQL_PAGE_POINTS },
@@ -14848,6 +14916,7 @@ function normalizeAcquisitionSnapshot(raw, query, generation, producerEpoch) {
     queryKey: query.queryKey,
     generation,
     rows,
+    totalCount: Number.isSafeInteger(raw.totalCount) && raw.totalCount >= 0 ? raw.totalCount : null,
     pageInfo,
     raw: acquisitionContentRaw(query.resource, { rows, truncated: raw.meta.truncated,
       hasNextPage: pageInfo?.hasNextPage, notes: securityNotes, blind: raw.securityBlind }),
@@ -15204,10 +15273,14 @@ function acquisitionOwnerStatus(pid, kill) {
   }
 }
 
+function acquisitionSubscriptionLive(subscription, at, kill) {
+  return subscription.expiresAt > at || acquisitionOwnerStatus(subscription.pid, kill) !== "dead";
+}
+
 function reapAcquisitionSubscriptions(state, at, kill) {
   let removed = 0;
   for (const [id, subscription] of Object.entries(state.subscriptions)) {
-    if (subscription.expiresAt > at || acquisitionOwnerStatus(subscription.pid, kill) !== "dead") continue;
+    if (acquisitionSubscriptionLive(subscription, at, kill)) continue;
     delete state.subscriptions[id];
     removed += 1;
   }
@@ -15307,6 +15380,20 @@ function createAcquisitionEngine({
   const load = () => storage?.load
     ? storage.load({ now: now(), path })
     : loadAcquisitionMetadata(path);
+
+  function liveTargets({ host, accessKey }) {
+    const metadata = load();
+    if (!metadata.ok) return [];
+    const targets = new Set();
+    const at = now();
+    for (const subscription of Object.values(metadata.value.subscriptions)) {
+      const query = metadata.value.queries[subscription.queryKey]?.query;
+      if (query?.host === host && query.accessKey === accessKey && acquisitionSubscriptionLive(subscription, at, kill)) {
+        targets.add(query.repository.toLowerCase());
+      }
+    }
+    return [...targets].sort();
+  }
 
   function loadRecordSnapshot(record) {
     return storage ? { ok: true, value: record?.snapshot ?? null } : readAcquisitionSnapshot(path, record);
@@ -15814,7 +15901,7 @@ function createAcquisitionEngine({
       ? { ok: true } : { ok: false, reason: "stale" };
   }
 
-  async function refresh(id, { force = false, acquire = null, claim = null, publish: publication,
+  async function refresh(id, { force = false, newerThan, acquire = null, claim = null, publish: publication,
     cancel: cancellation = null, failure = null, started = null } = {}) {
     const item = local.get(id);
     if (!item && cancellation !== null && isRecord(cancellation)) {
@@ -15841,7 +15928,8 @@ function createAcquisitionEngine({
       const queryKey = subscription?.queryKey;
       const record = state.queries[queryKey];
       if (!subscription || subscription.nonce !== item.nonce || !record) return { ok: false, reason: "stale" };
-      const requestedGeneration = force
+      const olderSnapshot = Number.isFinite(newerThan) && (!record.snapshot || record.snapshot.lastSuccessAt < newerThan);
+      const requestedGeneration = force || olderSnapshot
         ? Math.max(subscription.requestedGeneration,
           record.claim?.generation ?? record.generation + 1)
         : subscription.requestedGeneration;
@@ -16058,6 +16146,7 @@ function createAcquisitionEngine({
     subscribe,
     updateDemand,
     refresh,
+    liveTargets,
     currentClaim,
     unsubscribe,
     inspect,
@@ -19879,6 +19968,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         ]
       : securityNotes;
   const admittedCadenceRef = useRef({});
+  const listTotalsRef = useRef({});
   // Last *successful* poll per tab, wall-clock. Wall-clock on purpose: a laptop
   // sleeping is exactly the gap this is meant to report, and a monotonic clock
   // does not advance across suspend. Never written on the failure path, or a
@@ -21170,6 +21260,7 @@ function App({ onCreateRemote = () => {} } = {}) {
           if (acquisition) {
             acquisition.capabilities = result.capabilities ?? {};
             acquisition.repositoryIdentity = result.repositoryIdentity;
+            acquisition.totalCount = result.totalCount;
             acquisition.requestMetrics = acquisitionRequestMetrics(result);
           }
           // Identical payload: skip the parse *and* the state update. Returning
@@ -21259,6 +21350,7 @@ function App({ onCreateRemote = () => {} } = {}) {
             pauseCoordination(key, publication.reason, null, true);
             return;
           }
+          if (key === "issues" || key === "prs") listTotalsRef.current[key] = result.totalCount ?? null;
           unchangedPolls[key] = publicationView.unchangedCount;
           rescheduleTab(key, completedAt, {
             actionRows: key === "actions" && transition.kind === "changed" ? transition.data : undefined,
@@ -21483,6 +21575,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         delete next[key];
         return next;
       });
+      if (key === "issues" || key === "prs") listTotalsRef.current[key] = snapshot.totalCount ?? null;
       const snapshotMeta = snapshot.meta ?? { at: snapshot.lastChangedAt, truncated: false };
       const receiptAge = Number.isFinite(receipt?.sourceAgeMs) ? Math.max(0, receipt.sourceAgeMs) : null;
       if (receiptAge === null) {
@@ -21693,6 +21786,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         .map(([entityKey_, entity]) => ({ key: entityKey_, etag: entity.etag, body: entity.body }));
       return {
         rows,
+        totalCount: acquisition.totalCount ?? null,
         pageInfo: {
           loadedPages: publicationView.pageState?.pages ?? 1,
           hasNextPage: publicationView.pageState?.hasNextPage === true,
@@ -21985,6 +22079,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         rawRef.current = {};
         entityRef.current.clear();
         lastOkRef.current = {};
+        listTotalsRef.current = {};
         // The workflow catalog is repository payload, not scheduling state, so
         // it is fenced with the rows rather than carried into whatever account
         // this pane now holds. The page counts go with it: demand measured
@@ -24248,6 +24343,15 @@ export {
   attentionEligibleRows, projectAttentionView, attentionPanel, attentionDisplay, attentionSemanticIdentity,
   ATTENTION_BADGES, ATTENTION_QUESTION_VERSION, attentionManifest, attentionBatchVariables, normalizeAttentionBatch, buildAttention, buildAttentionJevRequest, fetchAttentionBatch,
   GRAPHQL_QUERIES,
+  GRAPHQL_KEYS_POINTS,
+  LIST_KEYS_PAIRS,
+  LIST_KEYS_SLOTS,
+  listKeysQuery,
+  listKeyVariables,
+  parseListKeys,
+  listKeysVerdict,
+  ISSUE_ROW,
+  PR_ROW,
   GRAPHQL_PAGE_SIZE,
   GRAPHQL_PAGE_POINTS,
   GRAPHQL_OBSERVER_POINTS,

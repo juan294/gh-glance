@@ -33,6 +33,36 @@ export function oracleEnvironment({ root, statePath, credential = "fixture-full"
   };
 }
 
+// A separately declared wire contract for the one multi-repository operation.
+// Compare token boundaries after the scanner removes insignificant commas and whitespace.
+const KEY_SLOTS = Array.from({ length: 32 }, (_, i) => i);
+const KEY_CONNECTION = "( first : $ k states : OPEN orderBy : { field : UPDATED_AT direction : DESC } ) { totalCount nodes { number updatedAt } }";
+const KEY_DOCUMENT = [
+  "query ( $ k : Int !",
+  ...KEY_SLOTS.map(i => `$ o${i} : String ! $ n${i} : String ! $ u${i} : Boolean !`),
+  ") {",
+  ...KEY_SLOTS.map(i => `r${i} : repository ( owner : $ o${i} name : $ n${i} ) @ include ( if : $ u${i} ) { issues ${KEY_CONNECTION} pullRequests ${KEY_CONNECTION} }`),
+  "rateLimit { cost limit used remaining resetAt } }",
+].join(" ");
+
+function listKeyShape(tokens, variables) {
+  if (tokens.join(" ") !== KEY_DOCUMENT || variables.k !== 10 || Object.keys(variables).length !== 97) {
+    throw new Error("unknown fixture GraphQL key document or variables");
+  }
+  const repositories = [], aliases = [];
+  for (const i of KEY_SLOTS) {
+    const owner = variables[`o${i}`], name = variables[`n${i}`], used = variables[`u${i}`];
+    if (typeof owner !== "string" || typeof name !== "string" || typeof used !== "boolean") {
+      throw new Error("invalid fixture GraphQL key variables");
+    }
+    if (used) {
+      repositories.push(`${owner}/${name}`);
+      aliases.push(`r${i}`);
+    }
+  }
+  return { operation: "lists.keys", repositories, aliases };
+}
+
 // Deliberately small, explicit GraphQL grammar. Unknown fields, aliases,
 // fragments and extra connections fail closed instead of getting a cheap answer.
 export function graphqlShape(query, variables) {
@@ -118,6 +148,9 @@ export function graphqlShape(query, variables) {
       while(tokens[index]!==')'&&index<tokens.length){take('$');const variable=name();take(':');let type=name();if(tokens[index]==='!'){index++;type+='!';}if(Object.hasOwn(declarations,variable))throw new Error('duplicate variable');declarations[variable]=type;}
       take(')');
     }
+  }
+  if (tokens[index] === "{" && tokens[index + 1] === "r0" && tokens[index + 2] === ":") {
+    return listKeyShape(tokens, variables);
   }
   const root = selection();
   if (index !== tokens.length) throw new Error("unknown fixture GraphQL extra operation");
@@ -269,7 +302,7 @@ export function identifyOracleRequest(argv, { input = null } = {}) {
     // Priced per operation, identically to test/pty/fixtures/graphql-response.mjs.
     // A flat price of 1 modelled economics no server has and hid a real
     // double-charge that only appears at three points or more.
-    const cost = { "graphql.observer": 1, "repository.identity": 1, "issues.page": 2, "pulls.page": 2, "attention.details":2 }[shape.operation] ?? 1;
+    const cost = { "lists.keys": 1, "graphql.observer": 1, "repository.identity": 1, "issues.page": 2, "pulls.page": 2, "attention.details":2 }[shape.operation] ?? 1;
     return { ...base, ...shape, observer: shape.operation === "graphql.observer", resource: "graphql", cost,
       repository: shape.repository ?? repository };
 
