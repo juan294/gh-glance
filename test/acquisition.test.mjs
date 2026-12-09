@@ -17,6 +17,8 @@ import {
   GOVERNOR_LEASE_TTL_MS,
   GOVERNOR_LOCK_ORPHAN_MS,
   acquisitionQueryKey,
+  acquisitionPublicationDeadline,
+  pollSchedule,
   acquisitionDiagnostics,
   acquisitionRequestMetrics,
   acquisitionStorePath,
@@ -2514,4 +2516,52 @@ test("ST-03 the open total survives artifact adoption independently of the row d
     digests.push(adopted.contentDigest);
   }
   assert.equal(new Set(digests).size, 1);
+});
+
+test("ST-04 preserves capacity for selected tabs and admits hidden tabs after release", (t) => {
+  const engine = createAcquisitionEngine(fixture(t));
+  t.after(() => engine.close());
+  const hidden = { active: false, floorMs: 5_000 };
+  const subscribe = (demand, options) => engine.subscribe(query(), demand, null, options);
+  const ids = [];
+  for (let i = 0; i < 96; i++) {
+    const sub = subscribe(hidden, { backgroundLimit: true });
+    assert.equal(sub.ok, true);
+    ids.push(sub.value.id);
+  }
+  assert.equal(subscribe(hidden, { backgroundLimit: true }).reason, "background-capacity");
+  engine.unsubscribe(ids.pop());
+  assert.equal(subscribe(hidden, { backgroundLimit: true }).ok, true);
+  assert.equal(subscribe({ ...hidden, active: true }, { backgroundLimit: true }).ok, true);
+  for (let i = 97; i < 128; i++) assert.equal(subscribe(hidden).ok, true);
+  assert.equal(subscribe(hidden, { backgroundLimit: true }).reason, "background-capacity");
+  assert.equal(subscribe({ ...hidden, active: true }, { backgroundLimit: true }).reason, "capacity");
+  assert.equal(subscribe(hidden).reason, "capacity");
+});
+
+
+test("a keyed hidden list at the 300s floor refreshes once at its 15-minute age boundary", async (t) => {
+  const box = fixture(t);
+  const engines = [createAcquisitionEngine(box), createAcquisitionEngine(box)];
+  t.after(() => engines.forEach(engine => engine.close()));
+  const demand = { active: false, floorMs: 300_000 };
+  const ids = engines.map(engine => engine.subscribe(query("R_widget", "issues"), demand).value.id);
+  let rowsFetched = 0;
+  const acquire = async () => {
+    rowsFetched++;
+    const at = box.now();
+    return { ...snapshot("rows", { at }), rows: [], raw: "[]", entities: [], totalCount: 0,
+      nextDueAt: acquisitionPublicationDeadline(at, { tab: "issues", demand: "inactive", floorMs: demand.floorMs }) };
+  };
+  const first = await engines[0].refresh(ids[0], { acquire });
+  assert.equal(first.value.snapshot.nextDueAt, NOW + 3_600_000);
+  box.setNow(NOW + 900_000);
+  const { due } = pollSchedule({ nowMs: box.now(), floorMs: demand.floorMs, activeKey: "actions",
+    background: "all", states: { issues: { keyed: true } }, dueAt: { actions: box.now() + 1, issues: box.now() } });
+  assert.equal(due[0].key, "issues");
+  const options = { newerThan: due[0].newerThan, acquire };
+  const results = await Promise.all(engines.map((engine, i) => engine.refresh(ids[i], options)));
+  assert.equal(results.filter(result => result.value.role === "producer").length, 1);
+  assert.equal((await engines[1].refresh(ids[1], options)).value.reason, "fresh");
+  assert.equal(rowsFetched, 2);
 });

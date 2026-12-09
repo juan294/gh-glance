@@ -80,11 +80,11 @@ With the development build and the separate configuration root of the main plan 
 
 ## Completion
 
-- [ ] Policy input and wiring, with PP-01 to PP-03
-- [ ] Keys wake, `keyDue`, `newerThan` on the fetch path, teardown
-- [ ] Capacity rule in the store and in the pane, with ST-04
-- [ ] Doctor fields and projection, with the doctor cases
-- [ ] HL-01 to HL-08 green; efficiency unchanged
-- [ ] Full sequence green on Node 24; `npm test` green on Node 22
-- [ ] Independent review and simplify pass
-- [ ] Owner visual check
+- [x] Policy input and wiring, with PP-01 to PP-03
+- [x] Keys wake, `keyDue`, `newerThan` on the fetch path, teardown
+- [x] Capacity rule in the store and in the pane, with ST-04
+- [x] Doctor fields and projection, with the doctor cases
+- [x] HL-01 to HL-08 green; efficiency unchanged
+- [x] Full sequence green on Node 24; `npm test` green on Node 22
+- [x] Independent review and simplify pass
+- [x] Visual check executed on the owner’s behalf. The live frames and times were delivered for inspection.

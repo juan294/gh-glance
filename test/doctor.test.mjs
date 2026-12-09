@@ -26,6 +26,9 @@ import {
   GOVERNOR_MAX_DEBT_GROUPS,
   acquisitionStorePath,
   claimProbe,
+  claimListKeys,
+  publishListKeys,
+  listKeysPath,
   classify,
   createAcquisitionEngine,
   createIdentityCoordinator,
@@ -878,20 +881,18 @@ test("GH_GLANCE_REFRESH sets the interval and is reported by name", async () => 
   const report = await doctor({ env: { GH_GLANCE_REFRESH: "30" }, args: ["--background", "all"] });
   assert.match(report, /GH_GLANCE_REFRESH\s+30/);
   assert.match(report, /projected demand .*floor 30s/);
-  // At a 30s floor every cadence in the table is the floor itself -- 30s is
-  // already slower than the quiet interval and the running-CI interval -- so
-  // the range collapses to a single figure: 120/h for Actions plus 12/h x 6
-  // for background Security.
-  assert.match(report, /~180 REST \+ ~40 GraphQL per hour/);
+  // Actions and Security contribute 180 REST calls. The shared read reserves
+  // 240 GraphQL points, plus 16 for quiet lists or 40 at their timed cadence.
+  assert.match(report, /~180 REST \+ ~256-280 GraphQL per hour/);
   assert.doesNotMatch(report, /this config spends/);
 });
 
 test("--refresh beats GH_GLANCE_REFRESH", async () => {
   const report = await doctor({ env: { GH_GLANCE_REFRESH: "30" }, args: ["--refresh", "10", "--background", "all"] });
   assert.match(report, /projected demand .*floor 10s/);
-  // A 10s floor is slower than the 5s running-CI interval but faster than the
-  // 30s quiet one, so Actions alone spans 360-720 REST per hour.
-  assert.match(report, /~192-432 REST/);
+  // Active Actions spans 120-360 REST requests per hour. Hidden Security
+  // adds 72 and the timed list interval reaches its two-minute minimum.
+  assert.match(report, /~192-432 REST \+ ~256-360 GraphQL per hour/);
 });
 
 test("--background off is reported and removes inactive demand from the projection", async () => {
@@ -1007,4 +1008,77 @@ test("OBS-REGRESS-05: a failed budget check shows automatic retry without ledger
   const copy = presentRecovery(cause, { nowMs: at });
   assert.match(copy.join("\n"), /GitHub budget check failed/);
   assert.match(copy.join("\n"), /Retry automatically at the shown time/);
+});
+
+test("doctor reports shared keys fallback, recovery, deferral and capacity", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "gh-glance-doctor-keys-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const scope = await seededDoctorScope(root);
+  const pathOptions = { env: { XDG_CONFIG_HOME: root } };
+  const engine = createAcquisitionEngine({ pathOptions });
+  t.after(() => engine.close());
+  const query = { host: "github.com", repositoryId: "R_DOCTOR", repository: "acme/widget",
+    accessKey: scope.accessKey, targetKey: "doctor-target", resource: "actions", queryVersion: 2,
+    filters: {}, pageSize: 60, cursorGeneration: "first" };
+  for (let i = 0; i < 96; i++) assert.equal(engine.subscribe(query, { active: true, floorMs: 5_000 }).ok, true);
+  const report = (args = ["--background", "all"]) => doctor({ probe: false, args, env: pathOptions.env });
+  const absent = await report();
+  assert.match(absent, /shared list keys\s+unreadable, timed refresh in use/);
+  assert.match(absent, /background refresh\s+96 of 128 coordination slots in use, limited/);
+  const at = Date.now();
+  function publish(result, time) {
+    const options = { now: () => time };
+    const claim = claimListKeys(scope, options);
+    assert.equal(claim.ok, true);
+    assert.equal(publishListKeys(scope, claim.nonce, result, options).ok, true);
+  }
+  publish({ outcome: "failed", reason: "transport", retryAt: at - 1000 }, at - 5000);
+  assert.match(await report(), /shared list keys\s+failed \(transport\), timed refresh in use/);
+  publish({ outcome: "deferred", reason: "reserve", retryAt: at + 100 }, at);
+  assert.match(await report(), /shared list keys\s+deferred until /);
+  publish({ outcome: "ok", repositories: {} }, at + 101);
+  assert.match(await report(), /shared list keys\s+ok, read \d+s ago/);
+  const doc = JSON.parse(readFileSync(listKeysPath(scope), "utf8"));
+  writeFileSync(listKeysPath(scope), JSON.stringify({ ...doc, outcome: "deferred", nextDueAt: 1e17 }));
+  assert.match(await report(), /shared list keys\s+unreadable, timed refresh in use/);
+  writeFileSync(listKeysPath(scope), "broken");
+  assert.match(await report(), /shared list keys\s+unreadable, timed refresh in use/);
+  assert.match(await report(["--background", "off"]), /shared list keys\s+not in use/);
+  assert.match(await report(["--background", "all", "--connect", "local"]), /shared list keys\s+not in use/);
+});
+
+
+test("doctor shows timed refresh only for repositories that a shared key read cannot serve", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "gh-glance-doctor-partial-keys-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const scope = await seededDoctorScope(root);
+  let at = Date.now() - 70_000;
+  function publish(result) {
+    const options = { now: () => at };
+    const claim = claimListKeys(scope, options);
+    assert.ok(claim.ok);
+    assert.ok(publishListKeys(scope, claim.nonce, result, options).ok);
+  }
+  async function line(repository) {
+    const report = await doctor({ probe: false, args: ["--background", "all", "--repo", repository],
+      env: { XDG_CONFIG_HOME: root } });
+    return report.split("\n").find(value => value.startsWith("shared list keys"));
+  }
+  const emptyList = { total: 0, pairs: [] };
+  publish({ outcome: "ok", repositories: {
+    "acme/widget": { state: "ok", issues: emptyList, prs: emptyList },
+    "acme/private": { state: "unavailable" },
+  } });
+  assert.match(await line("Acme/Widget"), /ok, read \d+s ago$/);
+  for (const repo of ["acme/private", "acme/missing"]) {
+    assert.match(await line(repo), /ok, read \d+s ago, timed refresh in use$/);
+  }
+  at += 31_000;
+  publish({ outcome: "failed", reason: "transport", retryAt: at + 1000 });
+  assert.match(await line("acme/widget"), /failed \(transport\)$/);
+  assert.match(await line("acme/private"), /failed \(transport\), timed refresh in use$/);
+  at += 2000;
+  publish({ outcome: "deferred", reason: "reserve", retryAt: Date.now() + 60_000 });
+  assert.match(await line("acme/widget"), /deferred until .*Z$/);
+  assert.match(await line("acme/private"), /deferred until .*Z, timed refresh in use$/);
 });

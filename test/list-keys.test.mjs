@@ -274,3 +274,15 @@ test("KS-07 refresh claims once, meters partial success and records only advisor
   assert.ok(app.operationPausedUntil("keys:lists", options.now()) >= resetMs);
   app.operationPausedUntil("keys:lists", view.nextDueAt + 1);
 });
+
+test("a far-future shared deferral retains its deadline and schedules a representable timer", t => {
+  const { scope, options } = keyStore(t);
+  const retryAt = options.now() + 2 ** 32;
+  const { nonce } = app.claimListKeys(scope, options);
+  assert.ok(app.publishListKeys(scope, nonce, { outcome: "deferred", reason: "reserve", retryAt }, options).ok);
+  const view = app.readListKeys(scope);
+  const next = app.listKeysWakeAt(view, options.now(), 1999);
+  assert.ok(next > options.now() + app.LIST_KEYS_MIN_PERIOD_MS);
+  assert.ok(next - options.now() <= 2 ** 31 - 1);
+  assert.equal(app.readListKeys(scope).nextDueAt, retryAt);
+});

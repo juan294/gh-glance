@@ -537,9 +537,16 @@ test("twelve real panes share one startup probe and every active pane progresses
   const generation = actionsRecord.generation;
   const runs = actionsRuns(progress);
   assert.equal(probes(progress).length, 1, `startup probes: ${JSON.stringify(probes(progress))}`);
-  assert.equal(data.length, generation, "startup launched work outside the shared generations");
+  const keyReads = data.filter(event => event.graphqlOperation === "lists.keys");
+  assert.ok(keyReads.length <= 1, "startup duplicated the shared key read");
+  for (const read of keyReads) {
+    assert.deepEqual(read.repositories, ["acme/widget"]);
+    assert.deepEqual(read.cost, { core: 0, graphql: 1 });
+  }
+  const tabData = data.filter(event => event.graphqlOperation !== "lists.keys");
+  assert.equal(tabData.length, generation, "startup launched tab work outside the shared generations");
   assert.equal(runs.length, generation, "a shared generation acquired Actions more than once");
-  assert.ok(data.every(isActionsEndpoint), "a non-active tab ran at startup");
+  assert.ok(tabData.every(isActionsEndpoint), "a non-active tab ran at startup");
   assertDebitsStayOutsideReserve(data);
   const slots = reservationSlots(startupGovernor, "core");
   assert.equal(slots.length, generation, "each shared generation must own one persisted slot");
@@ -580,14 +587,15 @@ test("twelve mixed active panes pace core and GraphQL without consuming either r
       return actionsRuns(state).length >= 1 &&
         data.filter((event) => event.graphqlOperation === "issues.page").length === 1 &&
         data.filter((event) => event.graphqlOperation === "pulls.page").length === 1 &&
-        data.filter((event) => event.pane.includes("-security-")).length === 3;
+        data.filter((event) => isSecurityEndpoint(event) && event.pane.includes("-security-")).length === 3;
     }, 30_000);
   } finally {
     await releasePanes(readyPath, captures);
   }
 
   const data = dataStarts(progress);
-  const seenResources = new Set(data.map((event) => {
+  const tabData = data.filter(event => event.graphqlOperation !== "lists.keys");
+  const seenResources = new Set(tabData.map((event) => {
     if (event.pane.includes("-actions-")) return "actions";
     if (event.pane.includes("-issues-")) return "issues";
     if (event.pane.includes("-prs-")) return "prs";
@@ -599,15 +607,15 @@ test("twelve mixed active panes pace core and GraphQL without consuming either r
     tabs,
     "every distinct active resource query should make progress",
   );
-  assert.ok(data.some((event) => event.cost.core > 0));
-  assert.ok(data.some((event) => event.cost.graphql > 0));
-  for (const event of data) {
+  assert.ok(tabData.some((event) => event.cost.core > 0));
+  assert.ok(tabData.some((event) => event.cost.graphql > 0));
+  for (const event of tabData) {
     if (event.pane.includes("-actions-")) assert.ok(isActionsEndpoint(event));
     // Semantic, not argv-shaped: Issues and PRs are both `api -i graphql` now,
     // so only the parsed operation says which tab a pane was actually serving.
     if (event.pane.includes("-issues-")) assert.equal(event.graphqlOperation, "issues.page");
     if (event.pane.includes("-prs-")) assert.equal(event.graphqlOperation, "pulls.page");
-    if (event.pane.includes("-security-")) assert.equal(event.argv[0], "api");
+    if (event.pane.includes("-security-")) assert.ok(isSecurityEndpoint(event));
   }
   assertDebitsStayOutsideReserve(data);
 });
@@ -645,10 +653,15 @@ test("six mixed panes cross an orphan bound and keep duplicate and distinct targ
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
   writeFileSync(lockPath, "", { mode: 0o600 });
   const readyPath = join(box.root, "mixed-orphan-ready");
+  const sourcesPath = join(box.root, "sources.json");
+  const originalIssues = JSON.parse(readFileSync(new URL("./fixtures/issues.json", import.meta.url), "utf8"));
+  const newIssue = { ...originalIssues[0], number: 9102, title: "Hidden issue after orphan recovery" };
+  let changedHiddenSource = false;
   const panes = SIX_PANE_MIX;
   const startedAt = Date.now();
   const captures = panes.map(([pane, repo, tab]) => startPane(box, pane, {
     repo, tab, refresh: 5, readyPath, readyAttempts: 3_600, settle: 180,
+    env: { GH_GLANCE_ATTENTION_FILE: sourcesPath },
   }));
   let progress;
   let shared;
@@ -670,6 +683,13 @@ test("six mixed panes cross an orphan bound and keep duplicate and distinct targ
             generation: record.snapshot.generation ?? record.generation,
           });
           observations.set(key, values);
+          if (key === "acme/other:issues" && !changedHiddenSource) {
+            writeFileSync(sourcesPath + ".next", JSON.stringify({ repositories: {
+              "acme/other": { sources: { issues: [newIssue, ...originalIssues] } },
+            } }));
+            renameSync(sourcesPath + ".next", sourcesPath);
+            changedHiddenSource = true;
+          }
           if (key === "acme/widget:actions" && firstActionSuccessAt === null) {
             firstActionSuccessAt = successAt;
           }
@@ -718,8 +738,11 @@ test("six mixed panes cross an orphan bound and keep duplicate and distinct targ
       `due ${previous.nextDueAt}, generation ${previous.generation}; ` +
       `next success ${current.successAt}, generation ${current.generation}`);
   }
-  assert.ok((observations.get("acme/other:issues")?.length ?? 0) >= 2,
-    "an inactive query must advance across its background poll interval");
+  const [opening, changed] = observations.get("acme/other:issues");
+  assert.ok(changed.successAt >= opening.successAt + 120_000, "a changed hidden query must respect its minimum interval");
+  const hidden = Object.values(shared.queries).find(record =>
+    record.query.repository === "acme/other" && record.query.resource === "issues");
+  assert.ok(hidden.snapshot.rows.some(row => row.number === newIssue.number && row.title === newIssue.title));
   assertDebitsStayOutsideReserve(dataStarts(progress));
 });
 
@@ -943,7 +966,7 @@ test("a held core pane switches to Issues and spends only GraphQL", async (t) =>
   const input =
     "i=0; while ! grep -q 'Paused' \"$GH_GLANCE_CAPTURE_OUT\" 2>/dev/null && [ $i -lt 150 ]; " +
     "do i=$((i + 1)); sleep .1; done; printf 2; " +
-    "i=0; while ! grep -Fq '\"pane\":\"isolation\",\"argv\":[\"issue\"' " +
+    "i=0; while ! grep -Fq '\"graphqlOperation\":\"issues.page\"' " +
     "\"$GH_GLANCE_FIXTURE_STATE\" 2>/dev/null && [ $i -lt 200 ]; " +
     "do i=$((i + 1)); sleep .1; done; sleep .5; printf q";
   const result = await startPane(box, "isolation", {
@@ -956,7 +979,10 @@ test("a held core pane switches to Issues and spends only GraphQL", async (t) =>
   const data = dataStarts(state, "isolation");
   assert.equal(data.filter((event) => event.cost.core > 0).length, 0);
   assert.equal(data.filter((event) => event.graphqlOperation === "issues.page").length, 1);
-  assert.equal(data.filter((event) => event.cost.graphql > 0).length, 1);
+  const keys = data.filter(event => event.graphqlOperation === "lists.keys");
+  assert.ok(keys.length <= 1);
+  assert.ok(keys.every(event => event.cost.core === 0 && event.cost.graphql === 1));
+  assert.equal(data.filter(event => event.cost.graphql > 0).length, 1 + keys.length);
   const statuses = result.liveScreen.statusHistory;
   const pausedAt = statuses.findIndex((status) => / Paused(?:\s|$)/.test(status));
   const progressedAt = statuses.findIndex((status, index) =>
@@ -1144,7 +1170,7 @@ test("probe and reservation owner crashes recover without optimistic spend", { t
     recoveredProbe = await observeUntil(
       probeBox.read,
       (state) => probes(state).length === 2 &&
-        dataStarts(state).some((event) => event.pane === "probe-survivor"),
+        actionsRuns(state).some((event) => event.pane === "probe-survivor"),
       85_000,
     );
   } finally {
@@ -1165,10 +1191,10 @@ test("probe and reservation owner crashes recover without optimistic spend", { t
   });
   const reservationStartState = await observeUntil(
     reservationBox.read,
-    (state) => dataStarts(state).some((event) => event.pane === "reservation-owner"),
+    (state) => actionsRuns(state).some((event) => event.pane === "reservation-owner"),
     15_000,
   );
-  const crashedReservation = dataStarts(reservationStartState)
+  const crashedReservation = actionsRuns(reservationStartState)
     .find((event) => event.pane === "reservation-owner");
   const crashedClaim = Object.values(reservationBox.readAcquisition().queries)
     .find((record) => record.query.resource === "actions")?.claim;
@@ -1189,7 +1215,7 @@ test("probe and reservation owner crashes recover without optimistic spend", { t
   try {
     recoveredReservation = await observeUntil(
       reservationBox.read,
-      (state) => dataStarts(state).some((event) => event.pane === "reservation-survivor") &&
+      (state) => actionsRuns(state).some((event) => event.pane === "reservation-survivor") &&
         state.active === 0 && state.dataActive === 0,
       115_000,
     );
@@ -1199,7 +1225,7 @@ test("probe and reservation owner crashes recover without optimistic spend", { t
   const reservationGovernor = reservationBox.readGovernor();
   assert.ok(Object.values(reservationGovernor.reservations).some((reservation) =>
     reservation.status === "started" && reservation.outcome === null));
-  const survivorStart = dataStarts(recoveredReservation)
+  const survivorStart = actionsRuns(recoveredReservation)
     .find((event) => event.pane === "reservation-survivor");
   assert.ok(survivorStart.at >= crashedClaim.leaseUntil,
     `survivor started before the dead claim expired: ${survivorStart.at} < ${crashedClaim.leaseUntil}`);

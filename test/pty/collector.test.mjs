@@ -137,7 +137,7 @@ test("COL-01/06: foreground collector performs governor-backed acquisition while
   assert.match(stderr, /collector listening/);
   const result = await captureAsync({
     cols: 80, rows: 20, signal: "none", settle: 20, configHome: root,
-    args: "--connect local --repo acme/widget --tab actions",
+    args: "--connect local --repo acme/widget --tab actions --background all",
     env: { PATH: fixturePath, GH_GLANCE_FIXTURE_LOG: clientCalls },
     stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Shared") && index($0, "ago") { ok=1 }', 200) +
       "sleep .2; printf q",
@@ -147,6 +147,7 @@ test("COL-01/06: foreground collector performs governor-backed acquisition while
   assert.ok(result.liveScreen.statusHistory.some((line) => /Shared/.test(line)),
     JSON.stringify({ statuses: result.liveScreen.statusHistory, serverLog, clientLog, stderr }));
   assert.match(serverLog, /(?:actions\/runs|issues\.page|pulls\.page)/);
+  assert.doesNotMatch(serverLog, /lists\.keys/);
   assert.equal(clientLog, "");
   service.kill("SIGTERM");
   await waitForExit(service);
