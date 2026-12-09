@@ -10,6 +10,21 @@
 
 **There is also a measurable memory opportunity independent of the refresh policy.** Fourteen running dashboard processes had a combined macOS physical footprint of 2.29 GiB at one observation. In a separate controlled text-layout workload, Ink 7.1.1 retained 37.70 MiB after collection and Ink 8.0.0 retained 1.93 MiB. Those figures measure the workload's incremental heap. They do not predict how much memory a running dashboard would release. The project's renderer is specified at `package.json:52-59` and the terminal contract is described at `docs/decisions/0002-own-the-terminal-lifecycle.md:46-55`.
 
+## How the workload changes the result
+
+**Owner requirement, 9 December 2026.** Background refresh must adapt as users open and close panes, switch repositories and share their account allowance with other tools. The 14-pane memory observation and the 13-repository query are two measurements of one user's activity on one morning. Neither establishes a typical user, a supported maximum, a default batch size or a polling interval.
+
+| What changes while the tool is running | Consequence for an architecture decision |
+| --- | --- |
+| Panes join or leave the same repository and access scope | Identical reads can share one producer. Each pane still has its own renderer and subscription state. A new subscriber can increase the requested page depth or urgency. Closing the last interested pane removes that demand once cleanup completes. See `index.mjs:15207-15226`, `index.mjs:15938` and `test/acquisition.test.mjs:458`. |
+| The same number of panes opens distinct repositories or larger lists | More independent lists and deeper pages increase the work. Batch cost depends on the fields and page sizes requested. A burst can outgrow a previous size estimate. A partial page must keep its continuation and completeness information. See `index.mjs:1096-1125` and `index.mjs:2498-2529`. |
+| Credentials, hosts or other applications change the available budget | Data can be shared only inside the matching authorization scope. Two credentials for one account can still compete for the same quota. Background admission depends on current budget evidence, pending foreground work and holds. See `index.mjs:2796-2808`, `index.mjs:2850-2856`, `index.mjs:2963-3008` and `index.mjs:3851-3854`. |
+| Activity surges, goes quiet or exceeds local capacity | Repeated events for one list can coalesce. A burst across many distinct lists leaves more work outstanding. The current store caps live targets at 32 and subscriptions at 128 and can refuse new demand with a visible capacity state. These are implementation boundaries. Wider supported capacity requires evidence for overload, recovery and memory use. See `index.mjs:8998-9015`, `index.mjs:14394-14399`, `index.mjs:15257-15274`, `index.mjs:15490-15496` and `index.mjs:16653`. |
+
+A portable comparison measures GraphQL points and REST requests per quota principal over time, change-to-visible delay and oldest unchecked list per authorization scope, foreground latency during bursts, and physical footprint per pane and across the session. For an hour of changing demand, batch spending is the sum of the actual charges of the batches that ran. A single observed price multiplied by a fixed cadence describes only the steady workload assumed in that calculation.
+
+The existing offline workload includes one pane, multiple panes watching one repository, the same pane count watching distinct repositories, mixed tabs, changing demand, two machines, external spending and recovery. The open evidence gap is how automatic refresh of never-opened lists behaves from zero to one interested pane, during rapid joins and departures, at and beyond the current capacity boundaries, and after pressure subsides. In particular, foreground work needs to remain responsive and eligible hidden lists need to make progress after a burst. The live sample does not settle those questions. See `test/fixtures/workloads/multi-instance-v1.json:26-65` and `scripts/measure-efficiency.mjs:315-329`.
+
 ## What refreshes today
 
 | Situation | Observable behavior | Source at the baseline |
