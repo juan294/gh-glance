@@ -382,10 +382,7 @@ The selected CI evidence tests remain offline. Run focused policy coverage, then
 node --test test/ci-details.test.mjs test/ci-owner-death.test.mjs \
   test/governor-v8.test.mjs test/ci-request-oracle.test.mjs
 ```
-`node scripts/check-governor-compatibility.mjs` imports the exact
-baseline `0319c9c58d211867ec35776357259b02b235909f` source and package manifest
-from the local git object database, with installed dependencies and an isolated,
-sanitized child environment. It never runs the historical CLI or downloads it.
+`node scripts/check-governor-compatibility.mjs` imports two historical readers from local Git objects. Commit `0319c9c58d211867ec35776357259b02b235909f` covers protocol 7. Release `v0.21.0` at `cf9a388c085a39a5063420ac47802652d30d8b74` covers protocol 8. Each runs with its original source and package manifest, installed dependencies, and an isolated child environment. The check verifies that an older reader refuses the newer ledger and preserves its bytes.
 
 Run `node scripts/qualify-ci-log-transport.mjs` on both supported Node majors.
 It uses two local HTTPS origins, a synthetic test CA/key in

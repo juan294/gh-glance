@@ -1091,6 +1091,12 @@ const GRAPHQL_OBSERVER_POINTS = 1;
 const GRAPHQL_PAGE_SIZE = 50;
 const LIST_KEYS_SLOTS = 32;
 const LIST_KEYS_PAIRS = 10;
+const LIST_KEYS_MIN_PERIOD_MS = 30_000;
+const LIST_KEYS_STALE_MS = 150_000;
+const LIST_KEYS_MAX_AGE_MS = 900_000;
+const LIST_KEYS_CLAIM_TTL_MS = 45_000;
+const LIST_KEYS_FAILURE_RETRY_MS = 60_000;
+const LIST_KEYS_MAX_BYTES = 256 * 1024;
 // The 2026-12-09 probe cost one point for 1 to 32 slots with 10 or 50 pairs.
 // Reserve a second point because settlement rejects a cost above the reservation.
 const GRAPHQL_KEYS_POINTS = 2;
@@ -1237,6 +1243,178 @@ function listKeysVerdict({ entry, observedAt, held }) {
   if (held.total !== entry.total) return "changed";
   const updated = new Map(held.rows.map(row => [row.number, row.updatedAt]));
   return entry.pairs.every(pair => updated.get(pair.number) === pair.updatedAt) ? "same" : "changed";
+}
+
+function listKeysPath(scope) {
+  if (!scope?.coordinationRoot || !normalizeHost(scope.host) || !/^[0-9a-f]{64}$/.test(scope.accessKey ?? "")) {
+    throw new Error("Missing list key partition");
+  }
+  return join(scope.coordinationRoot, `list-keys-${privateIdentityDigest("list-keys-v1", scope.host, scope.accessKey)}.json`);
+}
+
+function emptyListKeys() {
+  return { version: 1, generation: 0, claim: null, attemptedAt: 0, observedAt: null, nextDueAt: 0,
+    outcome: "failed", reason: "unobserved", repositories: {} };
+}
+
+function validStoredList(entry) {
+  return exactKeys(entry, ["total", "pairs"]) && Number.isSafeInteger(entry.total) && entry.total >= 0 &&
+    Array.isArray(entry.pairs) && entry.pairs.length <= LIST_KEYS_PAIRS &&
+    entry.pairs.every(pair => exactKeys(pair, ["number", "updatedAt"]) && validListKeyPair(pair));
+}
+
+function validListKeys(doc) {
+  if (!exactKeys(doc, ["version", "generation", "claim", "attemptedAt", "observedAt", "nextDueAt",
+    "outcome", "reason", "repositories"]) || doc.version !== 1 || !Number.isSafeInteger(doc.generation) ||
+    doc.generation < 0 || !Number.isFinite(doc.attemptedAt) || doc.attemptedAt < 0 ||
+    !Number.isFinite(doc.nextDueAt) || doc.nextDueAt < 0 ||
+    !(doc.generation === 0 ? doc.observedAt === null : Number.isFinite(doc.observedAt) && doc.observedAt >= 0) ||
+    !["ok", "deferred", "failed"].includes(doc.outcome) || doc.outcome === "ok" && doc.observedAt === null ||
+    !(doc.reason === null || typeof doc.reason === "string" && doc.reason.length <= 128) ||
+    !isRecord(doc.repositories) || Object.keys(doc.repositories).length > LIST_KEYS_SLOTS) return false;
+  const claim = doc.claim;
+  if (claim !== null && !(exactKeys(claim, ["pid", "nonce", "leaseUntil"]) && Number.isSafeInteger(claim.pid) &&
+    claim.pid > 0 && validGovernorId(claim.nonce) && Number.isFinite(claim.leaseUntil) && claim.leaseUntil >= doc.attemptedAt)) return false;
+  return Object.entries(doc.repositories).every(([slug, entry]) =>
+    REPO_PATTERN.exec(slug)?.[0] === slug && slug === slug.toLowerCase() &&
+    (exactKeys(entry, ["state"]) && entry.state === "unavailable" ||
+      exactKeys(entry, ["state", "issues", "prs"]) && entry.state === "ok" &&
+      validStoredList(entry.issues) && validStoredList(entry.prs)));
+}
+
+function loadListKeys(path) {
+  let fd;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > LIST_KEYS_MAX_BYTES || typeof process.getuid === "function" && stat.uid !== process.getuid() ||
+        process.platform !== "win32" && (stat.mode & 0o077) !== 0) return { status: "unreadable" };
+    const doc = JSON.parse(readFileSync(fd, "utf8"));
+    return validListKeys(doc) ? { status: doc.outcome, doc } : { status: "unreadable" };
+  } catch (error) {
+    return { status: error?.code === "ENOENT" ? "missing" : "unreadable" };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function readListKeys(scope) {
+  try {
+    const { status, doc } = loadListKeys(listKeysPath(scope));
+    return { ...(doc ?? emptyListKeys()), status };
+  } catch {
+    return { ...emptyListKeys(), status: "unreadable" };
+  }
+}
+
+function updateListKeys(scope, change) {
+  try {
+    const path = listKeysPath(scope);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const result = withPersistenceLock(path, () => {
+      const doc = loadListKeys(path).doc ?? emptyListKeys();
+      const changed = change(doc);
+      if (!changed.ok) return changed;
+      const bytes = JSON.stringify(doc);
+      if (!validListKeys(doc) || Buffer.byteLength(bytes) > LIST_KEYS_MAX_BYTES) return { ok: false, reason: "invalid" };
+      const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        writeFileSync(temp, bytes, { mode: 0o600, flag: "wx" });
+        renameSync(temp, path);
+        return changed;
+      } catch {
+        try { unlinkSync(temp); } catch { /* only the task-owned temp */ }
+        return { ok: false, reason: "unwritable" };
+      }
+    });
+    if (!result.ok && !result.reason) return { ok: false, reason: result.busy ? "busy" : "unwritable" };
+    return result;
+  } catch {
+    return { ok: false, reason: "unwritable" };
+  }
+}
+
+function claimListKeys(scope, { now = Date.now, pid = process.pid, kill = process.kill.bind(process), createId = randomUUID } = {}) {
+  return updateListKeys(scope, doc => {
+    const at = now();
+    if (doc.nextDueAt > at) return { ok: false, reason: "waiting", retryAt: doc.nextDueAt };
+    if (doc.claim?.leaseUntil > at && acquisitionOwnerStatus(doc.claim.pid, kill) !== "dead") {
+      return { ok: false, reason: "waiting", retryAt: doc.claim.leaseUntil };
+    }
+    doc.attemptedAt = at;
+    doc.claim = { pid, nonce: createId(), leaseUntil: at + LIST_KEYS_CLAIM_TTL_MS };
+    return { ok: true, nonce: doc.claim.nonce };
+  });
+}
+
+function publishListKeys(scope, nonce, result, { now = Date.now } = {}) {
+  return updateListKeys(scope, doc => {
+    if (!doc.claim || doc.claim.nonce !== nonce) return { ok: false, reason: "stale" };
+    doc.claim = null;
+    doc.outcome = result.outcome;
+    doc.reason = result.reason ?? null;
+    if (result.outcome === "ok") {
+      doc.generation++;
+      doc.observedAt = now();
+      doc.nextDueAt = doc.observedAt + LIST_KEYS_MIN_PERIOD_MS;
+      doc.repositories = result.repositories;
+    } else {
+      doc.nextDueAt = result.retryAt;
+    }
+    return { ok: true };
+  });
+}
+
+function listKeysServing(view, nowMs) {
+  return view.status === "deferred" || ["ok", "failed"].includes(view.status) &&
+    Number.isFinite(view.observedAt) && nowMs - view.observedAt <= LIST_KEYS_STALE_MS;
+}
+
+function keyedListDueAt({ nowMs, lastOkAt, intervalMs, selected }) {
+  return selected || !Number.isFinite(lastOkAt) ? nowMs : Math.max(nowMs, lastOkAt + intervalMs);
+}
+
+async function refreshListKeys(scope, leaseId, signal, {
+  targets, admit = runAdmittedOperation, fetchPage = fetchGraphqlPage, now = Date.now, ...options
+} = {}) {
+  if (!targets?.length || signal?.aborted) return readListKeys(scope);
+  const claim = claimListKeys(scope, { ...options, now });
+  if (!claim.ok) return readListKeys(scope);
+  const operation = "keys:lists";
+  const failed = reason => ({ outcome: "failed", reason, retryAt: now() + LIST_KEYS_FAILURE_RETRY_MS });
+  let result;
+  try {
+    const { slots, variables } = listKeyVariables(targets);
+    const admitted = await admit({ scope, leaseId, operation, priority: "background", signal, now,
+      waitMs: GOVERNOR_ADMISSION_WAIT_MS,
+      run: async () => {
+        const page = await fetchPage("keys", { variables, host: scope.host, operation, signal });
+        const parsed = parseListKeys(page, slots);
+        if (page.overrun || page.observedCost > GRAPHQL_KEYS_POINTS) {
+          const reset = page.observations?.at(-1)?.resetMs;
+          const retryAt = Number.isFinite(reset) ? reset + BUDGET_RESET_GRACE_MS : now() + LIST_KEYS_FAILURE_RETRY_MS;
+          pauseOperation(operation, retryAt);
+          result = { outcome: "failed", reason: "overrun", retryAt };
+        } else {
+          result = parsed.usable ? { outcome: "ok", repositories: parsed.repositories }
+            : failed(page.reason ?? "unusable");
+        }
+        const measured = { ...page, ok: result.outcome === "ok" };
+        return { ...measured, requestMetrics: graphqlPageRequestMetrics(measured), budgetObservations: page.observations };
+      } });
+    if (admitted.skipped) {
+      const decision = admitted.decision?.value ?? admitted.decision;
+      const deadline = decision?.retryAt ?? decision?.notBefore ?? decision?.resetMs;
+      result = { outcome: "deferred", reason: decision?.reason ?? "admission",
+        retryAt: Math.max(now() + 5000, deadline ?? now() + LIST_KEYS_MIN_PERIOD_MS) };
+    } else if (!admitted.ok && result?.reason !== "overrun") {
+      result = failed("request-failed");
+    }
+  } catch {
+    if (result?.reason !== "overrun") result = failed("transport");
+  }
+  publishListKeys(scope, claim.nonce, result ?? failed("unusable"), { now });
+  return readListKeys(scope);
 }
 
 const GRAPHQL_QUERIES = Object.freeze({
@@ -2837,6 +3015,7 @@ const OPERATION_COSTS = Object.freeze({
   "failure-context:repository": { core: 0, graphql: GRAPHQL_OBSERVER_POINTS },
   // Each page past the first reserves its own envelope, so a denial there is a
   // scheduling outcome rather than an unadmitted overspend.
+  "keys:lists": { core: 0, graphql: GRAPHQL_KEYS_POINTS },
   "page:issues": { core: 0, graphql: GRAPHQL_PAGE_POINTS },
   "page:prs": { core: 0, graphql: GRAPHQL_PAGE_POINTS },
   // The one claimed GraphQL observer. Not free, and not describable as free:
@@ -4487,12 +4666,12 @@ const GOVERNOR_SCOPE_VERSION = 1;
 // 5: scheduling fairness is persisted, because the starvation it prevents
 // happens *between* planning passes -- each manual refresh is its own pass, so
 // a counter that lives only inside one cannot see a run of them.
-const GOVERNOR_STATE_VERSION = 8;
+const GOVERNOR_STATE_VERSION = 9;
 const GOVERNOR_RECEIPT_SHAPE_VERSION = 7;
 // Readable-as-evidence, never written: the shapes a still-running older pane
 // holds. Recognising that such a pane owns a live lease is what the restart
 // boundary depends on.
-const LEGACY_GOVERNOR_VERSIONS = [GOVERNOR_STATE_VERSION, 7, 6, 5, 4, 3, 2];
+const LEGACY_GOVERNOR_VERSIONS = [GOVERNOR_STATE_VERSION, 8, 7, 6, 5, 4, 3, 2];
 // The first version whose file is already in the per-resource observer shape.
 // Anything below it is adapted before it can be read; see readLegacyGovernorState.
 const GOVERNOR_OBSERVER_SPLIT_VERSION = 4;
@@ -5106,10 +5285,10 @@ function serializeGovernorState(state) {
 function migrateGovernorState(raw, nowMs) {
   if (!isRecord(raw) || !Number.isSafeInteger(raw.version) || raw.version < 1) return null;
   if (raw.version >= GOVERNOR_STATE_VERSION) return null;
-  if (raw.version === 7) {
+  if (raw.version === 7 || raw.version === 8) {
     // Receipt shape 7 already carries complete accounting. Validate without
     // pruning, then change only the protocol discriminator.
-    return normalizeGovernorState(raw, nowMs, { prune: false, acceptVersion: 7 })
+    return normalizeGovernorState(raw, nowMs, { prune: false, acceptVersion: raw.version })
       ? { ...structuredClone(raw), version: GOVERNOR_STATE_VERSION } : null;
   }
   if (raw.version === 1) return migrateV1GovernorState(raw, nowMs);
@@ -5534,7 +5713,7 @@ function readGovernorState(path, nowMs, { persistMigration = true } = {}) {
     }
     const migrated = migrateGovernorState(parsed, nowMs);
     if (!migrated) return { ok: false, reason: "corrupt" };
-    if (parsed.version === 7 && Object.values(parsed.leases).some((lease) => lease.expiresAt > nowMs)) {
+    if ([7, 8].includes(parsed.version) && Object.values(parsed.leases).some((lease) => lease.expiresAt > nowMs)) {
       return { ok: false, reason: "restart-required",
         retryAt: Math.max(...Object.values(parsed.leases).map((lease) => lease.expiresAt)) };
     }
@@ -5551,7 +5730,10 @@ function readGovernorState(path, nowMs, { persistMigration = true } = {}) {
 
 // Called only while the canonical scope lock is held. Every first upgraded
 // write consumes the original descriptor, including rejected mutator paths.
-function governorMigrationBackupPath(path,migration){return `${path}${migration.originalVersion===6?'.pre-v7.backup':'.pre-v8.backup'}`;}
+function governorMigrationBackupPath(path, migration) {
+  const version = migration.originalVersion === 8 ? 9 : migration.originalVersion === 6 ? 7 : 8;
+  return `${path}.pre-v${version}.backup`;
+}
 function inspectGovernorMigrationBackup(path,migration){
   const backupPath=governorMigrationBackupPath(path,migration);
   try{
@@ -16784,7 +16966,7 @@ const RECOVERY_COPY = Object.freeze({
   unavailable: ["Repository or endpoint unavailable", "Check the selected repository and permissions", "Repo; check access"],
   "source-incomplete": ["GitHub response incomplete", "Retry source observation automatically", "Incomplete; retry"],
   "unknown-scope": ["GitHub account scope unavailable", "Run gh auth status; retry when identity is verified", "Login; gh auth status"],
-  "backup-conflict": ["Governor backup conflicts", "Preserve the .pre-v8.backup under an unused archival filename before retry; keep the shared quota ledger", "Backup conflict; preserve"],
+  "backup-conflict": ["Governor backup conflicts", "Preserve the reported backup under an unused archival filename before retry; keep the shared quota ledger", "Backup conflict; preserve"],
   "version-mismatch": ["Coordination protocol requires an update", "Update gh-glance. Restart all gh-glance panes with the new version; keep the shared quota ledger", "Old pane; restart"],
   "unsafe-permissions": ["Local coordination permissions are unsafe", "Run gh-glance --doctor; repair directory permissions", "Permissions; doctor"],
   "disk-full": ["Local coordination storage is full", "Run gh-glance --doctor; free local storage", "Disk full; doctor"],
@@ -18133,9 +18315,10 @@ async function runAdmittedOperation({
   // the same time the governor scheduled the slot on.
   now = Date.now,
   wait = (ms, waitSignal) => abortableDelay(ms, waitSignal),
+  admit = admitGovernorOperation,
 }) {
   const attempt = await resolveGovernorAdmission({
-    scope, leaseId, operation, priority, signal, waitMs, now, wait,
+    scope, leaseId, operation, priority, signal, waitMs, now, wait, admit,
   });
   const { admitted } = attempt;
   if (!attempt.started) {
@@ -24345,6 +24528,18 @@ export {
   GRAPHQL_QUERIES,
   GRAPHQL_KEYS_POINTS,
   LIST_KEYS_PAIRS,
+  LIST_KEYS_MIN_PERIOD_MS,
+  LIST_KEYS_STALE_MS,
+  LIST_KEYS_MAX_AGE_MS,
+  LIST_KEYS_CLAIM_TTL_MS,
+  LIST_KEYS_FAILURE_RETRY_MS,
+  listKeysPath,
+  readListKeys,
+  claimListKeys,
+  publishListKeys,
+  listKeysServing,
+  keyedListDueAt,
+  refreshListKeys,
   LIST_KEYS_SLOTS,
   listKeysQuery,
   listKeyVariables,

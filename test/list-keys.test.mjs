@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -106,4 +108,169 @@ test("LK-05 list keys and row mappers agree on the same fixture data and detect 
   save();
   assert.equal(verdict("issues"), "changed");
   assert.equal(verdict("prs"), "changed");
+});
+
+function keyStore(t) {
+  const root = mkdtempSync(join(tmpdir(), "gh-glance-key-store-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const scope = { coordinationRoot: root, host: "github.com", accessKey: "a".repeat(64) };
+  let at = 100000;
+  const options = { pid: 101, now: () => at, kill: () => {} };
+  return { scope, options, advance(ms) { at += ms; }, path: app.listKeysPath(scope) };
+}
+const repoKeys = { "a/b": { state: "ok", issues: { total: 0, pairs: [] }, prs: { total: 0, pairs: [] } } };
+test("KS-01/04 missing, invalid and oversized files recover under the persistence lock", t => {
+  const { scope, options, path } = keyStore(t);
+  assert.equal(app.readListKeys(scope).status, "missing");
+  const { nonce } = app.claimListKeys(scope, options);
+  assert.ok(app.publishListKeys(scope, nonce, { outcome: "ok", repositories: repoKeys }, options).ok);
+  const bytes = readFileSync(path, "utf8");
+  if (process.platform !== "win32") {
+    chmodSync(path, 0o644);
+    assert.equal(app.readListKeys(scope).status, "unreadable");
+    const privateClaim = app.claimListKeys(scope, options);
+    assert.ok(app.publishListKeys(scope, privateClaim.nonce, { outcome: "ok", repositories: repoKeys }, options).ok);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+  }
+  assert.deepEqual(app.readListKeys(scope).repositories, repoKeys);
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  for (const raw of ["{", bytes.replace('"version":1', '"version":3'), bytes.replace('"version":1','"surprise":1,"version":1'),
+    bytes.replace('"total":0', '"total":0,"extra":2'), " ".repeat(300 * 1024)]) {
+    writeFileSync(path, raw);
+    assert.equal(app.readListKeys(scope).status, "unreadable");
+  }
+  writeFileSync(path + ".lock", "");
+  assert.equal(app.claimListKeys(scope, options).ok, false);
+  assert.equal(readFileSync(path, "utf8").length, 300 * 1024);
+  utimesSync(path + ".lock", new Date(0), new Date(0));
+  const recovered = app.claimListKeys(scope, options);
+  assert.equal(recovered.ok, true);
+  assert.equal(app.publishListKeys(scope, recovered.nonce, { outcome: "ok", repositories: repoKeys }, options).ok, true);
+  assert.equal(app.readListKeys(scope).generation, 1);
+});
+
+test("KS-04 a lock open failure reports unwritable and preserves the key document", t => {
+  const { scope, options, path } = keyStore(t);
+  const initial = app.claimListKeys(scope, options);
+  assert.ok(app.publishListKeys(scope, initial.nonce, { outcome: "ok", repositories: repoKeys }, options).ok);
+  const before = readFileSync(path, "utf8");
+  const original = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (...args) => {
+    if (args[0] === path + ".lock") throw Object.assign(Error("fixture read-only filesystem"), { code: "EROFS" });
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(app.claimListKeys(scope, options), { ok: false, reason: "unwritable" });
+    assert.equal(readFileSync(path, "utf8"), before);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("KS-02/03 claims expire or recover a dead reader; stale writes cannot replace a winner", t => {
+  const { scope, options, advance, path } = keyStore(t);
+  const first = app.claimListKeys(scope, options);
+  const second = { ...options, pid: 102 };
+  assert.equal(app.claimListKeys(scope, second).retryAt, options.now() + 45000);
+  const replacement = app.claimListKeys(scope, { ...second, kill: () => { throw Object.assign(Error(), { code: "ESRCH" }); } });
+  assert.equal(replacement.ok, true);
+  advance(45000);
+  const current = app.claimListKeys(scope, options);
+  assert.equal(current.ok, true);
+  const raw = readFileSync(path, "utf8");
+  for (const old of [first, replacement]) {
+    assert.equal(app.publishListKeys(scope, old.nonce, { outcome: "ok", repositories: {} }, options).reason, "stale");
+    assert.equal(readFileSync(path, "utf8"), raw);
+  }
+  assert.equal(app.publishListKeys(scope, current.nonce, { outcome: "ok", repositories: repoKeys }, options).ok, true);
+  const observed = options.now();
+  assert.equal(app.claimListKeys(scope, second).retryAt, observed + 30000);
+  for (const outcome of ["deferred", "failed"]) {
+    advance(30000);
+    const claim = app.claimListKeys(scope, options);
+    const retryAt = options.now() + 10000;
+    assert.equal(app.publishListKeys(scope, claim.nonce, { outcome, reason: "fixture", retryAt }, options).ok, true);
+    const view = app.readListKeys(scope);
+    assert.equal(view.generation, 1);
+    assert.equal(view.observedAt, observed);
+    assert.equal(view.nextDueAt, retryAt);
+    assert.equal(view.status, outcome);
+    assert.deepEqual(view.repositories, repoKeys);
+  }
+});
+
+test("KS-05/06 serving and change deadlines preserve the timed fallback and hidden minimum interval", () => {
+  const nowMs = 1000000;
+  for (const [status, age, expected] of [["ok",150000,true],["ok",150001,false],["failed",100000,true],["failed",151000,false],
+    ["failed",null,false],["deferred",900000,true],["missing",0,false],["unreadable",0,false]]) {
+    assert.equal(app.listKeysServing({ status, observedAt: age === null ? null : nowMs-age }, nowMs), expected);
+  }
+  for (const [selected, age, delay] of [[true,10000,0],[false,null,0],[false,10000,110000],[false,200000,0]]) {
+    assert.equal(app.keyedListDueAt({ selected, nowMs, lastOkAt: age === null ? null : nowMs-age, intervalMs: 120000 }), nowMs + delay);
+  }
+});
+
+test("KS-07 refresh claims once, meters partial success and records only advisory failures", async t => {
+  const { scope, options, advance } = keyStore(t);
+  let page = { status: 200, ok: false, failure: Error("partial"), data: {
+    r0: { issues: connection(0), pullRequests: connection(0) }, r1: null },
+    observations: [{ resource: "graphql" }], observedCost: 1 };
+  let calls = 0, settled, refused = false, rejectAfterRun = false;
+  const refresh = (targets = ["a/b", "c/d"]) => app.refreshListKeys(scope, "lease", undefined, {
+    ...options, targets,
+    admit: async ({ operation, priority, run }) => {
+      assert.equal(operation, "keys:lists");
+      assert.equal(priority, "background");
+      if (refused) return { ok: false, skipped: true, decision: { value: { reason: "reserve", resetMs: options.now()+10000 } } };
+      settled = await run();
+      if (rejectAfterRun) throw Error("terminalization failed");
+      return settled.overrun ? { ok: false, error: Error("settlement blocked") } : { ok: true, value: settled };
+    },
+    fetchPage: async (kind, { variables }) => {
+      assert.equal(kind, "keys");
+      assert.equal(variables.u1, true);
+      assert.equal(variables.u2, false);
+      calls++;
+      assert.equal((await refresh()).claim.pid, options.pid);
+      if (page instanceof Error) throw page;
+      return page;
+    },
+  });
+  assert.equal((await refresh([])).status, "missing");
+  let view = await refresh();
+  assert.equal(calls, 1);
+  assert.equal(view.status, "ok");
+  assert.equal(view.repositories["c/d"].state, "unavailable");
+  assert.equal(settled.ok, true);
+  assert.equal(settled.requestMetrics.graphqlUnits, 1);
+  assert.deepEqual(settled.budgetObservations, page.observations);
+  advance(30000);
+  refused = true;
+  view = await refresh();
+  assert.equal(view.status, "deferred");
+  assert.equal(view.nextDueAt, options.now()+10000);
+  assert.equal(calls, 1);
+  advance(10000);
+  refused = false;
+  for (const failure of [Error("transport"), { status: 502, data: null }]) {
+    page = failure;
+    view = await refresh();
+    assert.equal(view.status, "failed");
+    assert.equal(view.nextDueAt, options.now()+60000);
+    advance(60000);
+  }
+  page = { status: 200, data: {} };
+  rejectAfterRun = true;
+  assert.equal((await refresh()).status, "failed");
+  rejectAfterRun = false;
+  advance(60000);
+  const resetMs = options.now()+180000;
+  page = { status: 200, data: {}, overrun: true, observedCost: 3, observations: [{ resource: "graphql", resetMs }] };
+  view = await refresh();
+  assert.equal(view.reason, "overrun");
+  assert.ok(view.nextDueAt >= resetMs);
+  assert.ok(app.operationPausedUntil("keys:lists", options.now()) >= resetMs);
+  app.operationPausedUntil("keys:lists", view.nextDueAt + 1);
 });

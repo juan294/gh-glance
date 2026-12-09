@@ -326,3 +326,18 @@ test("E2E-05: Phase 1 startup metrics compare only under the exact capture ident
   assert.deepEqual(efficiencyReleaseGate({ ...compatible, improvementPercent: 0 }),
     { passed: false, reason: "non-positive-request-improvement" });
 });
+
+for (let i = 1; i <= 10; i++) {
+  test(`E2E-KEYS-${String(i).padStart(2, "0")} hidden list keys K${i}`, async () => {
+    const { runListKeysMeasurement } = await import("../scripts/measure-efficiency.mjs");
+    const [result] = await runListKeysMeasurement({ scenarioIds: [`K${i}`] });
+    assert.equal(result.id, `K${i}`);
+    assert.equal(result.passed, true, JSON.stringify(result));
+    assert.ok(result.keyReads > 0);
+    assert.equal(result.keyUnits, result.keyReads);
+    if (result.id === "K5") {
+      assert.ok(result.scheduledGrants > 0 && result.startedGrants > 0);
+      assert.equal(result.underReserveGrants, 0);
+    }
+  });
+}

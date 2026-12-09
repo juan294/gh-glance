@@ -11,6 +11,19 @@ import { promisify } from "node:util";
 
 import {
   ACQUISITION_CLAIM_TTL_MS,
+  fetchGraphqlPage,
+  LIST_KEYS_MIN_PERIOD_MS,
+  failProbeClaim,
+  listKeysVerdict,
+  listKeysServing,
+  keyedListDueAt,
+  readListKeys,
+  refreshListKeys,
+  runAdmittedOperation,
+  operationCost,
+  releaseLease,
+  ISSUE_ROW,
+  PR_ROW,
   acquisitionDiagnostics,
   acquisitionQueryForTab,
   acquisitionStorePath,
@@ -463,7 +476,7 @@ function createOracleTransport(oracle, clock, credential, observations, response
           const complete = () => {
             try {
               const stdout = includedResponse(response);
-              if (response.disconnect || response.status !== 200) {
+              if (response.disconnect || response.partialKeys || response.status !== 200) {
                 const error = new Error(response.disconnect ? "fixture transport disconnected" :
                   `fixture HTTP ${response.status}`);
                 error.stdout = stdout;
@@ -1685,6 +1698,361 @@ export async function runEfficiencyMeasurement({
   }
 }
 
+const KEY_LISTS = ["issues", "prs"];
+const KEY_WORKLOAD = join(REPOSITORY_ROOT, "test/fixtures/workloads/hidden-list-keys-v1.json");
+
+function keyWorkloadPanes(scenario, elapsed) {
+  if (elapsed < (scenario.joinMs ?? 0) || elapsed >= (scenario.leaveMs ?? Infinity)) return 0;
+  if (!scenario.peakPanes) return scenario.panes;
+  const step = Math.floor(elapsed / scenario.stepMs);
+  const increase = scenario.peakPanes - scenario.panes;
+  return step <= increase ? scenario.panes + step : Math.max(scenario.panes, scenario.peakPanes - (step - increase));
+}
+
+function keyWorkloadChanges(scenario, duration) {
+  const events = [];
+  let seed = scenario.seed;
+  const random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 2**32; };
+  for (let i = 0; i < (scenario.changes ?? 0); i++) {
+    // Stratify the independent edits across the hour and rotate the affected
+    // lists. Repeated changes to one busy list are a separate load below.
+    const spacing = (duration - 480000) / scenario.changes;
+    events.push({ at: Math.floor(420000 + (i + random()*0.8)*spacing),
+      repo: scenario.duplicate ? 0 : 1 + i % (scenario.panes - 1), kind: KEY_LISTS[i % 2], single: true });
+  }
+  for (let offset = 0; offset < (scenario.busyDurationMs ?? 0); offset += scenario.busyStepMs) {
+    events.push({ at: scenario.busyStartMs + offset, repo: 0, kind: "issues", single: false });
+  }
+  return events.sort((a,b) => a.at-b.at);
+}
+
+async function measureKeyScenario(scenario, workload, root) {
+  // A fixed historical hour keeps both governor time and the envelope's
+  // wall-clock sanity bound valid across runs.
+  const start = 1_780_000_000_000;
+  const clock = createVirtualScheduler(start, 40000);
+  const elapsed = () => clock.now() - start;
+  const pathOptions = { env: { XDG_CONFIG_HOME: root } };
+  const oracle = createOracleState({ now: start });
+  const account = oracle.accounts.octocat;
+  if (scenario.resetAtMs) account.graphql.resetMs = start + scenario.resetAtMs;
+  const coordinator = createIdentityCoordinator({ host: "github.com", pathOptions, now: clock.now,
+    env: { GH_TOKEN: "synthetic-list-keys" }, requestIdentity: async () => {
+      const response = handleOracleRequest(oracle, { argv: ["api","-i","user"], now: clock.now() });
+      return { status: response.status, body: JSON.parse(response.body), rateLimit: { resource: "core", ...observerBudget(response, "core") } };
+    } });
+  const panes = new Map(), joins = [], leaves = [], changes = keyWorkloadChanges(scenario, workload.durationMs);
+  const repoName = i => `acme/project-${i}`;
+  const sourceKey = (repository, kind) => oracleEntityKey({ host: "github.com", repository, path: "graphql",
+    operation: kind === "issues" ? "issues.page" : "pulls.page", pageSize: 50, cursor: null });
+  const source = (repo, kind, at) => {
+    const key = sourceKey(repoName(repo), kind);
+    oracle.entities[key] = { version: (oracle.entities[key]?.version ?? 0) + 1,
+      payload: [{ number: 1, title: `row-${at}`, updatedAt: new Date(start + at).toISOString(),
+        url: `https://github.com/${repoName(repo)}/${kind === "prs" ? "pull" : kind}/1`,
+        author: { login: "fixture" }, labels: { nodes: [] }, isDraft: false, headRefName: "develop", reviewDecision: null }] };
+  };
+  const totals = { fills: 0, singlesFetched: 0, busyFetches: 0, badReads: 0, missingSeen: 0, restoredSeen: 0,
+    deferredTicks: 0, lostServing: 0, failedObserverTicks: 0, badSettlements: 0, failedReads: 0, scheduledGrants: 0, startedGrants: 0, underReserveGrants: 0 };
+  const delays = [], accounted = new Set(), detected = new Set(), publishedSingles = new Set();
+  const expectedChange = new Map(), keyEvents = [], keyOutcomes = [];
+  let death = null, deadPid = null, finishDead, suspended, recoveredAt = null;
+  let externalSpend = false, reset = false, changeIndex = 0, observerFailed = false;
+  const kill = pid => { if (pid === deadPid) throw Object.assign(Error("departed"), { code: "ESRCH" }); };
+  try {
+    const resolved = await coordinator.refresh();
+    if (!resolved.ok) throw Error(`fixture identity: ${resolved.reason}`);
+    const scope = { ...createQuotaScope(resolved.value, { root: coordinator.root, now: clock.now, identityProvider: coordinator.current }),
+      identityCoordinator: coordinator, providerType: "gh", httpWait: async ms => clock.elapse(Math.ceil(ms)),
+      executeGh: createOracleTransport(oracle, clock, () => "fixture-full").executeGh };
+    const registerPane = i => {
+      const pid = 10000+i, repository = repoName(scenario.duplicate ? 0 : i);
+      const leaseId = deterministicUuid(scenario.id, "pane", i);
+      const engine = createAcquisitionEngine({ pathOptions, pid, kill, now: clock.now,
+        setInterval: (callback, ms) => clock.setInterval(() => { if (deadPid !== pid) callback(); }, ms), clearInterval: clock.clearInterval });
+      const pane = { pid, engine, leaseId, repository, held: {}, ids: {} };
+      panes.set(i, pane);
+      if (!maintainControlLease(scope, leaseId, 5000, "actions", clock.now()).ok) throw Error("key workload lease refused");
+      for (const kind of KEY_LISTS) {
+        if (!oracle.entities[sourceKey(repository, kind)]) source(scenario.duplicate ? 0 : i, kind, 0);
+        const subscribed = engine.subscribe(acquisitionQueryForTab(kind, resolved.value, repository),
+          { active: false, floorMs: 5000 }, snapshot => { pane.held[kind] = snapshot; }, { resumeFreshSnapshot: true });
+        if (!subscribed.ok) throw Error(`key workload subscribe: ${subscribed.reason}`);
+        pane.ids[kind] = subscribed.value.id;
+        pane.held[kind] = subscribed.value.snapshot;
+      }
+      joins.push({ repository, at: elapsed() });
+    };
+    const removePane = i => {
+      const pane = panes.get(i);
+      if (!pane) return;
+      pane.engine.close();
+      releaseLease(scope, pane.leaseId);
+      panes.delete(i);
+      leaves.push({ repository: pane.repository, at: elapsed() });
+    };
+    const observe = pane => {
+      const at = clock.now();
+      const claim = claimProbe(scope, pane.leaseId, at, "graphql");
+      if (!claim.ok) throw Error(`key observer claim: ${claim.reason}`);
+      if (claim.value.status !== "claimed") return;
+      if (elapsed() >= scenario.observerFailureMs && elapsed() < scenario.observerRecoveryMs) {
+        if (!failProbeClaim(scope,pane.leaseId,claim.value.nonce,at,"graphql").ok) throw Error("observer failure not recorded");
+        observerFailed = true;
+        return;
+      }
+      const response = handleOracleRequest(oracle, { argv: OBSERVER_GRAPHQL, now: at });
+      const budget = observerBudget(response, "graphql");
+      const published = publishProbe(scope, pane.leaseId, claim.value.nonce, { graphql: budget }, at, "graphql");
+      if (!published.ok) throw Error(`key observer publication: ${published.reason}`);
+      observerFailed = false;
+    };
+    const admitted = async args => {
+      let sawStart = false, countedBreach = false;
+      const recordGrant = status => {
+        if (status === "started") { sawStart = true; totals.startedGrants++; }
+        else totals.scheduledGrants++;
+        if (!countedBreach && account.graphql.remaining - operationCost(args.operation).graphql < account.graphql.limit * 0.2) {
+          totals.underReserveGrants++;
+          countedBreach = true;
+        }
+      };
+      const result = await runAdmittedOperation({ ...args,
+        admit: (...input) => {
+          const decision = admitGovernorOperation(...input);
+          const grant = decision.value;
+          // Capture the real reservation before the bounded wait can cancel it.
+          if (decision.ok && grant.reservationId && ["scheduled", "waiting", "started"].includes(grant.status)) {
+            recordGrant(grant.status);
+          }
+          return decision;
+        },
+        wait: async delay => { clock.elapse(Math.ceil(delay)); return true; },
+        run: signal => {
+          if (!sawStart) recordGrant("started");
+          return args.run(signal);
+        } });
+      if (args.operation === "keys:lists" && result.ok) {
+        const receipt = inspectGovernor(scope, clock.now()).value.reservations[result.reservationId];
+        if (receipt?.status !== "completed" || receipt?.outcome !== "measured-success" || receipt?.actualCosts?.graphql !== 1 ||
+            receipt?.receipt.dispatches.length !== 1 || receipt.receipt.dispatches[0].terminalAt === null) totals.badSettlements++;
+      }
+      return result;
+    };
+    const readKeys = async pane => {
+      const before = oracle.events.length;
+      const view = await refreshListKeys(scope, pane.leaseId, undefined, { pid: pane.pid, kill, now: clock.now,
+        targets: pane.engine.liveTargets(scope), admit: admitted,
+        fetchPage: async (kind, options) => {
+          const page = await fetchGraphqlPage(kind, options);
+          if (death === null && elapsed() >= scenario.deathAtMs) {
+            death = elapsed();
+            deadPid = pane.pid;
+            await new Promise(resolve => { finishDead = resolve; });
+          }
+          return page;
+        } });
+      if (view.status !== keyOutcomes.at(-1)?.status || view.reason !== keyOutcomes.at(-1)?.reason) {
+        keyOutcomes.push({ at: elapsed(), status: view.status, reason: view.reason, retry: view.nextDueAt-start });
+      }
+      if (view.status === "failed" && deadPid !== pane.pid) totals.failedReads++;
+      const event = oracle.events.slice(before).find(e => e.operation === "lists.keys");
+      if (event && deadPid !== pane.pid) {
+        const states = view.repositories;
+        if (view.status !== "ok" || event.repositories.some(r => states[r]?.state !==
+            (oracle.unavailableRepositories?.includes(r) ? "unavailable" : "ok"))) totals.badReads++;
+        if (scenario.missingAtMs !== undefined) {
+          const expected = Array.from({ length: scenario.panes }, (_, i) => repoName(i));
+          if (Object.keys(states).length !== expected.length || event.repositories.length !== expected.length ||
+              expected.some(r => !event.repositories.includes(r) || states[r]?.state !==
+                (oracle.unavailableRepositories.includes(r) ? "unavailable" : "ok"))) totals.badReads++;
+          if (states[repoName(0)]?.state === "unavailable") totals.missingSeen++;
+          if (elapsed() >= scenario.restoreAtMs && states[repoName(0)]?.state === "ok") totals.restoredSeen++;
+        }
+        if (death !== null && recoveredAt === null) recoveredAt = elapsed();
+      }
+      return view;
+    };
+    const fetchRows = async (pane, kind, newerThan) => {
+      const operation = `page:${kind}`;
+      let skipped = false;
+      try {
+        const publication = await pane.engine.refresh(pane.ids[kind], { newerThan, acquire: async () => {
+          const [owner, name] = pane.repository.split("/");
+          const result = await admitted({ scope, leaseId: pane.leaseId, operation, priority: "background", now: clock.now,
+            run: async () => {
+              const page = await fetchGraphqlPage(kind, { operation, variables: { owner, name, first: 50, after: null } });
+              return { ...page, budgetObservations: page.observations };
+            } });
+          if (!result.ok || !result.value.ok) {
+            skipped = result.skipped === true;
+            throw Error(`row read refused: ${result.decision?.value?.reason ?? result.error?.message ?? result.value?.reason}`);
+          }
+          const list = result.value.data.repository[kind === "issues" ? "issues" : "pullRequests"];
+          const rows = list.nodes.map(kind === "issues" ? ISSUE_ROW : PR_ROW);
+          const at = clock.now();
+          return { rows, totalCount: list.totalCount, pageInfo: null, raw: JSON.stringify(rows), entities: [],
+            lastSuccessAt: at, lastChangedAt: at, nextDueAt: at+120000, hold: null, capabilities: {},
+            meta: { at, truncated: false }, securityNotes: [], securityBlind: false };
+        } });
+        if (!publication.ok) throw Error(`row publication failed: ${publication.reason}`);
+        if (publication.value.role === "producer") {
+          const target = pane.repository + "/" + kind;
+          accounted.add(target);
+          const change = expectedChange.get(target);
+          if (change?.single && publication.value.snapshot.rows[0]?.updatedAt === new Date(start+change.at).toISOString() &&
+              pane.held[kind]?.rows[0]?.updatedAt === publication.value.snapshot.rows[0].updatedAt) publishedSingles.add(change);
+        }
+      } catch (error) { if (!skipped) throw error; }
+    };
+    for (let tick = 0; tick < workload.durationMs; tick += workload.tickMs) {
+      await clock.advanceTo(start+tick);
+      const wanted = keyWorkloadPanes(scenario, tick);
+      for (const i of [...panes.keys()]) if (i >= wanted) removePane(i);
+      for (let i = 0; i < wanted; i++) if (!panes.has(i) && 10000+i !== deadPid) registerPane(i);
+      if (!panes.size) continue;
+      if (tick >= scenario.spendAtMs && !externalSpend) {
+        account.graphql.remaining = 900;
+        account.graphql.used = account.graphql.limit - 900;
+        externalSpend = true;
+      }
+      if (tick >= scenario.resetAtMs && !reset) {
+        Object.assign(account.graphql, { remaining: 5000, used: 0, resetMs: start + scenario.resetAtMs + 3600000 });
+        reset = true;
+      }
+      oracle.unavailableRepositories = tick >= scenario.missingAtMs && tick < scenario.restoreAtMs ? [repoName(0)] : [];
+      while (changeIndex < changes.length && changes[changeIndex].at <= tick) {
+        const change = changes[changeIndex++];
+        source(change.repo, change.kind, change.at);
+        expectedChange.set(repoName(change.repo) + "/" + change.kind, change);
+      }
+      const live = [...panes.values()].filter(pane => pane.pid !== deadPid);
+      if (tick % 40000 === 0) for (const pane of live) {
+        if (!maintainControlLease(scope,pane.leaseId,5000,"actions",clock.now()).ok) throw Error("key workload heartbeat refused");
+      }
+      observe(live[0]);
+      for (const pane of live) {
+        let view = readListKeys(scope);
+        if (clock.now() >= view.nextDueAt && (!view.claim || view.claim.leaseUntil <= clock.now() || view.claim.pid === deadPid)) {
+          if (scenario.deathAtMs !== undefined && death === null && tick >= scenario.deathAtMs) {
+            suspended = readKeys(pane);
+            // Real work before the injected loss includes a dispatch and a
+            // complete fixture response. Yield only until suspended or deferred.
+            let done = false;
+            suspended.finally(() => { done = true; });
+            while (!finishDead && !done) await clock.flush();
+            if (finishDead) continue;
+          } else view = await readKeys(pane);
+        }
+        if (pane.pid === deadPid) continue;
+        if (recoveredAt !== null && finishDead) { finishDead(); finishDead = null; await suspended; }
+        if (tick >= scenario.spendAtMs && tick < scenario.resetAtMs) {
+          if (view.status === "deferred") totals.deferredTicks++;
+          if (!listKeysServing(view,clock.now())) totals.lostServing++;
+        }
+        if (observerFailed) totals.failedObserverTicks++;
+        const repo = view.repositories[pane.repository];
+        if (!listKeysServing(view,clock.now()) || repo?.state !== "ok") continue;
+        for (const kind of KEY_LISTS) {
+          const snapshot = pane.held[kind];
+          const entry = repo[kind];
+          const verdict = listKeysVerdict({ entry, observedAt: view.observedAt, held: {
+            rows: snapshot?.rows ?? null, total: snapshot?.totalCount, lastSuccessAt: snapshot?.lastSuccessAt } });
+          if (verdict !== "changed") continue;
+          const change = expectedChange.get(pane.repository+"/"+kind);
+          if (change?.single && !detected.has(change) && entry.pairs[0]?.updatedAt === new Date(start+change.at).toISOString()) {
+            detected.add(change);
+            delays.push(elapsed()-change.at);
+          }
+          if (keyedListDueAt({ nowMs: clock.now(), lastOkAt: snapshot?.lastSuccessAt, intervalMs: 120000, selected: false }) <= clock.now()) {
+            await fetchRows(pane,kind,view.observedAt);
+          }
+        }
+      }
+    }
+    if (finishDead) { finishDead(); finishDead = null; await suspended; }
+    for (const event of oracle.events) if (event.operation === "lists.keys") keyEvents.push({ ...event, offset: event.at-start });
+    const rowEvents = oracle.events.filter(e => ["issues.page","pulls.page"].includes(e.operation));
+    totals.fills = accounted.size;
+    totals.singlesFetched = publishedSingles.size;
+    const singles = changes.filter(c => c.single);
+    const exactSingleFetches = singles.every((c, i) => {
+      const next = singles.slice(i+1).find(n => n.kind === c.kind && n.repo === c.repo);
+      const operation = c.kind === "issues" ? "issues.page" : "pulls.page";
+      return rowEvents.filter(e => e.operation === operation && e.repository === repoName(c.repo) &&
+        e.at >= start+c.at && (!next || e.at < start+next.at)).length === 1;
+    });
+    totals.busyFetches = rowEvents.filter(e => e.repository === repoName(0) && e.operation === "issues.page" &&
+      e.at >= start+scenario.busyStartMs && e.at < start+scenario.busyStartMs+scenario.busyDurationMs).length;
+    const keyReads = keyEvents.length, keyUnits = keyEvents.reduce((sum,e) => sum+e.cost.graphql,0);
+    const firstAfter = at => keyEvents.find(e => e.offset >= at)?.offset ?? Infinity;
+    const contains = (repo, from, until) => keyEvents.some(e => e.offset >= from && e.offset <= until && e.repositories.includes(repo));
+    const inside = (a,b) => keyEvents.filter(e => e.offset >= a && e.offset < b).length;
+    const details = { keyReads, keyUnits, rowReads: rowEvents.length, ...totals, keyOutcomes };
+    let criterion = false;
+    switch (scenario.id) {
+      case "K1": criterion = keyReads >= 100 && keyReads <= 121 && totals.fills === 26 && rowEvents.length === 26; break;
+      case "K2": criterion = inside(0,scenario.joinMs) === 0 && firstAfter(scenario.joinMs)-scenario.joinMs <= 35000 &&
+        keyEvents.every(e => e.offset <= scenario.leaveMs+90000); break;
+      case "K3": criterion = joins.every(j => contains(j.repository,j.at,j.at+35000)) &&
+        leaves.every(l => keyEvents.every(e => e.offset <= l.at+90000 || !e.repositories.includes(l.repository))); break;
+      case "K4": case "K10":
+        Object.assign(details, { detected: delays.length, delayP95Ms: percentile(delays,0.95), delayMaxMs: Math.max(0,...delays) });
+        criterion = exactSingleFetches && publishedSingles.size === scenario.changes && delays.length === scenario.changes &&
+          (scenario.id === "K4" ? details.delayP95Ms <= 35000 && details.delayMaxMs <= 40000 && totals.busyFetches > 0 && totals.busyFetches <= 11 &&
+            rowEvents.length <= totals.fills+scenario.changes+12 : keyReads <= 121 && rowEvents.length === totals.fills+scenario.changes);
+        break;
+      case "K5":
+        details.firstAfterResetMs = firstAfter(scenario.resetAtMs)-scenario.resetAtMs;
+        criterion = inside(scenario.spendAtMs,scenario.resetAtMs) === 0 && totals.deferredTicks > 0 && totals.lostServing === 0 &&
+          details.firstAfterResetMs <= 40000 && keyEvents.every(e => e.before.graphql.remaining >= 1002);
+        break;
+      case "K6":
+        details.recoveryDelayMs = firstAfter(scenario.observerRecoveryMs)-scenario.observerRecoveryMs;
+        criterion = totals.failedObserverTicks > 0 && inside(scenario.observerFailureMs,scenario.observerRecoveryMs) === 0 && details.recoveryDelayMs <= 65000;
+        break;
+      case "K7":
+        details.readerRecoveryMs = recoveredAt === null || death === null ? null : recoveredAt-death;
+        criterion = details.readerRecoveryMs !== null && details.readerRecoveryMs <= 85000 && keyReads <= 121; break;
+      case "K8": criterion = totals.missingSeen > 0 && totals.restoredSeen > 0 && totals.badReads === 0 && totals.badSettlements === 0; break;
+      case "K9": criterion = keyReads <= 121 && keyEvents.every(e => e.repositories.length === 32 && e.cost.graphql === 1); break;
+    }
+    return { id: scenario.id, ...details, passed: criterion && keyReads > 0 && keyUnits === keyReads && totals.failedReads === 0 &&
+      totals.badSettlements === 0 && totals.badReads === 0 && totals.underReserveGrants === 0 };
+  } finally {
+    if (finishDead) { finishDead(); await suspended; }
+    for (const pane of panes.values()) pane.engine.close();
+    coordinator.close();
+  }
+}
+
+export async function runListKeysMeasurement({ scenarioIds = null } = {}) {
+  const workload = JSON.parse(readFileSync(KEY_WORKLOAD, "utf8"));
+  const root = mkdtempSync("/tmp/gge-keys-");
+  try {
+    const results = [];
+    for (const scenario of workload.scenarios) {
+      if (!scenarioIds || scenarioIds.includes(scenario.id)) {
+        results.push(await measureKeyScenario(scenario,workload,join(root,scenario.id)));
+      }
+    }
+    return results;
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+function formatHiddenListKeys(results) {
+  if (!results) return [];
+  const churn = results.find(s => s.id === "K4");
+  const pressure = results.find(s => s.id === "K5");
+  return ["", "## Hidden list keys", "",
+    `The simulated panes check every ${LIST_KEYS_MIN_PERIOD_MS / 1000} seconds when the governor admits the read.`, "",
+    "| Scenario | Result | Key reads | Key points | Row reads |", "| --- | --- | ---: | ---: | ---: |",
+    ...results.map(s => `| ${s.id} | ${s.passed ? "Pass" : "Fail"} | ${s.keyReads} | ${s.keyUnits} | ${s.rowReads} |`),
+    "",
+    ...(churn ? [`The panes detected ${churn.detected} single changes. Detection took ${churn.delayP95Ms} ms at the 95th percentile and ${churn.delayMaxMs} ms at most. The list that changed every 10 seconds fetched its rows ${churn.busyFetches} times in 20 minutes.`, ""] : []),
+    ...(pressure ? [`The governor granted ${pressure.underReserveGrants} requests below the reserve. The first key read after the reset took ${pressure.firstAfterResetMs} ms to start.`] : [])];
+}
+
 export function formatEfficiencyMarkdown(report) {
   const freshness = report.freshness.sourceToDisplayMs;
   return [
@@ -1712,6 +2080,7 @@ export function formatEfficiencyMarkdown(report) {
       ? "not claimed" : `${report.compatibleStartup.comparison.improvementPercent}%`}`,
     "",
     report.baselineComparison.note,
+    ...formatHiddenListKeys(report.hiddenListKeys),
     "",
   ].join("\n");
 }
@@ -1731,12 +2100,13 @@ function parseOutputs(argv) {
 async function main() {
   const outputs = parseOutputs(process.argv.slice(2));
   const report = await runEfficiencyMeasurement();
+  report.hiddenListKeys = await runListKeysMeasurement();
   const json = `${JSON.stringify(report, null, 2)}\n`;
   const markdown = formatEfficiencyMarkdown(report);
   if (outputs.json) writeFileSync(outputs.json, json);
   if (outputs.markdown) writeFileSync(outputs.markdown, markdown);
   if (!outputs.json && !outputs.markdown) process.stdout.write(`${markdown}\n\`\`\`json\n${json}\`\`\`\n`);
-  if (!report.releaseGate.passed) process.exitCode = 1;
+  if (!report.releaseGate.passed || report.hiddenListKeys.some(s => !s.passed)) process.exitCode = 1;
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

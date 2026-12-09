@@ -141,11 +141,11 @@ None in the terminal. The owner reads the "Hidden list keys" section of the effi
 
 ## Completion
 
-- [ ] `keys:lists` priced; protocol 9 with migration, gate, backup name and copy; GV9-01 to GV9-08 and GV9-PTY-01; moved version assertions
-- [ ] Compatibility script with the 0.21.0 baseline, green
-- [ ] Key document read, claim, publish and the two helpers, with KS-01 to KS-06
-- [ ] `refreshListKeys` with KS-07
-- [ ] Simulated hour with K1 to K10 green; report saved; period decided by the rule
-- [ ] ADR 0001, 0003, 0004 addenda and `CONTRIBUTING.md`
-- [ ] Full sequence green on Node 24; `npm test` green on Node 22
-- [ ] Independent review and simplify pass
+- [x] `keys:lists` priced; protocol 9 with migration, gate, backup name and copy; GV9-01 to GV9-08 and GV9-PTY-01; moved version assertions
+- [x] Compatibility script with the 0.21.0 baseline, green
+- [x] Key document read, claim, publish and the two helpers, with KS-01 to KS-06
+- [x] `refreshListKeys` with KS-07
+- [x] Simulated hour with K1 to K10 green; report saved; period decided by the rule
+- [x] ADR 0001, 0003, 0004 addenda and `CONTRIBUTING.md`
+- [x] Full sequence green on Node 24; `npm test` green on Node 22
+- [x] Independent review and simplify pass

@@ -29,6 +29,10 @@ single combined query reinstates exactly that barrier.
 **No-go.** The `gh` CLI stays the data layer. Actions, Issues, PRs and the three
 alert endpoints keep their own invocations.
 
+### Shared list change check (2026-12-09)
+
+Standalone panes may share one governed GraphQL request to detect changes to open Issues and Pull requests. It returns counts, item numbers and update times. Each tab still fetches and commits its own rows. A slow or unavailable repository cannot delay another tab's publication.
+
 ## Why
 
 ### The premise does not hold: workflow runs are unreachable from GraphQL

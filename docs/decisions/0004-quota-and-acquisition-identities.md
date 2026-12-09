@@ -269,3 +269,9 @@ governor; elapsed time in the acquisition store does not forgive it. New
 started claims still require a durable exact governor receipt before transport.
 A failed acquisition-start write starts no HTTP call, and its already-admitted
 but never-issued quota envelope settles to zero through the original scope.
+
+## Amendment: access scope for shared list keys (2026-12-09)
+
+Each host and access key has a private list key file. Two credentials for the same quota principal can have different repository permissions, so each credential reads and shares keys only inside its own access partition.
+
+The change check may read the Issues and Pull requests connections together. Each tab publishes rows independently through its own acquisition path. If GitHub returns a partial answer, valid repositories keep their observations and a missing repository stays unknown. Its tabs can refresh on their ordinary timers.

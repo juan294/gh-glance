@@ -472,3 +472,11 @@ The native adapter retains its charge until actual connection closure is proven
 or the existing causal/window recovery rules permit retirement. A canceled
 promise or pane restart alone proves neither closure nor a refund. Selected
 logs remain session-only; the ledger stores accounting rather than log text.
+
+## Amendment: list key read and protocol 9 (2026-12-09)
+
+Protocol 9 adds the background operation `keys:lists`. It reserves two GraphQL points. A measured one-point response returns one point of pacing credit. The receipt format stays at version 7.
+
+A live lease from protocol 7 or 8 blocks migration until the lease closes or expires. Migration preserves the ledger at its canonical path, including reservations, debt and observations. It changes only the version field for those two protocols. Before the first upgraded write, the original bytes go to `.pre-v9.backup` for protocol 8 or `.pre-v8.backup` for protocol 7. A conflicting backup blocks the write and the recovery message identifies its path. Restart all panes with the upgraded version and keep the shared ledger.
+
+The separate list key file contains advisory observations and a short reader lease. The quota ledger remains responsible for all admission and accounting, including when a reader dies or the key file is unreadable.

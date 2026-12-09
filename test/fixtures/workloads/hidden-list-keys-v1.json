@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "durationMs": 3600000,
+  "tickMs": 5000,
+  "scenarios": [
+    { "id": "K1", "panes": 13 },
+    { "id": "K2", "panes": 1, "joinMs": 600000, "leaveMs": 2400000 },
+    { "id": "K3", "panes": 2, "peakPanes": 8, "stepMs": 300000 },
+    { "id": "K4", "panes": 13, "changes": 40, "seed": 294, "busyStartMs": 900000, "busyDurationMs": 1200000, "busyStepMs": 10000 },
+    { "id": "K5", "panes": 5, "spendAtMs": 1200000, "resetAtMs": 2400000 },
+    { "id": "K6", "panes": 5, "observerFailureMs": 600000, "observerRecoveryMs": 780000 },
+    { "id": "K7", "panes": 3, "deathAtMs": 900000 },
+    { "id": "K8", "panes": 4, "missingAtMs": 600000, "restoreAtMs": 1200000 },
+    { "id": "K9", "panes": 32 },
+    { "id": "K10", "panes": 10, "duplicate": true, "changes": 6, "seed": 912 }
+  ]
+}
