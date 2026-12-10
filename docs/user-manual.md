@@ -883,7 +883,7 @@ The default interval for ordinary timed polls is five seconds. Before fetching t
 
 ### Shared change check for Issues and Pull requests
 
-Standalone panes using the same GitHub access share one small GraphQL request for up to 32 repositories. A pane without a repository stays on its setup screen and sends no change check. At the normal 30-second interval, the panes make up to 120 shared requests per hour. GitHub charged one GraphQL point per request in measurements. A change to a list causes one pane to fetch its rows. The other panes on that repository use the result. A quiet hidden list gets a full check every 15 minutes when the governor permits it. If the change check fails, panes return to timed refresh when the last good result is more than 150 seconds old. When the governor defers a check to protect quota, panes keep using the last good result until checks resume. Doctor shows when a repository is using timed refresh. Use `--background on-demand` or `--background off` to turn off the shared check. Connected panes use their collector’s timed refresh.
+Standalone panes using the same GitHub access share one small GraphQL request for up to 32 repositories. A pane without a repository stays on its setup screen and sends no change check. At the normal 30-second interval, the panes make up to 120 shared requests per hour. GitHub charged one GraphQL point per request in measurements. A change to a list causes one pane to fetch its rows. The other panes on that repository use the result. Panes watching the same quiet hidden list share one full check every 15 minutes when the governor permits it. If the change check fails, panes return to timed refresh when the last good result is more than 150 seconds old. When the governor defers a check to protect quota, panes keep using the last good result until checks resume. Doctor shows when a repository is using timed refresh. Use `--background on-demand` or `--background off` to turn off the shared check. Connected panes use their collector’s timed refresh.
 
 In standalone mode, when the terminal reports focus, returning to the pane
 checks the selected tab if its data is at least 15 seconds old. Cached rows
@@ -901,7 +901,7 @@ The following cadence table applies to automatically polled tabs:
 | Actions with a running or queued run | `max(floor, 5s)` |
 | Active Actions, Issues or Pull Requests unchanged twice | `max(floor, 30s)` |
 | Active Security unchanged twice | `max(floor, 60s)` |
-| Hidden Issues or Pull requests, standalone default | A change can bring the check forward to `max(12 x floor, 120s)` after the last fetch. A full check is due at 15 minutes in either case. |
+| Hidden Issues or Pull requests, standalone default | A change can bring the check forward to `max(12 x floor, 120s)` after the last fetch. A failed change-driven fetch observes the same minimum before retry. A quiet list is due for a full check 15 minutes after the last successful fetch across panes with the same access. |
 | Inactive Actions, or inactive Issues and Pull requests on timed refresh | `max(12 x floor, 120s)` |
 | Inactive Security | `max(12 x floor, 300s)` |
 | `--background off`, any inactive tab | Never |
@@ -1246,14 +1246,7 @@ is required. Unsupported proxies or storage redirects offer Open GitHub.
 Step metadata does not imply a step-to-log-line association. Log text stays in
 session memory and never enters dashboard/collector caches.
 
-This version upgrades the shared quota protocol from 7 to 8 at the same ledger
-path. **Restart all gh-glance panes with this version; keep the shared quota
-ledger. Never clear, delete, downgrade or replace it to resolve a version
-mismatch.** Live old leases hold the upgrade until they close or expire. The
-upgrade saves an exact private `.pre-v8.backup` before its first write. A
-conflicting backup names its path in recovery help/doctor: preserve it under an
-unused archival filename before retrying. Storage failures refuse new admission.
-A future protocol requires updating and restarting every pane.
+This version upgrades the shared quota ledger from protocol 8 to 9 at its existing path. Restart all gh-glance panes with this version and keep the ledger. Live leases from the previous version delay the upgrade until they close or expire. Before its first write, the upgrade saves an exact private copy of the protocol 8 ledger as `.pre-v9.backup`. If that backup conflicts, doctor shows its path. Move the conflicting backup to an unused archival filename before retrying. Storage failures suspend new requests. If a pane reports a future protocol, update and restart every pane. Never clear, delete, downgrade or replace the ledger to resolve a version mismatch.
 
 An unverified native connection closure retains its quota charge and displays
 the computed uncertainty-window deadline. Restarting a pane does not refund that

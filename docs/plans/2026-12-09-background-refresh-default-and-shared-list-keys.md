@@ -135,7 +135,11 @@ Search commands (run at the baseline): `grep -an "pollPolicyInterval(" index.mjs
 | Efficiency manifest tests: `test/efficiency.test.mjs:97-102`, `test/request-oracle.test.mjs:173` | Not changed. Phase 2 puts the new scenario in its own workload file |
 | Documents: `docs/user-manual.md:219`, `:432`, `:892-893`, `:914`, `:1076`; help text `index.mjs:12557-12567`, `:12596-12603`; `CHANGELOG.md:8`; `CONTRIBUTING.md:385`; ADR 0001, 0003, 0004 | Phase 2 (ADRs, CONTRIBUTING) and phase 4 (manual, help, CHANGELOG). `README.md` has no statement about the mode |
 
-## Handoff
+## Implementation and validation handoff
+
+The four phases reached `develop` at `55a6fa5`. Independent validation found three S3 issues on that commit. The validation report and original traces are in `docs/agents/validation-report.md` and `docs/agents/validation-2026-12-09-shared-list-keys/` in the primary checkout. The repair scope covers scroll demand during shared key reads, failed hidden-row retries, and recovery of both hidden lists after a reserve hold. Quiet maximum-age fetches are shared across panes watching the same list with the same access.
+
+### Original planning handoff
 
 - **Objective and scope:** implement items 1 and 2 of the assessment as decided by the owner on 2026-12-09. Planning only so far: no product code, test, configuration or remote state was changed.
 - **Baseline:** `develop` at `6df712f9df9585a24e09f7f6568c6a1fff3ab7a8`, worktree `/Users/juan/code/gh-glance`, clean, three commits ahead of `origin/develop` (documents only). On resume, check `HEAD`, confirm that `index.mjs` still matches the cited lines, and repeat the consumer searches.

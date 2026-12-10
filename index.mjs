@@ -2842,9 +2842,11 @@ async function fetchGraphqlList(kind, mapRow, {
     const admitted = await admit({
       ...governor,
       operation: `page:${kind}`,
-      priority: "background",
+      priority: governor.pagePriority ?? "background",
       signal,
-      waitMs: GOVERNOR_ADMISSION_WAIT_MS,
+      // Keep a user's scheduled slot while its intent is valid. The outer
+      // acquisition signal still bounds the complete walk, including waits.
+      waitMs: governor.pagePriority === "manual" ? GOVERNOR_LEASE_TTL_MS : GOVERNOR_ADMISSION_WAIT_MS,
       run: (admittedSignal) => fetchPage(kind, { signal: admittedSignal, after: cursor, operation: `page:${kind}` }),
     });
     // A later page that is denied, fails, or returns errors leaves the rows
@@ -14672,9 +14674,9 @@ function shouldCheckpointFreshness({ persistedAt, completedAt }) {
 // to an independent request: that would defeat its only security property.
 const ACQUISITION_CLAIM_TTL_MS = 45_000;
 const ACQUISITION_UNSTARTED_DEADLINE_MS = 2 * GOVERNOR_LEASE_TTL_MS;
-// Lists and Security have at most three sequential requests. Each may wait
-// for the shared HTTP permit and then spend a full gh timeout; the two nested
-// requests may also spend the bounded governor admission wait.
+// Allow three HTTP permit waits and gh timeouts, plus two ordinary admission
+// waits. A scrolled-for page can spend more of this same overall deadline
+// waiting for its lane slot.
 const ACQUISITION_STARTED_DEADLINE_MS =
   3 * (HTTP_PERMIT_MAX_MS + GH_TIMEOUT_MS) + 2 * GOVERNOR_ADMISSION_WAIT_MS;
 
@@ -14769,6 +14771,23 @@ function settleAcquisitionWaiters(state, queryKey, generation, at) {
   acquisitionMetricState(state).queueWaitMs += queueWaitMs;
 }
 
+function recordListRowFailure(record, metrics, at) {
+  if ((record.query.resource === "issues" || record.query.resource === "prs") && metrics?.httpRequests > 0) {
+    record.lastRowFailureAt = at;
+    return at;
+  }
+  return null;
+}
+
+function latestListRowFailure(records) {
+  const times = records.map(([, record]) => record.lastRowFailureAt).filter(Number.isFinite);
+  return times.length ? Math.max(...times) : null;
+}
+
+function listRowRetryAt(resource, failureAt, floorMs) {
+  return failureAt + pollPolicyInterval({ tab: resource, floorMs, demand: "inactive" });
+}
+
 function settleInvalidAcquisitionPublication(state, record, claim, requestMetrics, receipts, at) {
   const normalized = requestMetrics ?? {};
   addAcquisitionRequestMetrics(state, {
@@ -14776,6 +14795,7 @@ function settleInvalidAcquisitionPublication(state, record, claim, requestMetric
     failedRequests: Math.max(1, normalized.failedRequests ?? 0),
   });
   settleAcquisitionWaiters(state, record.query.queryKey, claim.generation, at);
+  recordListRowFailure(record, normalized, at);
   record.claim = null;
   record.hold = { reason: "primary", at };
   record.lastUsedAt = at;
@@ -15007,6 +15027,7 @@ function admitAcquisitionRepositoryIdentity(state, evidence) {
     claim: { ...claimed, generation: generation + 1 },
     snapshot,
     hold: related.map(([, record]) => record.hold).find(Boolean) ?? null,
+    lastRowFailureAt: latestListRowFailure(related),
     lastUsedAt: Math.max(...related.map(([, record]) => record.lastUsedAt)),
   };
   const remapped = {};
@@ -15291,7 +15312,10 @@ function normalizeAcquisitionStore(raw) {
     if (value.snapshot !== null && !snapshot) return null;
     const hold = normalizeAcquisitionHold(value.hold);
     if (value.hold !== undefined && value.hold !== null && hold === null) return null;
-    state.queries[key] = { query, generation: value.generation, claim, snapshot, hold, lastUsedAt: value.lastUsedAt };
+    const lastRowFailureAt = value.lastRowFailureAt ?? null;
+    if (lastRowFailureAt !== null && !(Number.isSafeInteger(lastRowFailureAt) && lastRowFailureAt >= 0)) return null;
+    state.queries[key] = { query, generation: value.generation, claim, snapshot, hold, lastRowFailureAt,
+      lastUsedAt: value.lastUsedAt };
   }
   for (const [id, value] of Object.entries(raw.subscriptions)) {
     const demand = normalizeAcquisitionDemand(value?.demand);
@@ -15780,6 +15804,7 @@ function createAcquisitionEngine({
           claim: null,
           snapshot: loaded.value ? { ...loaded.value, queryKey: canonicalKey, generation } : null,
           hold: holds[0] ?? null,
+          lastRowFailureAt: latestListRowFailure(matching),
           lastUsedAt: Math.max(...matching.map(([, record]) => record.lastUsedAt)),
         };
         for (const [key] of matching) delete state.queries[key];
@@ -15967,6 +15992,7 @@ function createAcquisitionEngine({
         record.claim = previousClaim;
         return { value: { ok: false, reason: "capacity", retryClaim: effectiveClaim, remapped } };
       }
+      record.lastRowFailureAt = null;
       addAcquisitionRequestMetrics(state, requestMetrics);
       settleAcquisitionWaiters(state, record.query.queryKey, effectiveClaim.generation, now());
       return { value: { ok: true, value: { role: "producer", snapshot,
@@ -16036,7 +16062,9 @@ function createAcquisitionEngine({
       record.claim = null;
       record.hold = { reason: hold, at: now() };
       record.lastUsedAt = now();
-      return { value: { ok: true, value: true, definitive: true } };
+      const lastRowFailureAt = recordListRowFailure(record, requestMetrics, record.hold.at);
+      return { value: { ok: true, value: true, definitive: true,
+        ...(lastRowFailureAt === null ? {} : { lastRowFailureAt }) } };
     });
     const rawResult = result.ok ? result.value : result;
     const { definitive: _definitive, ...value } = rawResult;
@@ -16131,7 +16159,7 @@ function createAcquisitionEngine({
       ? { ok: true } : { ok: false, reason: "stale" };
   }
 
-  async function refresh(id, { force = false, newerThan, acquire = null, claim = null, publish: publication,
+  async function refresh(id, { force = false, newerThan, backgroundList = false, acquire = null, claim = null, publish: publication,
     cancel: cancellation = null, failure = null, started = null } = {}) {
     const item = local.get(id);
     if (!item && cancellation !== null && isRecord(cancellation)) {
@@ -16167,7 +16195,12 @@ function createAcquisitionEngine({
       if (demandChanged) {
         subscription.requestedGeneration = requestedGeneration;
       }
-      if (requestedGeneration <= record.generation && record.snapshot?.nextDueAt > now()) {
+      // A caller with an explicit row-age requirement can reuse a sibling's
+      // publication after the ordinary timed deadline has passed.
+      const fresh = Number.isFinite(newerThan)
+        ? record.snapshot?.lastSuccessAt >= newerThan
+        : record.snapshot?.nextDueAt > now();
+      if (requestedGeneration <= record.generation && fresh) {
         return { changed: reaped > 0 || demandChanged,
           value: { role: "follower", reason: "fresh", queryKey, snapshot: record.snapshot,
             sharingCount: acquisitionSharingCount(state, queryKey) } };
@@ -16186,6 +16219,17 @@ function createAcquisitionEngine({
           return { changed: reaped > 0 || demandChanged || joined,
             value: { role: "follower", reason: expired ? `owner-${owner}` : "claimed",
             queryKey, snapshot: record.snapshot, sharingCount: acquisitionSharingCount(state, queryKey) } };
+        }
+      }
+      const checkedAt = now();
+      if (backgroundList && !force && !subscription.demand.active &&
+          Number.isFinite(record.lastRowFailureAt) && record.lastRowFailureAt <= checkedAt &&
+          record.lastRowFailureAt >= (record.snapshot?.lastSuccessAt ?? 0)) {
+        const retryAt = listRowRetryAt(record.query.resource, record.lastRowFailureAt, subscription.demand.floorMs);
+        if (checkedAt < retryAt) {
+          return { changed: reaped > 0 || demandChanged,
+            value: { role: "follower", reason: "row-retry", retryAt, queryKey, snapshot: record.snapshot,
+              sharingCount: acquisitionSharingCount(state, queryKey) } };
         }
       }
       const nonce = createId("acquisition-claim", queryKey, record.generation + 1);
@@ -21484,12 +21528,12 @@ function App({ onCreateRemote = () => {} } = {}) {
               });
           if (terminal.status === "retryable") recordRuntimeRecovery(key, "receipt-retry");
           if (terminal.status === "blocked" || terminal.status === "compacted") {
-            failAcquisition(acquisition, { requestMetrics: acquisitionRequestMetrics(result), hold: "primary" });
+            failAcquisition(key, acquisition, { requestMetrics: acquisitionRequestMetrics(result), hold: "primary" });
             pauseCoordination(key, terminalizationRecoveryCode(terminal), null, true);
             return;
           }
           if (!currentAccess()) {
-            failAcquisition(acquisition, {
+            failAcquisition(key, acquisition, {
               requestMetrics: acquisitionRequestMetrics(result),
               hold: "disconnected",
             });
@@ -21546,7 +21590,7 @@ function App({ onCreateRemote = () => {} } = {}) {
           // identical-output fast path.
           if (transition.kind === "unusable") {
             recordRuntimeRecovery(key, "source-incomplete", { origin: "source" });
-            failAcquisition(acquisition, {
+            failAcquisition(key, acquisition, {
               requestMetrics: acquisition?.requestMetrics ?? {},
               hold: "primary",
             });
@@ -21561,7 +21605,7 @@ function App({ onCreateRemote = () => {} } = {}) {
           // retry is parsed instead of taking the identical-payload fast path.
           if (transition.kind === "blind") {
             recordRuntimeRecovery(key, "security-incomplete", { origin: "source" });
-            failAcquisition(acquisition, {
+            failAcquisition(key, acquisition, {
               requestMetrics: acquisition?.requestMetrics ?? {},
               hold: "primary",
             });
@@ -21647,7 +21691,7 @@ function App({ onCreateRemote = () => {} } = {}) {
           });
         })
         .catch((err) => {
-          failAcquisition(acquisition, {
+          failAcquisition(key, acquisition, {
             requestMetrics: err?.requestMetrics ?? {},
             hold: acquisitionFailureHold(err),
           });
@@ -22148,10 +22192,17 @@ function App({ onCreateRemote = () => {} } = {}) {
         : Promise.resolve({ ok: true });
     }
 
-    function failAcquisition(acquisition, failure) {
+    function failAcquisition(key, acquisition, failure) {
       if (acquisition) void acquisitionEngine.refresh(acquisition.id, {
         claim: acquisition.claim,
         failure,
+      }).then(result => {
+        if (!result.ok || !Number.isFinite(result.lastRowFailureAt) || cancelled ||
+            identity()?.accessKey !== acquisition.claim.accessKey || TABS[activeIndexRef.current].key === key || !keyedTab(key)) return;
+        // A quiet list's maximum-age check may also fail. Retry it on the timed cadence.
+        const retryAt = listRowRetryAt(key, result.lastRowFailureAt, runtime.refreshMs);
+        pollDueAt[key] = Math.min(pollDueAt[key], retryAt);
+        armWake("data", pollDueAt[key], dataWake);
       });
     }
 
@@ -22200,7 +22251,7 @@ function App({ onCreateRemote = () => {} } = {}) {
               force: item.force,
               catalog: workflowCatalogRef.current,
               pages: item.acquisition.demand?.pages ?? pageStateRef.current[key]?.pages ?? 1,
-              governor: { scope: transportScope, leaseId },
+              governor: { scope: transportScope, leaseId, pagePriority: item.manual ? "manual" : "background" },
               previousRaw: rawRef.current[key] ?? null,
             }),
             {
@@ -22710,10 +22761,15 @@ function App({ onCreateRemote = () => {} } = {}) {
         // drops validators; lowercase r and pagination remain conditional.
         force: manual || force || newGeneration,
         newerThan,
+        backgroundList: kind === "background" && runtime.background === "all" && (key === "issues" || key === "prs"),
       });
       if (!ownership.ok) {
         pauseCoordination(key, ownership.reason, null, true);
         return { persisted: false, retry: true, kind, key };
+      }
+      if (ownership.value.reason === "row-retry") {
+        pollDueAt[key] = ownership.value.retryAt;
+        return { persisted: true, retry: false, kind, key };
       }
       setRuntimeAcquisitionHold(
         acquisitionEngine,

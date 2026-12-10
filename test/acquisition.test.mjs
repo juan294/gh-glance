@@ -2481,6 +2481,81 @@ test("ST-01 a shared change timestamp refreshes stale rows only once", async (t)
   assert.equal(calls, 2);
 });
 
+test("P34-01 two hidden panes retry metered list failures once per interval", async (t) => {
+  const box = fixture(t);
+  const engines = [createAcquisitionEngine(box), createAcquisitionEngine(box)];
+  t.after(() => engines.forEach(engine => engine.close()));
+  for (const [tab, floorMs, interval] of [["issues", 5_000, 120_000], ["prs", 20_000, 240_000]]) {
+    const demand = { active: false, floorMs };
+    const ids = engines.map(engine => engine.subscribe(query("R_widget", tab), demand).value.id);
+    const start = box.now();
+    const attempts = [];
+    const fail = async () => {
+      attempts.push(box.now() - start);
+      throw Object.assign(new Error("Bad Gateway"), { requestMetrics: { httpRequests: 1, failedRequests: 1 } });
+    };
+    for (let elapsed = 0; elapsed <= 2 * interval; elapsed += 30_000) {
+      box.setNow(start + elapsed);
+      for (const [pane, engine] of engines.entries()) {
+        const result = engine.refresh(ids[pane], { backgroundList: true, newerThan: box.now(), acquire: fail });
+        if (pane === 0 && elapsed % interval === 0) await assert.rejects(result, /Bad Gateway/);
+        else {
+          const held = (await result).value;
+          assert.equal(held.reason, "row-retry");
+          assert.equal(held.retryAt, start + (Math.floor(elapsed / interval) + 1) * interval);
+        }
+      }
+    }
+    assert.deepEqual(attempts, [0, interval, 2 * interval]);
+    // Forced requests and a selected tab can go to the provider while the retry is held.
+    await assert.rejects(engines[1].refresh(ids[1], { backgroundList: true, force: true, newerThan: box.now(), acquire: fail }), /Bad Gateway/);
+    engines[1].updateDemand(ids[1], { active: true, floorMs });
+    const at = box.now();
+    const good = await engines[1].refresh(ids[1], { backgroundList: true, newerThan: at, acquire: async () => ({
+      ...snapshot("rows", { at }), rows: [], raw: "[]", entities: [], totalCount: 0,
+    }) });
+    assert.equal(good.value.role, "producer");
+    const fresh = await engines[0].refresh(ids[0], { backgroundList: true, newerThan: at, acquire: fail });
+    assert.equal(fresh.value.reason, "fresh");
+    box.setNow(at + 1);
+    // A refused admission before HTTP leaves the next new change immediately eligible.
+    await assert.rejects(engines[0].refresh(ids[0], { backgroundList: true, newerThan: box.now(), acquire: async () => {
+      throw new Error("API budget paused");
+    } }), /budget paused/);
+    await assert.rejects(engines[0].refresh(ids[0], { backgroundList: true, newerThan: box.now(), acquire: fail }), /Bad Gateway/);
+  }
+});
+
+test("P34-01 a failed maximum-age read survives a pane restart and releases at its deadline", async (t) => {
+  const box = fixture(t);
+  const owner = createAcquisitionEngine(box);
+  const demand = { active: false, floorMs: 5_000 };
+  const list = query("R_widget", "issues");
+  const id = owner.subscribe(list, demand).value.id;
+  const good = async () => ({ ...snapshot("rows", { at: box.now() }), rows: [], raw: "[]", entities: [], totalCount: 0 });
+  const fail = async () => { throw Object.assign(new Error("Bad Gateway"), { requestMetrics: { httpRequests: 1 } }); };
+  await owner.refresh(id, { acquire: good });
+  const due = NOW + 900_000;
+  box.setNow(due);
+  const ageCutoff = () => box.now() - 900_000 + 1;
+  await assert.rejects(owner.refresh(id, { backgroundList: true, newerThan: ageCutoff(), acquire: fail }), /Bad Gateway/);
+  owner.close();
+  const reopened = createAcquisitionEngine(box);
+  t.after(() => reopened.close());
+  const sibling = reopened.subscribe(list, demand).value.id;
+  const other = reopened.subscribe({ ...list, accessKey: "b".repeat(64) }, demand).value.id;
+  assert.equal((await reopened.refresh(other, { backgroundList: true, newerThan: ageCutoff(), acquire: good })).value.role, "producer");
+  box.setNow(due + 119_999);
+  // A restarted pane has no serving keys or local age cutoff on its first timed wake.
+  const held = await reopened.refresh(sibling, { backgroundList: true, acquire: fail });
+  assert.equal(held.value.retryAt, due + 120_000);
+  box.setNow(due + 120_000);
+  await assert.rejects(reopened.refresh(sibling, { backgroundList: true, acquire: fail }), /Bad Gateway/);
+  // A backward wall-clock adjustment cannot turn a stored failure into a prolonged hold.
+  box.setNow(due + 60_000);
+  assert.equal((await reopened.refresh(sibling, { backgroundList: true, newerThan: ageCutoff(), acquire: good })).value.role, "producer");
+});
+
 test("ST-02 live targets deduplicate and sort only repositories in the same access partition", (t) => {
   const box = fixture(t);
   const kill = pid => { if (pid === 12) throw Object.assign(new Error("dead"), { code: "ESRCH" }); };
@@ -2564,4 +2639,31 @@ test("a keyed hidden list at the 300s floor refreshes once at its 15-minute age 
   assert.equal(results.filter(result => result.value.role === "producer").length, 1);
   assert.equal((await engines[1].refresh(ids[1], options)).value.reason, "fresh");
   assert.equal(rowsFetched, 2);
+});
+
+test("staggered keyed panes share four quiet maximum-age row fetches per hour", async (t) => {
+  const box = fixture(t);
+  const engines = [createAcquisitionEngine(box), createAcquisitionEngine(box)];
+  t.after(() => engines.forEach(engine => engine.close()));
+  const demand = { active: false, floorMs: 5_000 };
+  const ids = engines.map(engine => engine.subscribe(query("R_widget", "issues"), demand).value.id);
+  const fetchTimes = [];
+  const acquire = async () => {
+    const at = box.now();
+    fetchTimes.push(at - NOW);
+    return { ...snapshot("rows", { at }), rows: [], raw: "[]", entities: [], totalCount: 0,
+      nextDueAt: acquisitionPublicationDeadline(at,
+      { tab: "issues", demand: "inactive", floorMs: demand.floorMs }) };
+  };
+  await engines[0].refresh(ids[0], { acquire });
+  for (const offset of [300_000, 900_000, 1_200_000, 1_800_000, 2_100_000, 2_700_000, 3_000_000, 3_600_000]) {
+    const pane = offset % 900_000 === 0 ? 0 : 1;
+    const at = NOW + offset;
+    box.setNow(at);
+    const { due } = pollSchedule({ nowMs: at, floorMs: demand.floorMs, activeKey: "actions", background: "all",
+      states: { issues: { keyed: true } }, dueAt: { actions: at + 1, issues: at } });
+    const result = await engines[pane].refresh(ids[pane], { newerThan: due[0].newerThan, acquire });
+    assert.equal(result.ok, true, result.reason);
+  }
+  assert.deepEqual(fetchTimes, [0, 900_000, 1_800_000, 2_700_000, 3_600_000]);
 });

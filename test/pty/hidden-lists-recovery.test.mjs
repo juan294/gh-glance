@@ -44,14 +44,21 @@ test("HL-05 reserve stops keys and hidden rows, then the pane resumes after rese
   const reset = Date.now() + 30_000;
   const box = hiddenListFixture(t, { graphql: { limit: 10_000, used: 9_990, remaining: 10, resetMs: reset },
     resetSequence: [{ offsetMs: 30_000, graphql: { limit: 10_000, used: 0, remaining: 10_000, resetOffsetMs: 600_000 } }] });
-  box.start("widget", { live: true });
+  // Use the fixture's checked-in lists, which contain three issues and two PRs.
+  box.start("widget", { live: true, extraEnv: { GH_GLANCE_ATTENTION_FILE: "" } });
   await until(() => box.document().outcome === "deferred", 18_000, "no admission deferral");
   await sleep(12_000);
   assert.ok(Date.now() < reset);
   assertHealthyTabs(box.frame("widget"));
   await until(() => box.reads("lists.keys").length, 65_000, "no key recovery");
+  await until(() => {
+    const frame = box.frame("widget");
+    return /2:Issues \(3\)/.test(frame) && /3:(?:Pull requests|PRs) \(2\)/i.test(frame);
+  }, 45_000, "hidden Issues and Pull requests did not display their rows after reset");
   for (const operation of ["lists.keys", "issues.page", "pulls.page"]) {
-    assert.ok(box.reads(operation).every(e => e.at >= reset), operation);
+    const reads = box.reads(operation);
+    assert.ok(reads.length > 0, `missing ${operation} request after reset`);
+    assert.ok(reads.every(e => e.at >= reset), `${operation} started before reset`);
   }
   const [screen] = await box.stop();
   assert.equal(screen.exitCode, 0);

@@ -103,6 +103,7 @@ import {
   retryRateLimitBlockPublication,
   runtimeIntentGate,
   runAdmittedOperation,
+  fetchGraphqlList,
   ghApi,
   parseActionsSetup,
   runGh,
@@ -674,6 +675,45 @@ test("an unsafe admitted operation performs zero calls and independent wakes rem
   const wakes = governorWakeTimes(state, now, 5000);
   assert.ok(wakes.controlAt > now);
   assert.ok(wakes.dataAt > now);
+});
+
+test("PAGE-01 a scrolled-for page keeps its scheduled slot behind a shared key read", async (t) => {
+  const box = sandbox(t);
+  const leaseId = randomUUID();
+  registerLease(box.scope, lease(leaseId));
+  publishInitial(box.scope, leaseId, NOW, budgets(NOW, { remaining: 2000 }));
+  box.setNow(NOW + GOVERNOR_PHASE_WINDOW_MS + 1);
+  const cursors = [];
+  const { signal } = new AbortController();
+  const result = await fetchGraphqlList("issues", row => row, {
+    signal,
+    pages: 2,
+    governor: {
+      scope: box.scope, leaseId, pagePriority: "manual", now: box.now,
+      wait: async (ms, waitSignal) => {
+        assert.equal(waitSignal, signal);
+        box.setNow(box.now() + Math.ceil(ms));
+        return true;
+      },
+    },
+    fetchPage: async (_kind, { after = null, operation }) => {
+      cursors.push(after);
+      if (after === null) {
+        const keys = admitGovernorOperation(box.scope, leaseId, "keys:lists", "background", box.now());
+        assert.equal(keys.value.status, "started");
+        const slot = inspectGovernor(box.scope, box.now()).value.budgets.graphql.laneNextAt;
+        assert.ok(slot - box.now() > GOVERNOR_ADMISSION_WAIT_MS);
+      } else {
+        await runGh(["api", "synthetic-page"], { operation, execute: () => closedGh("rows") });
+      }
+      return { ok: true, observedCost: 2, observations: [], data: { repository: { issues: {
+        nodes: [{ number: after === null ? 1 : 2 }], totalCount: 2,
+        pageInfo: { hasNextPage: after === null, endCursor: after === null ? "next" : null },
+      } } } };
+    },
+  });
+  assert.deepEqual(cursors, [null, "next"]);
+  assert.deepEqual(result.parse().map(row => row.number), [1, 2]);
 });
 
 test("a separately admitted operation waits out a lane gap instead of being refused", async (t) => {
