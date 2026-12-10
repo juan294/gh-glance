@@ -10,6 +10,8 @@ import {
   mergeDemandedPages,
   pageGeneration,
   fetchGraphqlList,
+  pollResultTransition,
+  collectorPublicationFromResult,
   reconcileSelectionViewport,
 } from "../index.mjs";
 
@@ -159,6 +161,36 @@ test("PAGE-01 a failed next page preserves the rows already held", async () => {
   assert.equal(result.parse().length, 50);
   assert.equal(result.incomplete, true);
   assert.equal(result.limit, 50);
+});
+
+test("a partial walk cannot replace a wider observation, while a complete shorter list can", async () => {
+  async function observe(nodes, hasNextPage, previousRowCount) {
+    const { fetchPage } = pagedFetcher([page(nodes, { hasNextPage, cursor: "cursor:1" })]);
+    const result = await fetchGraphqlList("issues", n => ({ number: n.number }), {
+      pages: 2, governor: {}, fetchPage, admit: async () => ({ ok: false, skipped: true }),
+    });
+    return pollResultTransition({ ...result, key: "issues", previousRowCount, previousRaw: null, completedAt: 123 });
+  }
+  assert.equal((await observe(rows(50), true, 100)).kind, "partial");
+  assert.equal((await observe(rows(50), true, 0)).data.length, 50);
+  assert.equal((await observe(rows(31), false, 100)).data.length, 31);
+});
+
+test("a collector keeps its previous observation when a timed traversal loses coverage", async () => {
+  const priorRows = rows(100).map(row => ({ number: row.number }));
+  const previous = { rows: priorRows, raw: JSON.stringify(priorRows), meta: { at: 100, truncated: true },
+    lastSuccessAt: 200, lastChangedAt: 100, pageInfo: { loadedPages: 2, hasNextPage: true } };
+  const { fetchPage } = pagedFetcher([page(rows(50), { hasNextPage: true, cursor: "cursor:1" })]);
+  const result = await fetchGraphqlList("issues", n => ({ number: n.number }), {
+    pages: 2, governor: {}, fetchPage, admit: async () => ({ ok: false, skipped: true }),
+  });
+  const published = collectorPublicationFromResult("issues", result, previous, { active: true, floorMs: 5000, pages: 2 }, 300);
+  assert.equal(published.sourceObserved, false);
+  assert.deepEqual(published.rows, priorRows);
+  assert.deepEqual(published.pageInfo, previous.pageInfo);
+  assert.equal(published.lastSuccessAt, 200);
+  assert.equal(published.lastChangedAt, 100);
+  assert.equal(published.requestMetrics.httpRequests, 1);
 });
 
 // ---------- PAGE-02 ----------

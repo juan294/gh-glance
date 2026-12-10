@@ -61,6 +61,7 @@ import {
   governorResourceDecision,
   governorResourceHeld,
   governorControlRetryAt,
+  undispatchedRowRetryAt,
   governorHealth,
   governorWakeTimes,
   governorPhaseOffset,
@@ -1228,6 +1229,48 @@ test("abort and signal outcomes retain each operation's worst-case reservation",
     assert.equal(reservation.outcome, name);
     assert.deepEqual(reservation.actualCosts, operationCost("doctor:security-endpoint"));
   }
+});
+
+test("a hidden row poll retries a busy pre-dispatch lock without waiting for its row interval", async (t) => {
+  const box = sandbox(t);
+  const leaseId = randomUUID();
+  registerLease(box.scope, lease(leaseId));
+  publishInitial(box.scope, leaseId);
+  let starts = 0;
+  let refusal;
+  const result = await runAdmittedOperation({
+    scope: box.scope, leaseId, operation: "tab:issues", now: box.now,
+    waitMs: GOVERNOR_PHASE_WINDOW_MS + 2_000,
+    wait: async (ms) => box.setNow(box.now() + ms + 1),
+    run: async () => {
+      const lock = box.scope.path + ".lock";
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce: randomUUID() }), { flag: "wx" });
+      try {
+        await runGh(["api", "synthetic-row"], {
+          operation: "tab:issues", execute: () => { starts++; return Promise.resolve({ stdout: "{}" }); },
+        });
+      } catch (error) {
+        refusal = error;
+        throw error;
+      } finally {
+        rmSync(lock);
+      }
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(starts, 0);
+  assert.equal(refusal.notStarted, true);
+  assert.equal(refusal.coordinationReason, "transport-busy");
+  const poll = (error, due = NOW + 120_000) => undispatchedRowRetryAt(error, due, NOW, 5000);
+  assert.equal(poll(refusal), NOW + 1000);
+  assert.equal(poll(refusal, NOW + 500), NOW + 500);
+  assert.equal(poll(refusal, Infinity), null);
+  assert.equal(poll({ ...refusal, httpStarted: true }), null);
+  assert.equal(poll({ ...refusal, requestMetrics: { httpRequests: 1 } }), null);
+  for (const reason of ["throttle-paused", "receipt-expired", "blocked", "corrupt", undefined]) {
+    assert.equal(poll({ notStarted: true, coordinationReason: reason }), null);
+  }
+  assert.equal(poll({ coordinationReason: "transport-busy" }), null);
 });
 
 test("a stopped real child cannot authorize another dispatch after the absolute receipt deadline", async (t) => {

@@ -511,6 +511,56 @@ test("SHARE-01: publication satisfies every subscriber in the pre-claim demand c
   assert.equal(calls, 2);
 });
 
+test("RV-02 a late list subscriber reuses rows only when they cover its age and page demand", async t => {
+  const box = fixture(t);
+  const publisher = createAcquisitionEngine(box);
+  const reader = createAcquisitionEngine(box);
+  t.after(() => { publisher.close(); reader.close(); });
+  const list = query("R_widget", "prs");
+  const demand = { active: false, floorMs: 2_000 };
+  const writer = publisher.subscribe(list, demand).value.id;
+  const publication = pageInfo => {
+    const rows = Array.from({ length: 50 * (pageInfo?.loadedPages ?? 1) }, (_, index) => ({ number: index + 1 }));
+    return { ...snapshot("pulls", { at: box.now() }), rows, raw: JSON.stringify(rows), entities: [], pageInfo };
+  };
+  const publish = async pageInfo => {
+    const result = await publisher.refresh(writer, { force: true, acquire: () => publication(pageInfo) });
+    assert.equal(result.value.role, "producer");
+  };
+  const check = async (pages, options, expected, message, active = false) => {
+    const { id } = reader.subscribe(list, { ...demand, pages, active }).value;
+    const result = await reader.refresh(id, { ...options, acquire: () => publication({ loadedPages: pages, hasNextPage: true }) });
+    assert.equal(result.value.role, expected, message);
+    reader.unsubscribe(id);
+  };
+  await publish({ loadedPages: 2, hasNextPage: true });
+  box.setNow(NOW + 1000);
+  await check(1, {}, "follower", "one-second-old opening fill");
+  await check(2, {}, "follower", "both requested pages already present");
+  await check(3, {}, "producer", "one requested page missing");
+  await publish(null);
+  await check(2, {}, "producer", "older snapshots with unknown coverage cannot satisfy two pages");
+  await check(2, {}, "follower", "updated page coverage is used");
+  const selected = reader.subscribe(list, { ...demand, active: true }).value.id;
+  assert.equal((await reader.refresh(selected)).value.reason, "fresh");
+  box.setNow(box.now() + demand.floorMs);
+  const activePoll = await reader.refresh(selected, { acquire: () => publication({ loadedPages: 2, hasNextPage: true }) });
+  assert.equal(activePoll.value.role, "producer", "the active pane polls at its own floor after following a hidden publisher");
+  box.setNow(box.now() + demand.floorMs);
+  assert.equal((await reader.refresh(selected)).value.reason, "fresh", "subsequent publications use the shared deadline");
+  reader.unsubscribe(selected);
+  await check(1, {}, "producer", "a selected list has its own refresh floor", true);
+  await publish({ loadedPages: 1, hasNextPage: false });
+  await check(3, {}, "follower", "the first page reached the end");
+  const publishedAt = box.now();
+  box.setNow(publishedAt + 5_000);
+  await check(1, { newerThan: publishedAt }, "follower", "keyed age requirement still satisfied");
+  await check(1, {}, "producer", "ordinary deadline reached");
+  box.setNow(box.now() + 1);
+  await check(1, { newerThan: box.now() }, "producer", "intervening change");
+  await check(1, { force: true }, "producer", "explicit refresh");
+});
+
 test("SHARE-07: replacing deferred work cancels its governor intent and acquisition claim together", () => {
   const calls = [];
   assert.equal(cancelCoordinatedPending({ intentId: "intent", acquisition: { id: "sub" } }, {

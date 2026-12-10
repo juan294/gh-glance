@@ -772,6 +772,12 @@ function operationPausedUntil(operation, now = Date.now()) {
   return until;
 }
 
+function preDispatchError(message, reason) {
+  const error = new Error(`${message} (${reason})`);
+  if (reason === "busy") error.coordinationReason = "transport-busy";
+  return error;
+}
+
 async function runGh(args, { signal, operation, input = null, execute = null,
   closeWaitMs = 15_000, timeoutMs = GH_TIMEOUT_MS, maxBuffer = GH_MAX_BUFFER } = {}) {
   if (operationCost(operation) === null) {
@@ -830,13 +836,13 @@ async function runGh(args, { signal, operation, input = null, execute = null,
     }
     if (bound && !local && !CONTROL_OPERATIONS.includes(operation)) {
       const ready = inspectAdmittedHttpStart(bound, operation, requestNow);
-      if (!ready.ok) throw new Error(`API budget paused (${ready.reason})`);
+      if (!ready.ok) throw preDispatchError("API budget paused", ready.reason);
     }
     const acquisitionFence = acquisitionFenceStorage.getStore();
     if (acquisitionFence && !CONTROL_OPERATIONS.includes(operation)) {
       const current = acquisitionFence();
       if (!current.ok) {
-        const error = new Error(`acquisition claim fenced (${current.reason})`);
+        const error = preDispatchError("acquisition claim fenced", current.reason);
         error.name = "AbortError";
         throw error;
       }
@@ -855,7 +861,7 @@ async function runGh(args, { signal, operation, input = null, execute = null,
       const issued = issueGovernorDispatch(bound, dispatchCapability, operation, requestNow());
       if (!issued.ok) {
         releaseActiveDispatch();
-        throw new Error(`API receipt paused (${issued.reason})`);
+        throw preDispatchError("API receipt paused", issued.reason);
       }
       dispatchEvidence = issued.value;
     }
@@ -2909,6 +2915,7 @@ async function fetchGraphqlList(kind, mapRow, {
     totalCount,
     hasNextPage: merged.hasNextPage,
     generation: merged.generation,
+    interruptedAtRows: truncatedWalk ? merged.rows.length : null,
     loadedPages: merged.pages,
     parse: () => merged.rows,
   };
@@ -10455,16 +10462,18 @@ function collectorPublicationFromResult(resource, result, previous, demand, comp
   // A Security batch that only replayed capability backoff made no request. It
   // republishes the previous observation unchanged, with its success time, so
   // neither freshness nor webhook completion can advance on it.
-  const observed = result.sourceObserved !== false;
-  const transition = !observed ? { kind: "unchanged", completedAt } : pollResultTransition({
+  const transition = result.sourceObserved === false ? { kind: "unchanged", completedAt } : pollResultTransition({
     key: resource,
     previousRaw: previous?.raw ?? null,
+    previousRowCount: previous?.rows?.length ?? 0,
+    interruptedAtRows: result.interruptedAtRows,
     raw: result.raw,
     parse: result.parse,
     limit: result.limit,
     completedAt,
   });
-  if (!["changed", "unchanged"].includes(transition.kind)) {
+  const observed = result.sourceObserved !== false && transition.kind !== "partial";
+  if (!["changed", "unchanged", "partial"].includes(transition.kind)) {
     const error = new Error("collector received unusable data");
     error.requestMetrics = acquisitionRequestMetrics(result);
     throw error;
@@ -10479,7 +10488,7 @@ function collectorPublicationFromResult(resource, result, previous, demand, comp
   state.unchangedCount = advanceUnchangedCount(state.unchangedCount ?? 0, transition.kind);
   return {
     rows,
-    pageInfo: {
+    pageInfo: transition.kind === "partial" ? previous.pageInfo ?? null : {
       loadedPages: result.loadedPages ?? previous?.pageInfo?.loadedPages ?? demand.pages,
       hasNextPage: result.hasNextPage === true,
     },
@@ -15851,9 +15860,13 @@ function createAcquisitionEngine({
         return { ok: false, reason: "capacity" };
       }
       const queryRecord = state.queries[queryKey];
+      // A late list subscriber can start at the shared generation. Its first
+      // refresh still checks the requested age, page count and force flag.
+      const reuseList = (query.resource === "issues" || query.resource === "prs") &&
+        queryRecord.snapshot && !queryRecord.hold;
+      const resume = reuseList || (resumeFreshSnapshot && queryRecord.snapshot?.nextDueAt > now());
       const requestedGeneration = queryRecord.claim?.generation ??
-        (resumeFreshSnapshot && queryRecord.snapshot?.nextDueAt > now()
-          ? queryRecord.generation : queryRecord.generation + 1);
+        (resume ? queryRecord.generation : queryRecord.generation + 1);
       state.subscriptions[id] = {
         pid,
         nonce,
@@ -15876,7 +15889,9 @@ function createAcquisitionEngine({
     // first so every failure still has a cleanup owner, then follow the
     // subscription ID in fresh metadata rather than the old query key.
     local.set(id, { nonce, queryKey: result.value.queryKey, callback, generation: 0,
-      claimNonce: null, pending: null });
+      claimNonce: null, pending: null,
+      openingListGeneration: !resumeFreshSnapshot && demand.active && ["issues", "prs"].includes(queryInput.resource)
+        ? result.value.snapshot?.generation : null });
     ensureTimer();
     const deadline = performance.now() + ACQUISITION_READ_MAX_MS;
     for (let attempt = 0; attempt < ACQUISITION_READ_MAX_ATTEMPTS &&
@@ -16197,13 +16212,31 @@ function createAcquisitionEngine({
       }
       // A caller with an explicit row-age requirement can reuse a sibling's
       // publication after the ordinary timed deadline has passed.
-      const fresh = Number.isFinite(newerThan)
+      // The first publication a newly selected list pane inherits may have
+      // been scheduled by a hidden pane. Its next local poll must use the
+      // selected pane's floor. Later publications reflect the shared demand.
+      const openingExpired = subscription.demand.active && record.generation === item.openingListGeneration &&
+        record.snapshot.lastSuccessAt + subscription.demand.floorMs <= now();
+      const fresh = !openingExpired && (Number.isFinite(newerThan)
         ? record.snapshot?.lastSuccessAt >= newerThan
-        : record.snapshot?.nextDueAt > now();
+        : record.snapshot?.nextDueAt > now());
+      let snapshot = record.snapshot;
       if (requestedGeneration <= record.generation && fresh) {
-        return { changed: reaped > 0 || demandChanged,
-          value: { role: "follower", reason: "fresh", queryKey, snapshot: record.snapshot,
-            sharingCount: acquisitionSharingCount(state, queryKey) } };
+        const pages = subscription.demand.pages;
+        let covered = true;
+        if (pages > 1 && (record.query.resource === "issues" || record.query.resource === "prs")) {
+          const loaded = loadRecordSnapshot(record);
+          if (!loaded.ok) return loaded;
+          if (loaded.replaced) return { ok: false, reason: "stale" };
+          snapshot = loaded.value;
+          const pageInfo = snapshot?.pageInfo;
+          covered = pageInfo?.loadedPages >= pages || pageInfo?.hasNextPage === false;
+        }
+        if (covered) {
+          return { changed: reaped > 0 || demandChanged,
+            value: { role: "follower", reason: "fresh", queryKey, snapshot,
+              sharingCount: acquisitionSharingCount(state, queryKey) } };
+        }
       }
       if (record.claim) {
         const absoluteDeadline = acquisitionClaimDeadline(record.claim);
@@ -16218,7 +16251,7 @@ function createAcquisitionEngine({
           }
           return { changed: reaped > 0 || demandChanged || joined,
             value: { role: "follower", reason: expired ? `owner-${owner}` : "claimed",
-            queryKey, snapshot: record.snapshot, sharingCount: acquisitionSharingCount(state, queryKey) } };
+            queryKey, snapshot, sharingCount: acquisitionSharingCount(state, queryKey) } };
         }
       }
       const checkedAt = now();
@@ -16228,7 +16261,7 @@ function createAcquisitionEngine({
         const retryAt = listRowRetryAt(record.query.resource, record.lastRowFailureAt, subscription.demand.floorMs);
         if (checkedAt < retryAt) {
           return { changed: reaped > 0 || demandChanged,
-            value: { role: "follower", reason: "row-retry", retryAt, queryKey, snapshot: record.snapshot,
+            value: { role: "follower", reason: "row-retry", retryAt, queryKey, snapshot,
               sharingCount: acquisitionSharingCount(state, queryKey) } };
         }
       }
@@ -16246,12 +16279,12 @@ function createAcquisitionEngine({
       subscription.waitingSinceAt = null;
       record.lastUsedAt = now();
       return { value: { role: "producer", nonce, generation: record.claim.generation,
-        queryKey, query: record.query, snapshot: record.snapshot,
+        queryKey, query: record.query, snapshot,
         demand: aggregateAcquisitionDemand(state, queryKey),
         sharingCount: acquisitionSharingCount(state, queryKey) } };
     });
     if (claimed.ok && claimed.value?.queryKey) item.queryKey = claimed.value.queryKey;
-    if (claimed.ok && claimed.value?.snapshot) {
+    if (claimed.ok && claimed.value?.snapshot && !Array.isArray(claimed.value.snapshot.rows)) {
       const record = claimed.state.queries[claimed.value.queryKey];
       const loadedSnapshot = loadRecordSnapshot(record);
       if (!loadedSnapshot.ok) return loadedSnapshot;
@@ -16807,6 +16840,12 @@ function governorTabControlReady(snapshot, key, nowMs) {
 
 function governorControlRetryAt(nowMs, floorMs) {
   return nowMs + Math.min(floorMs, 1000);
+}
+
+function undispatchedRowRetryAt(error, dueAt, nowMs, floorMs) {
+  if (!Number.isFinite(dueAt) || error?.coordinationReason !== "transport-busy" ||
+      error.notStarted !== true || error.httpStarted === true || (error.requestMetrics?.httpRequests ?? 0) !== 0) return null;
+  return Math.min(dueAt, governorControlRetryAt(nowMs, floorMs));
 }
 
 function createInitialPollWake(scheduler) {
@@ -18484,7 +18523,12 @@ async function runAdmittedOperation({
   }
 }
 
-function pollResultTransition({ key, previousRaw, raw, parse, limit, completedAt }) {
+function pollResultTransition({ key, previousRaw, raw, parse, limit, completedAt, interruptedAtRows, previousRowCount }) {
+  // A partial traversal cannot replace a wider observation. Keep its rows and
+  // observation time together until a walk covers the demand or reaches the end.
+  if (Number.isSafeInteger(interruptedAtRows) && interruptedAtRows < previousRowCount) {
+    return { kind: "partial", nextRaw: null };
+  }
   if (previousRaw === raw) return { kind: "unchanged", completedAt };
   let value;
   try {
@@ -21579,6 +21623,8 @@ function App({ onCreateRemote = () => {} } = {}) {
           const transition = pollResultTransition({
             key,
             previousRaw: rawRef.current[key],
+            interruptedAtRows: result.interruptedAtRows,
+            previousRowCount: Math.max(dataRef.current[key]?.length ?? 0, acquisition?.previousRowCount ?? 0),
             raw,
             parse,
             limit,
@@ -21588,7 +21634,7 @@ function App({ onCreateRemote = () => {} } = {}) {
           // the last-good rows and freshness clock, and clear the raw comparison
           // so the next admitted tick parses its response instead of taking the
           // identical-output fast path.
-          if (transition.kind === "unusable") {
+          if (transition.kind === "unusable" || transition.kind === "partial") {
             recordRuntimeRecovery(key, "source-incomplete", { origin: "source" });
             failAcquisition(key, acquisition, {
               requestMetrics: acquisition?.requestMetrics ?? {},
@@ -21697,13 +21743,24 @@ function App({ onCreateRemote = () => {} } = {}) {
           });
           const terminal = queueTerminalization(settlementScope, scope.receiptCapability, {
             outcome: governorOutcomeForError(err),
+            neverStarted: err?.notStarted === true,
             observations: err?.budgetObservations ?? [],
           });
           if (terminal.status === "retryable") recordRuntimeRecovery(key, "receipt-retry");
           if (terminal.status === "blocked" || terminal.status === "compacted") {
             pauseCoordination(key, terminalizationRecoveryCode(terminal), null, true);
           }
-          if (cancelled || !currentAccess() || err?.name === "AbortError") return;
+          if (cancelled || !currentAccess()) return;
+          // A receipt or claim lock can be busy after admission but before gh starts.
+          // Keep the row poll eligible even when no advisory key read is available.
+          if ((key === "issues" || key === "prs") && terminal.status !== "blocked" && terminal.status !== "compacted") {
+            const retryAt = undispatchedRowRetryAt(err, pollDueAt[key], Date.now(), runtime.refreshMs);
+            if (retryAt !== null) {
+              pollDueAt[key] = retryAt;
+              armWake("data", retryAt, dataWake);
+            }
+          }
+          if (err?.name === "AbortError") return;
           // Preserve both the verdict and the bounded raw error in state. The
           // renderer translates recognized verdicts at draw time, which lets a
           // later repository/account context refine the one-line remedy without
@@ -22810,6 +22867,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         id: acquisitionSubscription.value.id,
         queryKey: acquisitionSubscription.value.requestedKey ?? acquisitionSubscription.value.queryKey,
         demand: ownership.value.demand,
+        previousRowCount: ownership.value.snapshot?.rows.length ?? 0,
         claim: {
           nonce: ownership.value.nonce,
           generation: ownership.value.generation,
@@ -24634,6 +24692,7 @@ export {
   governorDataReady,
   governorTabControlReady,
   governorControlRetryAt,
+  undispatchedRowRetryAt,
   createWakeScheduler,
   createInitialPollWake,
   createRecurringWake,

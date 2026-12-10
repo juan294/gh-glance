@@ -491,7 +491,10 @@ const started = withLock((state) => {
     state.maxDataConcurrency = Math.max(state.maxDataConcurrency ?? 0, state.dataActive);
   }
   const failure = state.failure;
-  const fail = failure && failure.remaining > 0 && failure.selector === selector();
+  const matches = failure && failure.remaining > 0 && failure.selector === selector() &&
+    (failure.cursor === undefined || failure.cursor === graphqlDocument?.shape?.cursor);
+  const fail = matches && !(failure.skip > 0);
+  if (matches && !fail) failure.skip -= 1;
   if (fail) failure.remaining -= 1;
   state.events.push({
     sequence,

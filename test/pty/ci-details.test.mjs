@@ -19,7 +19,7 @@ function scenario(t,{cols=100,connected=false,partial=false,env={},refresh=300,q
   const prepared=prepare(root,fixture);
   writeFileSync(join(root,'fixture.json'),JSON.stringify(fixture));
   const driver=join(root,'driver.mjs');
-  writeFileSync(driver,`import assert from 'node:assert/strict';import {readFileSync,writeFileSync,existsSync} from 'node:fs';import {parseCapture} from ${JSON.stringify(reader)};import {holdCiAdmission,admittedCiStage} from ${JSON.stringify(admissionHelper)};
+  writeFileSync(driver,`import assert from 'node:assert/strict';import {readFileSync,renameSync,writeFileSync,existsSync} from 'node:fs';import {parseCapture} from ${JSON.stringify(reader)};import {holdCiAdmission,admittedCiStage} from ${JSON.stringify(admissionHelper)};
 const root=${JSON.stringify(root)};const pause=ms=>new Promise(r=>setTimeout(r,ms));const screen=()=>parseCapture(readFileSync(process.env.GH_GLANCE_CAPTURE_OUT,'utf8'),{cols:${cols},rows:24}).finalFrame.lines.join('\\n');const calls=()=>readFileSync(process.env.GH_GLANCE_CAPTURE_OUT+'.calls','utf8').split('\\n').filter(Boolean);const send=k=>process.stdout.write(k);const until=async(fn,timeout=18000)=>{const end=Date.now()+timeout;while(Date.now()<end){try{if(fn())return;}catch{}await pause(50);}throw Error('UI barrier '+fn+'\\n'+screen());};const save=name=>writeFileSync(root+'/'+name+'.txt',screen());
 const nativeEvents=()=>{try{return readFileSync(root+'/native.jsonl','utf8');}catch(error){if(error.code!=='ENOENT')throw error;return '';}};const admittedStage=(text,key)=>admittedCiStage({screen,until,pause,send,calls,nativeEvents},text,key);
 try{${program}}catch(error){writeFileSync(root+'/failure',String(error));}finally{send('q');}`);
@@ -39,7 +39,35 @@ test('connected CI details never acquire local GitHub or Jev evidence',t=>{const
 test('late actual closure permits explicit log retry and clears the held-charge UI',t=>scenario(t,{env:{GH_GLANCE_CI_MODE:'late-close-once'},program:`await until(()=>screen().includes('Watching')&&screen().includes('ci: pin actions'));send('j');await pause(150);send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('restore')));send('d');await admittedStage('2/2 jobs loaded','d');send('l');await admittedStage('Quota charge held','l');await pause(2500);send('l');await admittedStage('Log complete','l');assert.ok(!/Quota charge held|closure unverified|uncertainty window/.test(screen()));`}));
 
 test('Escape cancels CI acquisition and preserves ordinary navigation for a fresh selection',t=>scenario(t,{fixtureOverrides:{delayByCommand:{'ci-run':600}},program:`await until(()=>screen().includes('Watching')&&screen().includes('ci: pin actions'));send('j');await pause(150);send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('restore')));send('d');await until(()=>screen().includes('Loading exact run'));send('\\u001b');await until(()=>!screen().includes('CI evidence'));await pause(900);assert.ok(!screen().includes('CI evidence'));send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('bump dependencies')));send('d');await until(()=>screen().includes('Run 103; attempt 1'));assert.ok(!screen().includes('Run 102;'));`}));
-test('source generation change retires pending CI facts before late metadata can publish',t=>scenario(t,{refresh:5,fixtureOverrides:{delayByCommand:{'ci-run':6000}},program:`await until(()=>screen().includes('Watching')&&screen().includes('ci: pin actions'));send('j');await pause(150);send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('restore')));send('d');await until(()=>screen().includes('Loading exact run'));const state=JSON.parse(readFileSync(root+'/fixture.json','utf8'));const runs=JSON.parse(readFileSync(new URL('./fixtures/actions-runs.json',${JSON.stringify(reader)}),'utf8'));runs[1].updatedAt='2026-08-01T09:02:28Z';state.apiEntities={...(state.apiEntities??{}),['repos/acme/widget/actions/runs?exclude_pull_requests=true&per_page=60']:{body:JSON.stringify(runs)}};writeFileSync(root+'/fixture.json',JSON.stringify(state));await until(()=>screen().includes('Run changed;'));await pause(1200);assert.ok(screen().includes('Run changed;'));assert.ok(!screen().includes('2/2 jobs loaded'));`}));
+test('source generation change retires pending CI facts before late metadata can publish', t => {
+  const env = {};
+  return scenario(t, {
+    refresh: 5,
+    fixtureOverrides: { delayByCommand: { 'ci-run': 6000 } },
+    env,
+    prepare(root) {
+      env.GH_GLANCE_FIXTURE_ACCOUNT_FILE = join(root, 'account.json');
+      writeFileSync(env.GH_GLANCE_FIXTURE_ACCOUNT_FILE, '{}');
+    },
+    program: `
+      await until(() => screen().includes('Watching') && screen().includes('ci: pin actions'));
+      send('j'); await pause(150); send('j');
+      await until(() => screen().split('\\n').some(line => line.includes('>') && line.includes('restore')));
+      send('d');
+      await until(() => screen().includes('Loading exact run'));
+      const runs = JSON.parse(readFileSync(new URL('./fixtures/actions-runs.json', ${JSON.stringify(reader)}), 'utf8'));
+      runs[1].updatedAt = '2026-08-01T09:02:28Z';
+      const endpoint = 'repos/acme/widget/actions/runs?exclude_pull_requests=true&per_page=60';
+      const path = process.env.GH_GLANCE_FIXTURE_ACCOUNT_FILE;
+      writeFileSync(path + '.next', JSON.stringify({ apiEntities: { [endpoint]: { body: JSON.stringify(runs) } } }));
+      renameSync(path + '.next', path);
+      await until(() => screen().includes('Run changed;'));
+      await pause(1200);
+      assert.ok(screen().includes('Run changed;'));
+      assert.ok(!screen().includes('2/2 jobs loaded'));
+    `,
+  });
+});
 
 function seedLiveV7(root,fixture,version=7){const now=Date.now(),registryRoot=identityRegistryRoot({env:{XDG_CONFIG_HOME:root}});const claim=claimIdentityBootstrap(registryRoot,{credentialKey:syntheticCredential.credentialKey,host:'github.com',now:now-100000});assert.equal(claim.ok,true);const finished=finishIdentityBootstrap(registryRoot,{credentialKey:syntheticCredential.credentialKey,...claim.value,now:now-100000,response:{status:200,body:{id:1,login:'octocat'},rateLimit:{resource:'core',limit:5000,used:0,remaining:5000,resetMs:Math.floor(fixture.core.resetMs/1000)*1000}}});assert.equal(finished.ok,true);const scope=createQuotaScope(finished.value,{root:registryRoot}),state=JSON.parse(readFileSync(scope.path));state.version=version;const id=randomUUID();state.leases[id]={expiresAt:now+6000,floorMs:5000,activeTab:'actions',phaseSeed:{seed:id,registeredAt:now-1000},demand:{core:1,graphql:0}};const raw=JSON.stringify(state)+'\n';writeFileSync(scope.path,raw);writeFileSync(join(root,'old-state.json'),JSON.stringify({path:scope.path,raw}));return {path:scope.path,raw};}
 for(const [version,cols] of [[7,100],[7,40],[8,100]])test(`GV9-PTY-01 live protocol${version} lease recovers on ordinary control wake at ${cols} columns`,t=>{
