@@ -10,6 +10,7 @@ import {
   WORKFLOW_CATALOG_TTL_MS,
   ACTIONS_RUN_LIMIT,
   pollPolicyInterval,
+  acquisitionPublicationDeadline,
   advanceUnchangedCount,
   pollSchedule,
   actionsRunsArgs,
@@ -423,4 +424,53 @@ test("on-demand keeps only active Actions automatic and honors one outstanding r
     states: { issues: { requested: true } }, heldResources: { graphql: { held: true, retryAt: NOW + 1000 } } });
   assert.deepEqual(held.due, []);
   assert.equal(held.dueAt.issues, NOW + 1000);
+});
+
+test("PP-01 only an inactive keyed list under all uses the maximum age", () => {
+  for (const tab of ["issues", "prs", "actions", "security"]) {
+    for (const demand of ["active", "inactive"]) {
+      for (const background of ["all", "off", "on-demand"]) {
+        const policy = { tab, demand, background, floorMs: FLOOR };
+        const expected = ["issues", "prs"].includes(tab) && demand === "inactive" && background === "all"
+          ? 900_000 : pollPolicyInterval(policy);
+        assert.equal(pollPolicyInterval({ ...policy, keyed: true }), expected);
+      }
+    }
+  }
+});
+
+test("PP-02 keyed scheduling preserves the hidden turn and resource hold", () => {
+  const options = { nowMs: NOW, floorMs: FLOOR, activeKey: "actions", dueAt: { actions: NOW + 1000 },
+    states: { issues: { keyed: true }, prs: { keyed: true } } };
+  const open = pollSchedule(options);
+  assert.deepEqual(open.due, [{ key: "issues", kind: "background", newerThan: NOW - 900_000 + 1 }]);
+  assert.equal(open.dueAt.issues, NOW + 900_000);
+  const held = pollSchedule({ ...options, heldResources: { graphql: { held: true, retryAt: NOW + 5000 } } });
+  assert.deepEqual(held.due, [{ key: "security", kind: "background" }]);
+  assert.equal(held.dueAt.issues, NOW + 5000);
+});
+
+test("PP-03 shared list publication keeps the timed deadline for every consumer", () => {
+  for (const keyed of [false, true]) {
+    assert.equal(acquisitionPublicationDeadline(NOW, { tab: "issues", demand: "inactive",
+      background: "all", floorMs: FLOOR, keyed }), NOW + 120_000);
+  }
+});
+
+
+test("alternating healthy GraphQL epochs preserve quiet hidden lists and recover eligible work", async () => {
+  const { pollDeadlineAfterEpochChange } = await import("../index.mjs");
+  const early = { core: "core-a", graphql: "5000:1796821874000" };
+  const later = { ...early, graphql: "5000:1796822116000" };
+  const firstRows = NOW - 165_000;
+  const options = { previous: early, next: later, key: "issues", nowMs: NOW, floorMs: FLOOR,
+    keyedHidden: true, lastOkAt: firstRows, dueAt: firstRows + 900_000 };
+  assert.equal(pollDeadlineAfterEpochChange(options), firstRows + 900_000);
+  assert.equal(pollDeadlineAfterEpochChange({ ...options, next: early, previous: later }), firstRows + 900_000);
+  assert.equal(pollDeadlineAfterEpochChange({ ...options, keyDue: NOW - 45_000 }), NOW + 1);
+  assert.equal(pollDeadlineAfterEpochChange({ ...options, lastOkAt: NOW - 30_000, keyDue: NOW - 12_000 }), NOW + 90_000);
+  assert.equal(pollDeadlineAfterEpochChange({ ...options, dueAt: NOW + 3600_000, lastOkAt: NOW - 900_000 }), NOW + 1);
+  assert.equal(pollDeadlineAfterEpochChange({ ...options, lastOkAt: null }), NOW + 1);
+  assert.equal(pollDeadlineAfterEpochChange({ ...options, keyedHidden: false }), NOW + 1);
+  assert.equal(pollDeadlineAfterEpochChange({ ...options, next: early, keyedHidden: false }), options.dueAt);
 });

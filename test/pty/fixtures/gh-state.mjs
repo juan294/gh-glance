@@ -323,6 +323,7 @@ function selector() {
   // or calling both simply "graphql", is the generic treatment this fixture
   // exists to stop.
   if (args[0] === "api" && apiInvocation?.path === "graphql") {
+    if (graphqlAnswer?.operation === "lists.keys") return "graphql-keys";
     return graphqlAnswer?.operation === "graphql.observer" ? "graphql-observer" : "graphql-data";
   }
   if (/\/actions\/runs\/\d+\/attempts\/\d+\/jobs\?/.test(apiInvocation?.path??""))return "ci-jobs";
@@ -490,7 +491,10 @@ const started = withLock((state) => {
     state.maxDataConcurrency = Math.max(state.maxDataConcurrency ?? 0, state.dataActive);
   }
   const failure = state.failure;
-  const fail = failure && failure.remaining > 0 && failure.selector === selector();
+  const matches = failure && failure.remaining > 0 && failure.selector === selector() &&
+    (failure.cursor === undefined || failure.cursor === graphqlDocument?.shape?.cursor);
+  const fail = matches && !(failure.skip > 0);
+  if (matches && !fail) failure.skip -= 1;
   if (fail) failure.remaining -= 1;
   state.events.push({
     sequence,
@@ -504,6 +508,7 @@ const started = withLock((state) => {
     // --input -` -- so the operation is recorded from the parsed document.
     // Without it a test can only assert that "some GraphQL happened".
     ...(graphqlAnswer ? { graphqlOperation: graphqlAnswer.operation } : {}),
+    ...(graphqlDocument?.shape?.repositories ? { repositories: graphqlDocument.shape.repositories } : {}),
     cost: debit,
     ...(isData ? { before, after } : {}),
   });
@@ -577,6 +582,7 @@ switch (selector()) {
     process.stdout.write("gh version 2.97.0 (fixture)\n");
     break;
   case "graphql-observer":
+  case "graphql-keys":
   case "graphql-data": {
     const graphql = started.budgets.graphql;
     process.stdout.write(graphqlHeaders(graphqlAnswer.status, {
@@ -598,6 +604,7 @@ switch (selector()) {
       };
     }
     process.stdout.write(JSON.stringify(envelope));
+    process.exitCode = graphqlAnswer.exitCode ?? 0;
     break;
   }
   default:

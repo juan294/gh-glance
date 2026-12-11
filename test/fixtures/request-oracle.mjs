@@ -33,6 +33,36 @@ export function oracleEnvironment({ root, statePath, credential = "fixture-full"
   };
 }
 
+// A separately declared wire contract for the one multi-repository operation.
+// Compare token boundaries after the scanner removes insignificant commas and whitespace.
+const KEY_SLOTS = Array.from({ length: 32 }, (_, i) => i);
+const KEY_CONNECTION = "( first : $ k states : OPEN orderBy : { field : UPDATED_AT direction : DESC } ) { totalCount nodes { number updatedAt } }";
+const KEY_DOCUMENT = [
+  "query ( $ k : Int !",
+  ...KEY_SLOTS.map(i => `$ o${i} : String ! $ n${i} : String ! $ u${i} : Boolean !`),
+  ") {",
+  ...KEY_SLOTS.map(i => `r${i} : repository ( owner : $ o${i} name : $ n${i} ) @ include ( if : $ u${i} ) { issues ${KEY_CONNECTION} pullRequests ${KEY_CONNECTION} }`),
+  "rateLimit { cost limit used remaining resetAt } }",
+].join(" ");
+
+function listKeyShape(tokens, variables) {
+  if (tokens.join(" ") !== KEY_DOCUMENT || variables.k !== 10 || Object.keys(variables).length !== 97) {
+    throw new Error("unknown fixture GraphQL key document or variables");
+  }
+  const repositories = [], aliases = [];
+  for (const i of KEY_SLOTS) {
+    const owner = variables[`o${i}`], name = variables[`n${i}`], used = variables[`u${i}`];
+    if (typeof owner !== "string" || typeof name !== "string" || typeof used !== "boolean") {
+      throw new Error("invalid fixture GraphQL key variables");
+    }
+    if (used) {
+      repositories.push(`${owner}/${name}`);
+      aliases.push(`r${i}`);
+    }
+  }
+  return { operation: "lists.keys", repositories, aliases };
+}
+
 // Deliberately small, explicit GraphQL grammar. Unknown fields, aliases,
 // fragments and extra connections fail closed instead of getting a cheap answer.
 export function graphqlShape(query, variables) {
@@ -118,6 +148,9 @@ export function graphqlShape(query, variables) {
       while(tokens[index]!==')'&&index<tokens.length){take('$');const variable=name();take(':');let type=name();if(tokens[index]==='!'){index++;type+='!';}if(Object.hasOwn(declarations,variable))throw new Error('duplicate variable');declarations[variable]=type;}
       take(')');
     }
+  }
+  if (tokens[index] === "{" && tokens[index + 1] === "r0" && tokens[index + 2] === ":") {
+    return listKeyShape(tokens, variables);
   }
   const root = selection();
   if (index !== tokens.length) throw new Error("unknown fixture GraphQL extra operation");
@@ -269,7 +302,7 @@ export function identifyOracleRequest(argv, { input = null } = {}) {
     // Priced per operation, identically to test/pty/fixtures/graphql-response.mjs.
     // A flat price of 1 modelled economics no server has and hid a real
     // double-charge that only appears at three points or more.
-    const cost = { "graphql.observer": 1, "repository.identity": 1, "issues.page": 2, "pulls.page": 2, "attention.details":2 }[shape.operation] ?? 1;
+    const cost = { "lists.keys": 1, "graphql.observer": 1, "repository.identity": 1, "issues.page": 2, "pulls.page": 2, "attention.details":2 }[shape.operation] ?? 1;
     return { ...base, ...shape, observer: shape.operation === "graphql.observer", resource: "graphql", cost,
       repository: shape.repository ?? repository };
 
@@ -380,7 +413,7 @@ export function handleOracleRequest(state, { argv, input = null, credential = "f
   const before = copy(account);
   const overrides = applyEvents(state, account, request, now);
   const allowed = request.observer || ["quota.probe", "cli.auth"].includes(request.operation) ||
-    (identity.repositories.includes("*") || identity.repositories.includes(request.repository)) &&
+    (request.operation === "lists.keys" || identity.repositories.includes("*") || identity.repositories.includes(request.repository)) &&
     (identity.permissions.includes("*") || identity.permissions.includes(request.operation));
   const entityKey = oracleEntityKey(request);
   const entity = state.entities[entityKey] ?? { version: 1, payload: defaultPayload(request, identity) };
@@ -409,14 +442,32 @@ export function handleOracleRequest(state, { argv, input = null, credential = "f
   } else if (request.path === "graphql") {
     const rateLimit = { limit: budget.limit, used: budget.used, remaining: budget.remaining, resetAt: new Date(overrides.evidenceResetMs ?? budget.resetMs).toISOString(), ...(overrides.absentCost ? {} : { cost: charge }) };
     let data = { rateLimit };
-    if (["issues.page", "pulls.page"].includes(request.operation)) {
+    const missing = [];
+    if (request.operation === "lists.keys") {
+      for (const [i, repository] of request.repositories.entries()) {
+        const alias = request.aliases[i];
+        if (state.unavailableRepositories?.includes(repository) ||
+            !identity.repositories.includes("*") && !identity.repositories.includes(repository)) {
+          data[alias] = null;
+          missing.push({ type: "NOT_FOUND", path: [alias], message: "Repository unavailable" });
+          continue;
+        }
+        const keys = operation => {
+          const key = oracleEntityKey({ ...request, repository, operation, pageSize: 50, cursor: null });
+          const rows = state.entities[key]?.payload ?? [];
+          return { totalCount: rows.length, nodes: rows.slice(0, 10).map(({ number, updatedAt }) => ({ number, updatedAt })) };
+        };
+        data[alias] = { issues: keys("issues.page"), pullRequests: keys("pulls.page") };
+      }
+    } else if (["issues.page", "pulls.page"].includes(request.operation)) {
       const offset = request.pageOffset;
       const rows = Array.isArray(payload) ? payload : [];
       const nodes = rows.slice(offset, offset + request.pageSize);
       data.repository = { id: fixtureId("R", request.host, request.repository), [request.operation === "issues.page" ? "issues" : "pullRequests"]: { nodes, totalCount: rows.length, pageInfo: { hasNextPage: offset + nodes.length < rows.length, endCursor: nodes.length ? `cursor:${offset + nodes.length}` : null } } };
     } else if (request.operation === "repository.identity") data.repository = payload;
     if (overrides.data !== undefined) data = overrides.data;
-    payload = { data, ...(overrides.graphqlErrors ? { errors: overrides.graphqlErrors } : {}) };
+    const errors = overrides.graphqlErrors ?? missing;
+    payload = { data, ...(errors.length ? { errors } : {}) };
   }
   if (status >= 400) payload = { message: allowed ? "fixture rate limit" : "fixture permission denied" };
   if (overrides.payload !== undefined) payload = overrides.payload;
@@ -426,12 +477,15 @@ export function handleOracleRequest(state, { argv, input = null, credential = "f
     resource: request.resource, accessKey: identity.accessKey ?? null,
     repository: request.repository, variant: entityKey, principal: identity.principal,
     credential, pane, configRoot, pid, observer: request.observer === true,
+    ...(request.repositories ? { repositories: request.repositories } : {}),
     at: now, startedAt: Date.now(), simulatedCompletedAt: now + (overrides.delayMs ?? 0),
     status, headers, cost: { core: 0, graphql: 0, [request.resource]: charge }, httpRequests: 1,
     before, after: copy(account), ...(overrides.disconnect ? { disconnected: true } : {}),
   };
   state.events.push(event);
-  return { status, headers, body, include: request.include, delayMs: overrides.delayMs ?? 0, disconnect: overrides.disconnect === true, event };
+  return { status, headers, body, include: request.include, delayMs: overrides.delayMs ?? 0,
+    partialKeys: request.operation === "lists.keys" && Boolean(payload.errors?.length),
+    disconnect: overrides.disconnect === true, event };
 }
 
 // Oracle lock/root are wholly separate from application coordination. An owner

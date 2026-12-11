@@ -294,3 +294,35 @@ test("oracle reads positional repo view targets and host-qualified porcelain rep
   assert.equal(state.accounts["enterprise.example|octocat"].graphql.used, 3);
   assert.throws(() => identifyOracleRequest(["repo", "view", "enterprise.example/acme/widget", "--hostname", "github.com"]), /conflicting fixture repository host/);
 });
+
+test("FX-01 the oracle prices the fixed shared key document at one point", async () => {
+  const { graphqlInput, listKeyVariables } = await import("../index.mjs");
+  const repos = ["acme/widget", "acme/second"];
+  const argv = ["api", "-i", "graphql", "--input", "-"];
+  const input = graphqlInput("keys", listKeyVariables(repos).variables);
+  const shape = identifyOracleRequest(argv, { input });
+  assert.equal(shape.operation, "lists.keys");
+  assert.deepEqual(shape.repositories, repos);
+  assert.equal(request(createOracleState(), argv, { input }).event.cost.graphql, 1);
+});
+
+test("FX-02 alterations to the key document and mistyped variables are refused before charging", async () => {
+  const { listKeyVariables, listKeysQuery } = await import("../index.mjs");
+  const variables = listKeyVariables(["acme/widget"]).variables;
+  const query = listKeysQuery(32);
+  const state = createOracleState();
+  for (const [text, vars] of [[listKeysQuery(31), variables],
+    [query.replace("@include(if:$u0)", ""), variables], [query.replace("{issues(", "{id issues("), variables],
+    [query.replace("first:$k", "first:10"), variables], [query.replace("rateLimit{cost limit used remaining resetAt}", ""), variables],
+    [query, { ...variables, u0: "true" }]]) {
+    assert.throws(() => request(state, ["api", "-i", "graphql", "--input", "-"], { input: JSON.stringify({ query: text, variables: vars }) }));
+  }
+  assert.equal(state.accounts.octocat.httpRequests, 0);
+  assert.equal(state.events.length, 0);
+});
+
+test("the observer operation name may match a shared key alias", () => {
+  const input = JSON.stringify({ query: "query r0 { rateLimit { cost } }", variables: {} });
+  const result = identifyOracleRequest(["api", "-i", "graphql", "--input", "-"], { input });
+  assert.equal(result.operation, "graphql.observer");
+});

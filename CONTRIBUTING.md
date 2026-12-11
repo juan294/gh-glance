@@ -316,7 +316,7 @@ refactor: extract the row-height calculation
 - Keep the npm package CLI-only. Do not expose the internal named test seams
   through `exports`; use direct source imports from this repository in tests.
 - Run `npm run lint` and `npm test` before submitting a PR.
-- The sample output block in `README.md` is generated from the real candidate
+- The sample output block in `docs/user-manual.md` is generated from the real candidate
   under the deterministic PTY fixture. If you change a column, a limit, or the
   status bar, regenerate it rather than editing it by hand -- it drifted out of
   date once already. Run
@@ -345,6 +345,8 @@ Conduct](CODE_OF_CONDUCT.md). By participating, you are expected to uphold
 this code.
 
 ## PTY suite timing
+
+A PTY case that depends on a particular background mode sets `--background` explicitly in its `args`.
 
 `npm run test:pty` runs one file at a time with a **per-file** timeout of
 fifteen minutes (`--test-timeout=900000`). That ceiling is not arbitrary padding: `test/pty/status.test.mjs`
@@ -382,10 +384,7 @@ The selected CI evidence tests remain offline. Run focused policy coverage, then
 node --test test/ci-details.test.mjs test/ci-owner-death.test.mjs \
   test/governor-v8.test.mjs test/ci-request-oracle.test.mjs
 ```
-`node scripts/check-governor-compatibility.mjs` imports the exact
-baseline `0319c9c58d211867ec35776357259b02b235909f` source and package manifest
-from the local git object database, with installed dependencies and an isolated,
-sanitized child environment. It never runs the historical CLI or downloads it.
+`node scripts/check-governor-compatibility.mjs` imports two historical readers from local Git objects. Commit `0319c9c58d211867ec35776357259b02b235909f` covers protocol 7. Release `v0.21.0` at `cf9a388c085a39a5063420ac47802652d30d8b74` covers protocol 8. Each runs with its original source and package manifest, installed dependencies, and an isolated child environment. The check verifies that an older reader refuses the newer ledger and preserves its bytes.
 
 Run `node scripts/qualify-ci-log-transport.mjs` on both supported Node majors.
 It uses two local HTTPS origins, a synthetic test CA/key in

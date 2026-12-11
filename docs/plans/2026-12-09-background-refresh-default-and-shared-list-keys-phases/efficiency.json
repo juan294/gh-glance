@@ -1,0 +1,4255 @@
+{
+  "schema": 1,
+  "kind": "deterministic-efficiency-measurement",
+  "runtime": "v24.19.0",
+  "platform": "darwin/arm64",
+  "workload": {
+    "manifestSchema": 1,
+    "id": "sustained-hour",
+    "simulatedDurationMs": 3600000,
+    "tickMs": 60000
+  },
+  "topologies": [
+    {
+      "id": "single-pane",
+      "panes": 1,
+      "simulatedDurationMs": 3600000,
+      "attributableStreams": 1,
+      "maximumProducersPerGeneration": 1,
+      "maximumConcurrentProducerRequests": 1,
+      "duplicateProducerPerGeneration": 0,
+      "coalescedConsumers": 1,
+      "accountSwitchIsolated": true,
+      "progressAfterReset": true,
+      "secondaryHoldObserved": true,
+      "minimumCoreRemaining": 4871,
+      "minimumGraphqlRemaining": 5000,
+      "pinnedGraphqlProbe": {
+        "before": 0,
+        "after": 0,
+        "actualUsed": 0,
+        "witnessedGraphqlCost": 0,
+        "graphqlObserverCalls": 0
+      },
+      "repositoryProgress": {
+        "acme/widget": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        }
+      },
+      "queryFreshness": {
+        "passed": true,
+        "queries": [
+          {
+            "repository": "acme/widget",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 1476,
+            "response200": 3,
+            "response304": 56,
+            "maximumSuccessGapMs": 120100,
+            "maxOverdueMs": 60100,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/widget/actions",
+              "generation 25",
+              "next source success 1800001503876..1800001563976",
+              "eligible overdue 60100ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -59900,
+            "excludedHolds": 0
+          }
+        ],
+        "worst": {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "successes": 59,
+          "firstSuccessDelayMs": 1476,
+          "response200": 3,
+          "response304": 56,
+          "maximumSuccessGapMs": 120100,
+          "maxOverdueMs": 60100,
+          "allowedMs": 120000,
+          "generation": 25,
+          "trace": [
+            "acme/widget/actions",
+            "generation 25",
+            "next source success 1800001503876..1800001563976",
+            "eligible overdue 60100ms",
+            "allowed 120000ms"
+          ],
+          "passed": true,
+          "largestBreachMs": -59900,
+          "excludedHolds": 0
+        }
+      },
+      "observerFailures": {
+        "core": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": true
+        },
+        "graphql": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": false
+        }
+      },
+      "oracleTrace": {
+        "acme/widget:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000001376,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000061476,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000121576,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000181676,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000241776,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003305469,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003365569,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003425669,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003485769,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003545869,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        }
+      },
+      "queryState": [
+        {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002640500,
+          "nextDueAt": 1800002700500
+        },
+        {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003545969,
+          "nextDueAt": 1800003605969
+        }
+      ],
+      "governorState": {
+        "budgets": {
+          "core": {
+            "remaining": 4985,
+            "observedAt": 1800003545969,
+            "resetMs": 1800006301000,
+            "laneNextAt": 1800003546219
+          },
+          "graphql": {}
+        },
+        "observers": {
+          "core": {
+            "outcome": "healthy",
+            "at": 1800003545869,
+            "nextAt": 1800003605869
+          },
+          "graphql": {
+            "outcome": "idle",
+            "at": 0,
+            "nextAt": 1800000061476
+          }
+        },
+        "intents": [],
+        "scheduled": []
+      },
+      "runtimeDiagnostics": {
+        "acquire:collector budget unavailable": 1,
+        "acquire:collector admission deferred": 1
+      }
+    },
+    {
+      "id": "two-duplicates",
+      "panes": 2,
+      "simulatedDurationMs": 3600000,
+      "attributableStreams": 1,
+      "maximumProducersPerGeneration": 1,
+      "maximumConcurrentProducerRequests": 1,
+      "duplicateProducerPerGeneration": 0,
+      "coalescedConsumers": 2,
+      "accountSwitchIsolated": true,
+      "progressAfterReset": true,
+      "secondaryHoldObserved": true,
+      "minimumCoreRemaining": 4871,
+      "minimumGraphqlRemaining": 5000,
+      "pinnedGraphqlProbe": {
+        "before": 0,
+        "after": 0,
+        "actualUsed": 0,
+        "witnessedGraphqlCost": 0,
+        "graphqlObserverCalls": 0
+      },
+      "repositoryProgress": {
+        "acme/widget": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        }
+      },
+      "queryFreshness": {
+        "passed": true,
+        "queries": [
+          {
+            "repository": "acme/widget",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 2610,
+            "response200": 3,
+            "response304": 56,
+            "maximumSuccessGapMs": 120100,
+            "maxOverdueMs": 60100,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/widget/actions",
+              "generation 25",
+              "next source success 1800001505010..1800001565110",
+              "eligible overdue 60100ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -59900,
+            "excludedHolds": 0
+          }
+        ],
+        "worst": {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "successes": 59,
+          "firstSuccessDelayMs": 2610,
+          "response200": 3,
+          "response304": 56,
+          "maximumSuccessGapMs": 120100,
+          "maxOverdueMs": 60100,
+          "allowedMs": 120000,
+          "generation": 25,
+          "trace": [
+            "acme/widget/actions",
+            "generation 25",
+            "next source success 1800001505010..1800001565110",
+            "eligible overdue 60100ms",
+            "allowed 120000ms"
+          ],
+          "passed": true,
+          "largestBreachMs": -59900,
+          "excludedHolds": 0
+        }
+      },
+      "observerFailures": {
+        "core": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": true
+        },
+        "graphql": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": false
+        }
+      },
+      "oracleTrace": {
+        "acme/widget:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000002510,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000062610,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000122710,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000182810,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000242910,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003302906,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003363006,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003423106,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003483206,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003543306,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        }
+      },
+      "queryState": [
+        {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002640500,
+          "nextDueAt": 1800002700500
+        },
+        {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003543406,
+          "nextDueAt": 1800003603406
+        }
+      ],
+      "governorState": {
+        "budgets": {
+          "core": {
+            "remaining": 4985,
+            "observedAt": 1800003543406,
+            "resetMs": 1800006301000,
+            "laneNextAt": 1800003543656
+          },
+          "graphql": {}
+        },
+        "observers": {
+          "core": {
+            "outcome": "healthy",
+            "at": 1800003543306,
+            "nextAt": 1800003603306
+          },
+          "graphql": {
+            "outcome": "idle",
+            "at": 0,
+            "nextAt": 1800000062610
+          }
+        },
+        "intents": [],
+        "scheduled": []
+      },
+      "runtimeDiagnostics": {
+        "acquire:collector budget unavailable": 1,
+        "acquire:collector admission deferred": 2
+      }
+    },
+    {
+      "id": "seven-duplicates",
+      "panes": 7,
+      "simulatedDurationMs": 3600000,
+      "attributableStreams": 1,
+      "maximumProducersPerGeneration": 1,
+      "maximumConcurrentProducerRequests": 1,
+      "duplicateProducerPerGeneration": 0,
+      "coalescedConsumers": 7,
+      "accountSwitchIsolated": true,
+      "progressAfterReset": true,
+      "secondaryHoldObserved": true,
+      "minimumCoreRemaining": 4871,
+      "minimumGraphqlRemaining": 5000,
+      "pinnedGraphqlProbe": {
+        "before": 0,
+        "after": 0,
+        "actualUsed": 0,
+        "witnessedGraphqlCost": 0,
+        "graphqlObserverCalls": 0
+      },
+      "repositoryProgress": {
+        "acme/widget": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        }
+      },
+      "queryFreshness": {
+        "passed": true,
+        "queries": [
+          {
+            "repository": "acme/widget",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 3097,
+            "response200": 3,
+            "response304": 56,
+            "maximumSuccessGapMs": 121100,
+            "maxOverdueMs": 61100,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/widget/actions",
+              "generation 25",
+              "next source success 1800001505497..1800001566597",
+              "eligible overdue 61100ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -58900,
+            "excludedHolds": 0
+          }
+        ],
+        "worst": {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "successes": 59,
+          "firstSuccessDelayMs": 3097,
+          "response200": 3,
+          "response304": 56,
+          "maximumSuccessGapMs": 121100,
+          "maxOverdueMs": 61100,
+          "allowedMs": 120000,
+          "generation": 25,
+          "trace": [
+            "acme/widget/actions",
+            "generation 25",
+            "next source success 1800001505497..1800001566597",
+            "eligible overdue 61100ms",
+            "allowed 120000ms"
+          ],
+          "passed": true,
+          "largestBreachMs": -58900,
+          "excludedHolds": 0
+        }
+      },
+      "observerFailures": {
+        "core": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": true
+        },
+        "graphql": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": false
+        }
+      },
+      "oracleTrace": {
+        "acme/widget:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000002997,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000063097,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000123197,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000183297,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000243397,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003304780,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003364880,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003424980,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003485080,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003545180,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        }
+      },
+      "queryState": [
+        {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002640500,
+          "nextDueAt": 1800002700500
+        },
+        {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003545280,
+          "nextDueAt": 1800003605280
+        }
+      ],
+      "governorState": {
+        "budgets": {
+          "core": {
+            "remaining": 4985,
+            "observedAt": 1800003545280,
+            "resetMs": 1800006301000,
+            "laneNextAt": 1800003545530
+          },
+          "graphql": {}
+        },
+        "observers": {
+          "core": {
+            "outcome": "healthy",
+            "at": 1800003545180,
+            "nextAt": 1800003605180
+          },
+          "graphql": {
+            "outcome": "idle",
+            "at": 0,
+            "nextAt": 1800000063097
+          }
+        },
+        "intents": [],
+        "scheduled": []
+      },
+      "runtimeDiagnostics": {
+        "acquire:collector budget unavailable": 1,
+        "acquire:collector admission deferred": 2
+      }
+    },
+    {
+      "id": "ten-duplicates",
+      "panes": 10,
+      "simulatedDurationMs": 3600000,
+      "attributableStreams": 1,
+      "maximumProducersPerGeneration": 1,
+      "maximumConcurrentProducerRequests": 1,
+      "duplicateProducerPerGeneration": 0,
+      "coalescedConsumers": 10,
+      "accountSwitchIsolated": true,
+      "progressAfterReset": true,
+      "secondaryHoldObserved": true,
+      "minimumCoreRemaining": 4871,
+      "minimumGraphqlRemaining": 5000,
+      "pinnedGraphqlProbe": {
+        "before": 0,
+        "after": 0,
+        "actualUsed": 0,
+        "witnessedGraphqlCost": 0,
+        "graphqlObserverCalls": 0
+      },
+      "repositoryProgress": {
+        "acme/widget": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        }
+      },
+      "queryFreshness": {
+        "passed": true,
+        "queries": [
+          {
+            "repository": "acme/widget",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 3720,
+            "response200": 3,
+            "response304": 56,
+            "maximumSuccessGapMs": 121100,
+            "maxOverdueMs": 61100,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/widget/actions",
+              "generation 25",
+              "next source success 1800001506120..1800001567220",
+              "eligible overdue 61100ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -58900,
+            "excludedHolds": 0
+          }
+        ],
+        "worst": {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "successes": 59,
+          "firstSuccessDelayMs": 3720,
+          "response200": 3,
+          "response304": 56,
+          "maximumSuccessGapMs": 121100,
+          "maxOverdueMs": 61100,
+          "allowedMs": 120000,
+          "generation": 25,
+          "trace": [
+            "acme/widget/actions",
+            "generation 25",
+            "next source success 1800001506120..1800001567220",
+            "eligible overdue 61100ms",
+            "allowed 120000ms"
+          ],
+          "passed": true,
+          "largestBreachMs": -58900,
+          "excludedHolds": 0
+        }
+      },
+      "observerFailures": {
+        "core": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": true
+        },
+        "graphql": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": false
+        }
+      },
+      "oracleTrace": {
+        "acme/widget:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000003620,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000063720,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000123820,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000183920,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000244020,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003304615,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003364715,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003424815,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003484915,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003545015,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        }
+      },
+      "queryState": [
+        {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002640500,
+          "nextDueAt": 1800002700500
+        },
+        {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003545115,
+          "nextDueAt": 1800003605115
+        }
+      ],
+      "governorState": {
+        "budgets": {
+          "core": {
+            "remaining": 4985,
+            "observedAt": 1800003545115,
+            "resetMs": 1800006301000,
+            "laneNextAt": 1800003545365
+          },
+          "graphql": {}
+        },
+        "observers": {
+          "core": {
+            "outcome": "healthy",
+            "at": 1800003545015,
+            "nextAt": 1800003605015
+          },
+          "graphql": {
+            "outcome": "idle",
+            "at": 0,
+            "nextAt": 1800000063720
+          }
+        },
+        "intents": [],
+        "scheduled": []
+      },
+      "runtimeDiagnostics": {
+        "acquire:collector budget unavailable": 1,
+        "acquire:collector admission deferred": 2
+      }
+    },
+    {
+      "id": "ten-distinct",
+      "panes": 10,
+      "simulatedDurationMs": 3600000,
+      "attributableStreams": 10,
+      "maximumProducersPerGeneration": 1,
+      "maximumConcurrentProducerRequests": 1,
+      "duplicateProducerPerGeneration": 0,
+      "coalescedConsumers": 1,
+      "accountSwitchIsolated": true,
+      "progressAfterReset": true,
+      "secondaryHoldObserved": true,
+      "minimumCoreRemaining": 4862,
+      "minimumGraphqlRemaining": 5000,
+      "pinnedGraphqlProbe": {
+        "before": 0,
+        "after": 0,
+        "actualUsed": 0,
+        "witnessedGraphqlCost": 0,
+        "graphqlObserverCalls": 0
+      },
+      "repositoryProgress": {
+        "acme/project-0": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        },
+        "acme/project-1": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        },
+        "acme/project-2": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        },
+        "acme/project-3": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        },
+        "acme/project-4": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        },
+        "acme/project-5": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        },
+        "acme/project-6": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        },
+        "acme/project-7": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        },
+        "acme/project-8": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        },
+        "acme/project-9": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        }
+      },
+      "queryFreshness": {
+        "passed": true,
+        "queries": [
+          {
+            "repository": "acme/project-0",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 754,
+            "response200": 3,
+            "response304": 56,
+            "maximumSuccessGapMs": 120100,
+            "maxOverdueMs": 60100,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/project-0/actions",
+              "generation 25",
+              "next source success 1800001503154..1800001563254",
+              "eligible overdue 60100ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -59900,
+            "excludedHolds": 0
+          },
+          {
+            "repository": "acme/project-1",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 1654.224609375,
+            "response200": 2,
+            "response304": 57,
+            "maximumSuccessGapMs": 119828.23657226562,
+            "maxOverdueMs": 59828.236572265625,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/project-1/actions",
+              "generation 25",
+              "next source success 1800001504054.2246..1800001563882.4612",
+              "eligible overdue 59828.236572265625ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -60171.763427734375,
+            "excludedHolds": 0
+          },
+          {
+            "repository": "acme/project-2",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 2554.42431640625,
+            "response200": 2,
+            "response304": 57,
+            "maximumSuccessGapMs": 119556.3349609375,
+            "maxOverdueMs": 59556.3349609375,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/project-2/actions",
+              "generation 25",
+              "next source success 1800001504954.4243..1800001564510.7593",
+              "eligible overdue 59556.3349609375ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -60443.6650390625,
+            "excludedHolds": 0
+          },
+          {
+            "repository": "acme/project-3",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 3454.598876953125,
+            "response200": 2,
+            "response304": 57,
+            "maximumSuccessGapMs": 119284.29565429688,
+            "maxOverdueMs": 59284.295654296875,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/project-3/actions",
+              "generation 25",
+              "next source success 1800001505854.5989..1800001565138.8945",
+              "eligible overdue 59284.295654296875ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -60715.704345703125,
+            "excludedHolds": 0
+          },
+          {
+            "repository": "acme/project-4",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 4354.74853515625,
+            "response200": 2,
+            "response304": 57,
+            "maximumSuccessGapMs": 119012.1181640625,
+            "maxOverdueMs": 59012.1181640625,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/project-4/actions",
+              "generation 25",
+              "next source success 1800001506754.7485..1800001565766.8667",
+              "eligible overdue 59012.1181640625ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -60987.8818359375,
+            "excludedHolds": 0
+          },
+          {
+            "repository": "acme/project-5",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 5254.873291015625,
+            "response200": 2,
+            "response304": 57,
+            "maximumSuccessGapMs": 118739.802734375,
+            "maxOverdueMs": 58739.802734375,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/project-5/actions",
+              "generation 25",
+              "next source success 1800001507654.8733..1800001566394.676",
+              "eligible overdue 58739.802734375ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -61260.197265625,
+            "excludedHolds": 0
+          },
+          {
+            "repository": "acme/project-6",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 6154.972900390625,
+            "response200": 2,
+            "response304": 57,
+            "maximumSuccessGapMs": 118467.34985351562,
+            "maxOverdueMs": 58467.349853515625,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/project-6/actions",
+              "generation 25",
+              "next source success 1800001508554.973..1800001567022.3228",
+              "eligible overdue 58467.349853515625ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -61532.650146484375,
+            "excludedHolds": 0
+          },
+          {
+            "repository": "acme/project-7",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 7102,
+            "response200": 2,
+            "response304": 57,
+            "maximumSuccessGapMs": 118147.806640625,
+            "maxOverdueMs": 58147.806640625,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/project-7/actions",
+              "generation 25",
+              "next source success 1800001509502..1800001567649.8066",
+              "eligible overdue 58147.806640625ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -61852.193359375,
+            "excludedHolds": 0
+          },
+          {
+            "repository": "acme/project-8",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 8102,
+            "response200": 2,
+            "response304": 57,
+            "maximumSuccessGapMs": 117775.12768554688,
+            "maxOverdueMs": 57775.127685546875,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/project-8/actions",
+              "generation 25",
+              "next source success 1800001510502..1800001568277.1277",
+              "eligible overdue 57775.127685546875ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -62224.872314453125,
+            "excludedHolds": 0
+          },
+          {
+            "repository": "acme/project-9",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 9102,
+            "response200": 2,
+            "response304": 57,
+            "maximumSuccessGapMs": 117402.2861328125,
+            "maxOverdueMs": 57402.2861328125,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/project-9/actions",
+              "generation 25",
+              "next source success 1800001511502..1800001568904.2861",
+              "eligible overdue 57402.2861328125ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -62597.7138671875,
+            "excludedHolds": 0
+          }
+        ],
+        "worst": {
+          "repository": "acme/project-0",
+          "resource": "actions",
+          "successes": 59,
+          "firstSuccessDelayMs": 754,
+          "response200": 3,
+          "response304": 56,
+          "maximumSuccessGapMs": 120100,
+          "maxOverdueMs": 60100,
+          "allowedMs": 120000,
+          "generation": 25,
+          "trace": [
+            "acme/project-0/actions",
+            "generation 25",
+            "next source success 1800001503154..1800001563254",
+            "eligible overdue 60100ms",
+            "allowed 120000ms"
+          ],
+          "passed": true,
+          "largestBreachMs": -59900,
+          "excludedHolds": 0
+        }
+      },
+      "observerFailures": {
+        "core": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": true
+        },
+        "graphql": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": false
+        }
+      },
+      "oracleTrace": {
+        "acme/project-0:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000000654,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000060754,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000120854,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000180954,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000241054,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003306497,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003366597,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003426697,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003486797,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003546897,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        },
+        "acme/project-1:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000001554.2246,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000061654.2246,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000121754.2246,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000181854.2246,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000241954.2246,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003307176.29,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003367276.29,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003427376.29,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003487476.29,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003547576.29,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        },
+        "acme/project-2:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000002454.4243,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000062554.4243,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000122654.4243,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000182754.4243,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000242854.4243,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003308057.4287,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003368157.4287,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003428257.4287,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003488357.4287,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003548457.4287,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        },
+        "acme/project-3:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000003354.5989,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000063454.5989,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000123554.5989,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000183654.5989,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000243754.5989,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003309043.426,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003369143.426,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003429243.426,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003489343.426,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003549443.426,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        },
+        "acme/project-4:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000004254.7485,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000064354.7485,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000124454.7485,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000184554.7485,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000244654.7485,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003310029.1763,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003370129.1763,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003430229.1763,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003490329.1763,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003550429.1763,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        },
+        "acme/project-5:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000005154.8733,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000065254.8733,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000125354.8733,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000185454.8733,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000245554.8733,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003311014.6794,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003371114.6794,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003431214.6794,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003491314.6794,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003551414.6794,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        },
+        "acme/project-6:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000006054.973,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000066154.973,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000126254.973,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000186354.973,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000246454.973,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003311999.9355,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003372099.9355,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003432199.9355,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003492299.9355,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003552399.9355,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        },
+        "acme/project-7:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000007002,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000067102,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000127202,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000187302,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000247402,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003312984.9446,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003373084.9446,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003433184.9446,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003493284.9446,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003553384.9446,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        },
+        "acme/project-8:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000008002,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000068102,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000128202,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000188302,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000248402,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003313969.7068,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003374069.7068,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003434169.7068,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003494269.7068,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003554369.7068,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        },
+        "acme/project-9:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000009002,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000069102,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000129202,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000189302,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000249402,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003314954.222,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003375054.222,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003435154.222,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003495254.222,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003555354.222,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        }
+      },
+      "queryState": [
+        {
+          "repository": "acme/project-0",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002640500,
+          "nextDueAt": 1800002700500
+        },
+        {
+          "repository": "acme/project-1",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002646055.3398,
+          "nextDueAt": 1800002706055.3398
+        },
+        {
+          "repository": "acme/project-2",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002647056.4287,
+          "nextDueAt": 1800002707056.4287
+        },
+        {
+          "repository": "acme/project-3",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002648042.426,
+          "nextDueAt": 1800002708042.426
+        },
+        {
+          "repository": "acme/project-4",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002649028.1763,
+          "nextDueAt": 1800002709028.1763
+        },
+        {
+          "repository": "acme/project-5",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002650013.6794,
+          "nextDueAt": 1800002710013.6794
+        },
+        {
+          "repository": "acme/project-6",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002650998.9355,
+          "nextDueAt": 1800002710998.9355
+        },
+        {
+          "repository": "acme/project-7",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002651983.9446,
+          "nextDueAt": 1800002711983.9446
+        },
+        {
+          "repository": "acme/project-8",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002652968.7068,
+          "nextDueAt": 1800002712968.7068
+        },
+        {
+          "repository": "acme/project-9",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002653953.222,
+          "nextDueAt": 1800002713953.222
+        },
+        {
+          "repository": "acme/project-0",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003546997,
+          "nextDueAt": 1800003606997
+        },
+        {
+          "repository": "acme/project-1",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003547676.29,
+          "nextDueAt": 1800003607676.29
+        },
+        {
+          "repository": "acme/project-2",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003548557.4287,
+          "nextDueAt": 1800003608557.4287
+        },
+        {
+          "repository": "acme/project-3",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003549543.426,
+          "nextDueAt": 1800003609543.426
+        },
+        {
+          "repository": "acme/project-4",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003550529.1763,
+          "nextDueAt": 1800003610529.1763
+        },
+        {
+          "repository": "acme/project-5",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003551514.6794,
+          "nextDueAt": 1800003611514.6794
+        },
+        {
+          "repository": "acme/project-6",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003552499.9355,
+          "nextDueAt": 1800003612499.9355
+        },
+        {
+          "repository": "acme/project-7",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003553484.9446,
+          "nextDueAt": 1800003613484.9446
+        },
+        {
+          "repository": "acme/project-8",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003554469.7068,
+          "nextDueAt": 1800003614469.7068
+        },
+        {
+          "repository": "acme/project-9",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003555454.222,
+          "nextDueAt": 1800003615454.222
+        }
+      ],
+      "governorState": {
+        "budgets": {
+          "core": {
+            "remaining": 4976,
+            "observedAt": 1800003555454.222,
+            "resetMs": 1800006301000,
+            "laneNextAt": 1800003555704.222
+          },
+          "graphql": {}
+        },
+        "observers": {
+          "core": {
+            "outcome": "healthy",
+            "at": 1800003546897,
+            "nextAt": 1800003606897
+          },
+          "graphql": {
+            "outcome": "idle",
+            "at": 0,
+            "nextAt": 1800000060754
+          }
+        },
+        "intents": [],
+        "scheduled": []
+      },
+      "runtimeDiagnostics": {
+        "acquire:collector budget unavailable": 1,
+        "acquire:collector admission deferred": 46
+      }
+    },
+    {
+      "id": "mixed-tabs",
+      "panes": 8,
+      "simulatedDurationMs": 3600000,
+      "attributableStreams": 2,
+      "maximumProducersPerGeneration": 1,
+      "maximumConcurrentProducerRequests": 1,
+      "duplicateProducerPerGeneration": 0,
+      "coalescedConsumers": 2,
+      "accountSwitchIsolated": true,
+      "progressAfterReset": true,
+      "secondaryHoldObserved": true,
+      "minimumCoreRemaining": 4864,
+      "minimumGraphqlRemaining": 4782,
+      "pinnedGraphqlProbe": null,
+      "repositoryProgress": {
+        "acme/other": {
+          "dueGenerations": 118,
+          "requests": 119,
+          "successes": 118,
+          "postHoldSuccesses": 69,
+          "postResetSuccesses": 59
+        },
+        "acme/widget": {
+          "dueGenerations": 122,
+          "requests": 122,
+          "successes": 122,
+          "postHoldSuccesses": 73,
+          "postResetSuccesses": 62
+        }
+      },
+      "queryFreshness": {
+        "passed": true,
+        "queries": [
+          {
+            "repository": "acme/widget",
+            "resource": "actions",
+            "successes": 122,
+            "firstSuccessDelayMs": 4685,
+            "response200": 2,
+            "response304": 120,
+            "maximumSuccessGapMs": 89236.45190429688,
+            "maxOverdueMs": 4685,
+            "allowedMs": 15000,
+            "generation": 1,
+            "trace": [
+              "acme/widget/actions",
+              "generation 1",
+              "first source success 1800000000000..1800000004685",
+              "eligible overdue 4685ms",
+              "allowed 15000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -10315,
+            "excludedHolds": 1
+          },
+          {
+            "repository": "acme/widget",
+            "resource": "issues",
+            "successes": 119,
+            "firstSuccessDelayMs": 4381,
+            "response200": 119,
+            "response304": 0,
+            "maximumSuccessGapMs": 90100,
+            "maxOverdueMs": 4381,
+            "allowedMs": 15000,
+            "generation": 1,
+            "trace": [
+              "acme/widget/issues",
+              "generation 1",
+              "first source success 1800000000000..1800000004381",
+              "eligible overdue 4381ms",
+              "allowed 15000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -10619,
+            "excludedHolds": 1
+          },
+          {
+            "repository": "acme/widget",
+            "resource": "prs",
+            "successes": 32,
+            "firstSuccessDelayMs": 6385.224609375,
+            "response200": 32,
+            "response304": 0,
+            "maximumSuccessGapMs": 120300,
+            "maxOverdueMs": 6385.224609375,
+            "allowedMs": 15000,
+            "generation": 9,
+            "trace": [
+              "acme/widget/prs",
+              "generation 9",
+              "foreground activation 1800000900000..1800000900100",
+              "eligible overdue 100ms",
+              "allowed 15000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -14900,
+            "excludedHolds": 1
+          },
+          {
+            "repository": "acme/widget",
+            "resource": "security",
+            "successes": 61,
+            "firstSuccessDelayMs": 6135.224609375,
+            "response200": 1,
+            "response304": 60,
+            "maximumSuccessGapMs": 121750,
+            "maxOverdueMs": 6135.224609375,
+            "allowedMs": 15000,
+            "generation": 1,
+            "trace": [
+              "acme/widget/security",
+              "generation 1",
+              "first source success 1800000000000..1800000006135.2246",
+              "eligible overdue 6135.224609375ms",
+              "allowed 15000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -8864.775390625,
+            "excludedHolds": 1
+          },
+          {
+            "repository": "acme/other",
+            "resource": "actions",
+            "successes": 118,
+            "firstSuccessDelayMs": 11002,
+            "response200": 1,
+            "response304": 117,
+            "maximumSuccessGapMs": 87851.5859375,
+            "maxOverdueMs": 11002,
+            "allowedMs": 15000,
+            "generation": 1,
+            "trace": [
+              "acme/other/actions",
+              "generation 1",
+              "first source success 1800000000000..1800000011002",
+              "eligible overdue 11002ms",
+              "allowed 15000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -3998,
+            "excludedHolds": 1
+          },
+          {
+            "repository": "acme/other",
+            "resource": "issues",
+            "successes": 32,
+            "firstSuccessDelayMs": 7983.74951171875,
+            "response200": 32,
+            "response304": 0,
+            "maximumSuccessGapMs": 120604.61547851562,
+            "maxOverdueMs": 7983.74951171875,
+            "allowedMs": 15000,
+            "generation": 9,
+            "trace": [
+              "acme/other/issues",
+              "generation 9",
+              "foreground activation 1800000900000..1800000901489.4033",
+              "eligible overdue 1489.4033203125ms",
+              "allowed 15000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -13510.5966796875,
+            "excludedHolds": 1
+          },
+          {
+            "repository": "acme/other",
+            "resource": "security",
+            "successes": 12,
+            "firstSuccessDelayMs": 10652,
+            "response200": 1,
+            "response304": 11,
+            "maximumSuccessGapMs": 302034.93115234375,
+            "maxOverdueMs": 10652,
+            "allowedMs": 600000,
+            "generation": 1,
+            "trace": [
+              "acme/other/security",
+              "generation 1",
+              "first source success 1800000000000..1800000010652",
+              "eligible overdue 10652ms",
+              "allowed 600000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -589348,
+            "excludedHolds": 1
+          }
+        ],
+        "worst": {
+          "repository": "acme/other",
+          "resource": "actions",
+          "successes": 118,
+          "firstSuccessDelayMs": 11002,
+          "response200": 1,
+          "response304": 117,
+          "maximumSuccessGapMs": 87851.5859375,
+          "maxOverdueMs": 11002,
+          "allowedMs": 15000,
+          "generation": 1,
+          "trace": [
+            "acme/other/actions",
+            "generation 1",
+            "first source success 1800000000000..1800000011002",
+            "eligible overdue 11002ms",
+            "allowed 15000ms"
+          ],
+          "passed": true,
+          "largestBreachMs": -3998,
+          "excludedHolds": 1
+        }
+      },
+      "observerFailures": {
+        "core": {
+          "observed": 1,
+          "failedAt": 1800001109501.586,
+          "recoveredAt": 1800001169501.586,
+          "reportedHold": true,
+          "excludedWindow": {
+            "startAt": 1800001109501.586,
+            "endAt": 1800001169501.586
+          },
+          "postRecoveryDelayMs": 100,
+          "observerTrace": [
+            {
+              "at": 1800001109501.586,
+              "status": 503
+            },
+            {
+              "at": 1800001169501.586,
+              "status": 200
+            }
+          ],
+          "sourceTrace": [
+            {
+              "at": 1800001169501.586,
+              "operation": "actions.runs",
+              "status": 304,
+              "repository": "acme/other"
+            },
+            {
+              "at": 1800001169786.452,
+              "operation": "actions.runs",
+              "status": 304,
+              "repository": "acme/widget"
+            },
+            {
+              "at": 1800001170801.586,
+              "operation": "security.dependabot",
+              "status": 304,
+              "repository": "acme/widget"
+            },
+            {
+              "at": 1800001171001.586,
+              "operation": "security.code",
+              "status": 304,
+              "repository": "acme/widget"
+            },
+            {
+              "at": 1800001171151.586,
+              "operation": "security.secret",
+              "status": 304,
+              "repository": "acme/widget"
+            }
+          ],
+          "postFailureValidatedSourceSuccess": true,
+          "observerHealthyAtEnd": true
+        },
+        "graphql": {
+          "observed": 1,
+          "failedAt": 1800001369286.452,
+          "recoveredAt": 1800001429286.452,
+          "reportedHold": true,
+          "excludedWindow": {
+            "startAt": 1800001369286.452,
+            "endAt": 1800001429286.452
+          },
+          "postRecoveryDelayMs": 100,
+          "observerTrace": [
+            {
+              "at": 1800001369286.452,
+              "status": 503
+            },
+            {
+              "at": 1800001429286.452,
+              "status": 200
+            }
+          ],
+          "sourceTrace": [
+            {
+              "at": 1800001429286.452,
+              "operation": "issues.page",
+              "status": 200,
+              "repository": "acme/widget"
+            },
+            {
+              "at": 1800001441100,
+              "operation": "pulls.page",
+              "status": 200,
+              "repository": "acme/widget"
+            },
+            {
+              "at": 1800001442347.7776,
+              "operation": "issues.page",
+              "status": 200,
+              "repository": "acme/other"
+            }
+          ],
+          "postFailureValidatedSourceSuccess": true,
+          "observerHealthyAtEnd": true
+        }
+      },
+      "oracleTrace": {
+        "acme/widget:actions": {
+          "count": 122,
+          "first": [
+            {
+              "at": 1800000004585,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000011801.586,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000016901.586,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000047001.586,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000077101.586,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003466428.9802,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003496528.9802,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003526628.9802,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003556728.9802,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003586828.9802,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        },
+        "acme/widget:issues": {
+          "count": 119,
+          "first": [
+            {
+              "at": 1800000004281,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800000009686.452,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800000014786.452,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800000044886.452,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800000074986.452,
+              "operation": "issues.page",
+              "status": 200
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003448910.2195,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800003479460.2195,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800003509560.2195,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800003540110.2195,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800003570210.2195,
+              "operation": "issues.page",
+              "status": 200
+            }
+          ]
+        },
+        "acme/widget:prs": {
+          "count": 32,
+          "first": [
+            {
+              "at": 1800000006285.2246,
+              "operation": "pulls.page",
+              "status": 200
+            },
+            {
+              "at": 1800000126385.2246,
+              "operation": "pulls.page",
+              "status": 200
+            },
+            {
+              "at": 1800000246485.2246,
+              "operation": "pulls.page",
+              "status": 200
+            },
+            {
+              "at": 1800000366585.2246,
+              "operation": "pulls.page",
+              "status": 200
+            },
+            {
+              "at": 1800000486685.2246,
+              "operation": "pulls.page",
+              "status": 200
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003002400,
+              "operation": "pulls.page",
+              "status": 200
+            },
+            {
+              "at": 1800003122500,
+              "operation": "pulls.page",
+              "status": 200
+            },
+            {
+              "at": 1800003242600,
+              "operation": "pulls.page",
+              "status": 200
+            },
+            {
+              "at": 1800003362700,
+              "operation": "pulls.page",
+              "status": 200
+            },
+            {
+              "at": 1800003482800,
+              "operation": "pulls.page",
+              "status": 200
+            }
+          ]
+        },
+        "acme/widget:security": {
+          "count": 183,
+          "first": [
+            {
+              "at": 1800000005685.2246,
+              "operation": "security.dependabot",
+              "status": 200
+            },
+            {
+              "at": 1800000005885.2246,
+              "operation": "security.code",
+              "status": 200
+            },
+            {
+              "at": 1800000006035.2246,
+              "operation": "security.secret",
+              "status": 200
+            },
+            {
+              "at": 1800000012351.586,
+              "operation": "security.dependabot",
+              "status": 304
+            },
+            {
+              "at": 1800000012551.586,
+              "operation": "security.code",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003539710.2195,
+              "operation": "security.code",
+              "status": 304
+            },
+            {
+              "at": 1800003539860.2195,
+              "operation": "security.secret",
+              "status": 304
+            },
+            {
+              "at": 1800003600160.2195,
+              "operation": "security.dependabot",
+              "status": 304
+            },
+            {
+              "at": 1800003600360.2195,
+              "operation": "security.code",
+              "status": 304
+            },
+            {
+              "at": 1800003600510.2195,
+              "operation": "security.secret",
+              "status": 304
+            }
+          ]
+        },
+        "acme/other:actions": {
+          "count": 119,
+          "first": [
+            {
+              "at": 1800000010902,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000016002,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000021102,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000051202,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000081302,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003451775.9573,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003482234.3855,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003512334.3855,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003542792.7673,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003572892.7673,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        },
+        "acme/other:issues": {
+          "count": 32,
+          "first": [
+            {
+              "at": 1800000007883.7495,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800000128130.8235,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800000248230.8235,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800000368330.8235,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800000488430.8235,
+              "operation": "issues.page",
+              "status": 200
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003004152.393,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800003124252.393,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800003244352.393,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800003364452.393,
+              "operation": "issues.page",
+              "status": 200
+            },
+            {
+              "at": 1800003484552.393,
+              "operation": "issues.page",
+              "status": 200
+            }
+          ]
+        },
+        "acme/other:security": {
+          "count": 36,
+          "first": [
+            {
+              "at": 1800000010202,
+              "operation": "security.dependabot",
+              "status": 200
+            },
+            {
+              "at": 1800000010402,
+              "operation": "security.code",
+              "status": 200
+            },
+            {
+              "at": 1800000010552,
+              "operation": "security.secret",
+              "status": 200
+            },
+            {
+              "at": 1800000310852,
+              "operation": "security.dependabot",
+              "status": 304
+            },
+            {
+              "at": 1800000311052,
+              "operation": "security.code",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003019255.8372,
+              "operation": "security.code",
+              "status": 304
+            },
+            {
+              "at": 1800003019405.8372,
+              "operation": "security.secret",
+              "status": 304
+            },
+            {
+              "at": 1800003319705.8372,
+              "operation": "security.dependabot",
+              "status": 304
+            },
+            {
+              "at": 1800003319905.8372,
+              "operation": "security.code",
+              "status": 304
+            },
+            {
+              "at": 1800003320055.8372,
+              "operation": "security.secret",
+              "status": 304
+            }
+          ]
+        }
+      },
+      "queryState": [
+        {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "generation": 122,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003586928.9802,
+          "nextDueAt": 1800003616928.9802
+        },
+        {
+          "repository": "acme/widget",
+          "resource": "security",
+          "generation": 61,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003600610.2195,
+          "nextDueAt": 1800003660610.2195
+        },
+        {
+          "repository": "acme/other",
+          "resource": "actions",
+          "generation": 118,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003572992.7673,
+          "nextDueAt": 1800003602992.7673
+        },
+        {
+          "repository": "acme/other",
+          "resource": "security",
+          "generation": 12,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003320155.8372,
+          "nextDueAt": 1800003620155.8372
+        },
+        {
+          "repository": "acme/widget",
+          "resource": "prs",
+          "generation": 32,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003482900,
+          "nextDueAt": 1800003602900
+        },
+        {
+          "repository": "acme/other",
+          "resource": "issues",
+          "generation": 32,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003484652.393,
+          "nextDueAt": 1800003604652.393
+        },
+        {
+          "repository": "acme/widget",
+          "resource": "issues",
+          "generation": 119,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003570310.2195,
+          "nextDueAt": 1800003600310.2195
+        }
+      ],
+      "governorState": {
+        "budgets": {
+          "core": {
+            "remaining": 4969,
+            "observedAt": 1800003600610.2195,
+            "resetMs": 1800005400000,
+            "laneNextAt": 1800003603351.1025
+          },
+          "graphql": {
+            "remaining": 4793,
+            "observedAt": 1800003570310.2195,
+            "resetMs": 1800005400000,
+            "laneNextAt": 1800003571178.6184
+          }
+        },
+        "observers": {
+          "core": {
+            "outcome": "healthy",
+            "at": 1800003599960.2195,
+            "nextAt": 1800003659960.2195
+          },
+          "graphql": {
+            "outcome": "healthy",
+            "at": 1800003539960.2195,
+            "nextAt": 1800003599960.2195
+          }
+        },
+        "intents": [],
+        "scheduled": [
+          {
+            "notBefore": 1800001111401.586
+          },
+          {
+            "notBefore": 1800001119201.586
+          },
+          {
+            "notBefore": 1800001127001.586
+          },
+          {
+            "notBefore": 1800001134886.452
+          },
+          {
+            "notBefore": 1800001142686.452
+          },
+          {
+            "notBefore": 1800001371186.452
+          },
+          {
+            "notBefore": 1800001378986.452
+          },
+          {
+            "notBefore": 1800001386801.586
+          },
+          {
+            "notBefore": 1800001394601.586
+          },
+          {
+            "notBefore": 1800001402401.586
+          },
+          {
+            "notBefore": 1800001410201.586
+          },
+          {
+            "notBefore": 1800001418001.586
+          },
+          {
+            "notBefore": 1800001425817.5916
+          }
+        ]
+      },
+      "runtimeDiagnostics": {
+        "subscription-hold:shared-wait": 112,
+        "acquire:collector admission deferred": 14,
+        "acquire:API receipt paused (receipt-invalid)": 1,
+        "subscription-hold:disconnected": 2,
+        "acquire:collector budget unavailable": 2,
+        "subscription-hold:primary": 1,
+        "acquire:fixture HTTP 429": 1
+      }
+    },
+    {
+      "id": "two-machines",
+      "panes": 7,
+      "clientsByRoot": [
+        3,
+        4
+      ],
+      "simulatedDurationMs": 3600000,
+      "attributableStreams": 1,
+      "maximumProducersPerGeneration": 1,
+      "maximumConcurrentProducerRequests": 1,
+      "duplicateProducerPerGeneration": 0,
+      "coalescedConsumers": 7,
+      "accountSwitchIsolated": true,
+      "progressAfterReset": true,
+      "secondaryHoldObserved": true,
+      "minimumCoreRemaining": 4871,
+      "minimumGraphqlRemaining": 5000,
+      "pinnedGraphqlProbe": {
+        "before": 0,
+        "after": 0,
+        "actualUsed": 0,
+        "witnessedGraphqlCost": 0,
+        "graphqlObserverCalls": 0
+      },
+      "repositoryProgress": {
+        "acme/widget": {
+          "dueGenerations": 44,
+          "requests": 59,
+          "successes": 59,
+          "postHoldSuccesses": 34,
+          "postResetSuccesses": 30
+        }
+      },
+      "queryFreshness": {
+        "passed": true,
+        "queries": [
+          {
+            "repository": "acme/widget",
+            "resource": "actions",
+            "successes": 59,
+            "firstSuccessDelayMs": 1638,
+            "response200": 3,
+            "response304": 56,
+            "maximumSuccessGapMs": 121100,
+            "maxOverdueMs": 61100,
+            "allowedMs": 120000,
+            "generation": 25,
+            "trace": [
+              "acme/widget/actions",
+              "generation 25",
+              "next source success 1800001504038..1800001565138",
+              "eligible overdue 61100ms",
+              "allowed 120000ms"
+            ],
+            "passed": true,
+            "largestBreachMs": -58900,
+            "excludedHolds": 0
+          }
+        ],
+        "worst": {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "successes": 59,
+          "firstSuccessDelayMs": 1638,
+          "response200": 3,
+          "response304": 56,
+          "maximumSuccessGapMs": 121100,
+          "maxOverdueMs": 61100,
+          "allowedMs": 120000,
+          "generation": 25,
+          "trace": [
+            "acme/widget/actions",
+            "generation 25",
+            "next source success 1800001504038..1800001565138",
+            "eligible overdue 61100ms",
+            "allowed 120000ms"
+          ],
+          "passed": true,
+          "largestBreachMs": -58900,
+          "excludedHolds": 0
+        }
+      },
+      "observerFailures": {
+        "core": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": true
+        },
+        "graphql": {
+          "observed": 0,
+          "failedAt": null,
+          "recoveredAt": null,
+          "reportedHold": false,
+          "excludedWindow": null,
+          "postRecoveryDelayMs": null,
+          "observerTrace": [],
+          "sourceTrace": [],
+          "postFailureValidatedSourceSuccess": false,
+          "observerHealthyAtEnd": false
+        }
+      },
+      "oracleTrace": {
+        "acme/widget:actions": {
+          "count": 59,
+          "first": [
+            {
+              "at": 1800000001538,
+              "operation": "actions.runs",
+              "status": 200
+            },
+            {
+              "at": 1800000061638,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000121738,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000181838,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800000241938,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ],
+          "last": [
+            {
+              "at": 1800003302075,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003362175,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003422275,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003482375,
+              "operation": "actions.runs",
+              "status": 304
+            },
+            {
+              "at": 1800003542475,
+              "operation": "actions.runs",
+              "status": 304
+            }
+          ]
+        }
+      },
+      "queryState": [
+        {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "generation": 44,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800002640500,
+          "nextDueAt": 1800002700500
+        },
+        {
+          "repository": "acme/widget",
+          "resource": "actions",
+          "generation": 15,
+          "claim": null,
+          "hold": null,
+          "lastSuccessAt": 1800003542575,
+          "nextDueAt": 1800003602575
+        }
+      ],
+      "governorState": {
+        "budgets": {
+          "core": {
+            "remaining": 4985,
+            "observedAt": 1800003542575,
+            "resetMs": 1800006301000,
+            "laneNextAt": 1800003542825
+          },
+          "graphql": {}
+        },
+        "observers": {
+          "core": {
+            "outcome": "healthy",
+            "at": 1800003542475,
+            "nextAt": 1800003602475
+          },
+          "graphql": {
+            "outcome": "idle",
+            "at": 0,
+            "nextAt": 1800000061638
+          }
+        },
+        "intents": [],
+        "scheduled": []
+      },
+      "runtimeDiagnostics": {
+        "acquire:collector budget unavailable": 1,
+        "acquire:collector admission deferred": 2
+      },
+      "clientGithubRequests": 0,
+      "clientRoots": 2,
+      "collectorStreams": 1,
+      "collectorDeliveries": 7,
+      "collectorGenerations": 1,
+      "clientProcessStarts": 7,
+      "sshOnly": true,
+      "transport": "service+stdio+fake-ssh"
+    }
+  ],
+  "metrics": {
+    "httpRequests": 2017,
+    "dataHttpRequests": 1528,
+    "rest200": 39,
+    "rest304": 1299,
+    "coreUnits": 453,
+    "graphqlUnits": 425,
+    "observerCalls": 489,
+    "observerCost": 467,
+    "failedRequests": 9,
+    "provenCoreUnits": 45,
+    "provenGraphqlUnits": 366,
+    "uncertainCoreUnits": 0,
+    "uncertainGraphqlUnits": 0,
+    "coalescedConsumers": 10,
+    "maximumConcurrentProducerRequests": 1,
+    "costEvidence": {
+      "oracleCharged": true,
+      "acquisitionPersisted": true,
+      "oracleFields": [
+        "coreUnits",
+        "graphqlUnits",
+        "observerCalls",
+        "observerCost"
+      ],
+      "acquisitionFields": [
+        "provenCoreUnits",
+        "provenGraphqlUnits"
+      ],
+      "quotaFields": [
+        "outstandingQuotaCoreUnits"
+      ],
+      "legacyUncertaintyFields": [
+        "uncertainCoreUnits",
+        "uncertainGraphqlUnits"
+      ]
+    },
+    "perOperation": {
+      "actions.runs": {
+        "httpRequests": 1126,
+        "status200": 39,
+        "status304": 1086,
+        "coreUnits": 39,
+        "graphqlUnits": 0
+      },
+      "core.observer": {
+        "httpRequests": 415,
+        "status200": 408,
+        "status304": 0,
+        "coreUnits": 408,
+        "graphqlUnits": 0
+      },
+      "graphql.observer": {
+        "httpRequests": 60,
+        "status200": 59,
+        "status304": 0,
+        "coreUnits": 0,
+        "graphqlUnits": 59
+      },
+      "issues.page": {
+        "httpRequests": 151,
+        "status200": 151,
+        "status304": 0,
+        "coreUnits": 0,
+        "graphqlUnits": 302
+      },
+      "pulls.page": {
+        "httpRequests": 32,
+        "status200": 32,
+        "status304": 0,
+        "coreUnits": 0,
+        "graphqlUnits": 64
+      },
+      "quota.probe": {
+        "httpRequests": 14,
+        "status200": 14,
+        "status304": 0,
+        "coreUnits": 0,
+        "graphqlUnits": 0
+      },
+      "security.code": {
+        "httpRequests": 73,
+        "status200": 2,
+        "status304": 71,
+        "coreUnits": 2,
+        "graphqlUnits": 0
+      },
+      "security.dependabot": {
+        "httpRequests": 73,
+        "status200": 2,
+        "status304": 71,
+        "coreUnits": 2,
+        "graphqlUnits": 0
+      },
+      "security.secret": {
+        "httpRequests": 73,
+        "status200": 2,
+        "status304": 71,
+        "coreUnits": 2,
+        "graphqlUnits": 0
+      }
+    },
+    "outstandingQuotaCoreUnits": 1
+  },
+  "freshness": {
+    "sourceToDisplayMs": {
+      "samples": 14,
+      "p50": 3597,
+      "p95": 19001.5859375
+    },
+    "eligibleQueryGaps": {
+      "passed": true,
+      "queries": 22,
+      "maxOverdueMs": 61100,
+      "worst": {
+        "topology": "mixed-tabs",
+        "repository": "acme/other",
+        "resource": "actions",
+        "successes": 118,
+        "firstSuccessDelayMs": 11002,
+        "response200": 1,
+        "response304": 117,
+        "maximumSuccessGapMs": 87851.5859375,
+        "maxOverdueMs": 11002,
+        "allowedMs": 15000,
+        "generation": 1,
+        "trace": [
+          "acme/other/actions",
+          "generation 1",
+          "first source success 1800000000000..1800000011002",
+          "eligible overdue 11002ms",
+          "allowed 15000ms"
+        ],
+        "passed": true,
+        "largestBreachMs": -3998,
+        "excludedHolds": 1
+      }
+    }
+  },
+  "queueDelayMs": {
+    "kind": "shared-follower-delivery-after-producer-start",
+    "samples": 1090,
+    "p50": 100,
+    "p95": 100
+  },
+  "correctness": {
+    "duplicateProducerPerGeneration": 0,
+    "remoteClientGithubRequests": 0,
+    "producerLossRecovered": true,
+    "accountSwitchIsolated": true,
+    "progressAfterReset": true,
+    "secondaryHoldObserved": true,
+    "producerLossRetainedUncertainty": true,
+    "staleCompletionFenced": true,
+    "accessPartitionIsolated": true,
+    "securityCapabilityTruth": true,
+    "restartRetention": true,
+    "reconnectAgeNonRegressing": true,
+    "reserveBoundaryApproached": true,
+    "reserveCrossingRefused": true,
+    "reserveBoundary": {
+      "coreRemaining": 1000,
+      "requestedCoreUnits": 1,
+      "status": "paused",
+      "reason": "reserve",
+      "refused": true
+    },
+    "minimumCoreRemaining": 4862,
+    "minimumGraphqlRemaining": 4782,
+    "pinnedGraphqlProbeStable": true,
+    "e2e4Combinations": {
+      "standalone": true,
+      "localCollector": true,
+      "sshClients": true,
+      "webhookInvalidation": true,
+      "githubAppProvider": true
+    }
+  },
+  "resources": {
+    "subprocessCount": 7,
+    "wallTimeMs": 28207,
+    "sampledCpuSeconds": 28.06778,
+    "peakSampledRssKiB": 263760,
+    "note": "Accelerated runtime plus the observed SSH client bridge cohort; CPU/RSS cover the parent measurement process only and are not compared with the Phase 1 PTY sample."
+  },
+  "baselineComparison": {
+    "status": "incompatible",
+    "baselineCommit": "b819f42e87922671a35bb72052bd0ede445b74be",
+    "baselineRuntime": "v24.19.0",
+    "baselinePlatform": "darwin/arm64",
+    "currentWorkload": "sustained-hour",
+    "reasons": [
+      "workload",
+      "measurement-method"
+    ],
+    "improvementPercent": null,
+    "note": "The Phase 1 sample is an eight-second legacy Actions-only PTY capture; this is an accelerated sustained-hour production-policy run. No numeric improvement is claimed."
+  },
+  "compatibleStartup": {
+    "measurement": {
+      "schema": 1,
+      "kind": "observed-current-production-baseline",
+      "capturedAt": "2026-12-09T11:30:12.879Z",
+      "commit": "51b1abe0e6a7eaec05a5826dc042517c0c97d014",
+      "runtime": "v24.19.0",
+      "platform": "darwin/arm64",
+      "workload": "Actions-active panes; --refresh 40; background defaults; identical/distinct repositories; generous 1000000-unit ten-minute budgets; 100ms fixture delay; fixed 8-second observation window; current legacy fixture transport",
+      "measurementNotes": [
+        "Counts are fixture invocations, not claims about all HTTP requests hidden inside real gh porcelain commands.",
+        "Charged units are observations from the existing legacy server ledger, which does not debit auth status; the new independent oracle accounts for auth HTTP explicitly.",
+        "Only active Actions data becomes due within this fixed window; this is a startup duplicate-demand baseline, not a sustained all-tab workload."
+      ],
+      "unavailable": {
+        "sourceToDisplayLatency": "No content changes injected; request latency is measured, not source-to-display.",
+        "coalescedConsumers": "No production metric exposed at baseline.",
+        "queueWait": "Not sampled by existing capture harness."
+      },
+      "resourceMeasurement": "100ms samples of owned descendants (dashboard, shell, fixture); CPU is a sampled lower bound, RSS is aggregate sample peak; excludes measurement parent and sampler.",
+      "samples": [
+        {
+          "panes": 1,
+          "resources": {
+            "sampleIntervalMs": 100,
+            "samples": 80,
+            "sampledCpuSeconds": 0.46,
+            "peakSampledRssKiB": 177728
+          },
+          "elapsedMs": 8165,
+          "subprocessCount": 6,
+          "recordedFixtureStarts": 4,
+          "observers": 1,
+          "actionsRunRequests": 1,
+          "coreChargedUnits": 2,
+          "graphqlChargedUnits": 1,
+          "requestLatencyMs": {
+            "p50": 103,
+            "p95": 103
+          },
+          "maxConcurrency": 1
+        },
+        {
+          "panes": 2,
+          "resources": {
+            "sampleIntervalMs": 100,
+            "samples": 60,
+            "sampledCpuSeconds": 0.8100000000000002,
+            "peakSampledRssKiB": 319664
+          },
+          "elapsedMs": 8185,
+          "subprocessCount": 8,
+          "recordedFixtureStarts": 5,
+          "observers": 1,
+          "actionsRunRequests": 1,
+          "coreChargedUnits": 2,
+          "graphqlChargedUnits": 1,
+          "requestLatencyMs": {
+            "p50": 103,
+            "p95": 103
+          },
+          "maxConcurrency": 2
+        },
+        {
+          "panes": 7,
+          "resources": {
+            "sampleIntervalMs": 100,
+            "samples": 81,
+            "sampledCpuSeconds": 3.13,
+            "peakSampledRssKiB": 1129696
+          },
+          "elapsedMs": 8298,
+          "subprocessCount": 18,
+          "recordedFixtureStarts": 10,
+          "observers": 1,
+          "actionsRunRequests": 1,
+          "coreChargedUnits": 2,
+          "graphqlChargedUnits": 1,
+          "requestLatencyMs": {
+            "p50": 102,
+            "p95": 109
+          },
+          "maxConcurrency": 7
+        },
+        {
+          "panes": 10,
+          "resources": {
+            "sampleIntervalMs": 100,
+            "samples": 82,
+            "sampledCpuSeconds": 4.999999999999999,
+            "peakSampledRssKiB": 1611040
+          },
+          "elapsedMs": 8359,
+          "subprocessCount": 25,
+          "recordedFixtureStarts": 14,
+          "observers": 1,
+          "actionsRunRequests": 2,
+          "coreChargedUnits": 2,
+          "graphqlChargedUnits": 1,
+          "requestLatencyMs": {
+            "p50": 103,
+            "p95": 109
+          },
+          "maxConcurrency": 10
+        },
+        {
+          "panes": 10,
+          "distinct": true,
+          "resources": {
+            "sampleIntervalMs": 100,
+            "samples": 82,
+            "sampledCpuSeconds": 5.629999999999999,
+            "peakSampledRssKiB": 1619136
+          },
+          "elapsedMs": 8379,
+          "subprocessCount": 33,
+          "recordedFixtureStarts": 22,
+          "observers": 1,
+          "actionsRunRequests": 10,
+          "coreChargedUnits": 11,
+          "graphqlChargedUnits": 1,
+          "requestLatencyMs": {
+            "p50": 103,
+            "p95": 104
+          },
+          "maxConcurrency": 10
+        }
+      ]
+    },
+    "comparison": {
+      "status": "compatible",
+      "reasons": [],
+      "improvementPercent": 50,
+      "headline": {
+        "metric": "actionsRunRequests",
+        "status": "comparable",
+        "baseline": 30,
+        "current": 15,
+        "delta": -15,
+        "improvementPercent": 50
+      },
+      "samples": [
+        {
+          "key": "1:duplicate",
+          "status": "comparable",
+          "metrics": {
+            "actionsRunRequests": {
+              "status": "comparable",
+              "baseline": 1,
+              "current": 1,
+              "delta": 0,
+              "improvementPercent": 0
+            },
+            "recordedFixtureStarts": {
+              "status": "comparable",
+              "baseline": 5,
+              "current": 4,
+              "delta": -1,
+              "improvementPercent": 20
+            },
+            "observers": {
+              "status": "comparable",
+              "baseline": 2,
+              "current": 1,
+              "delta": -1,
+              "improvementPercent": 50
+            },
+            "coreChargedUnits": {
+              "status": "comparable",
+              "baseline": 3,
+              "current": 2,
+              "delta": -1,
+              "improvementPercent": 33.33
+            },
+            "graphqlChargedUnits": {
+              "status": "comparable",
+              "baseline": 0,
+              "current": 1,
+              "delta": 1,
+              "improvementPercent": null
+            },
+            "subprocessCount": {
+              "status": "comparable",
+              "baseline": 5,
+              "current": 6,
+              "delta": 1,
+              "improvementPercent": -20
+            },
+            "elapsedMs": {
+              "status": "comparable",
+              "baseline": 8121,
+              "current": 8165,
+              "delta": 44,
+              "improvementPercent": -0.54
+            },
+            "sampledCpuSeconds": {
+              "status": "comparable",
+              "baseline": 0.48,
+              "current": 0.46,
+              "delta": -0.019999999999999962,
+              "improvementPercent": 4.17
+            },
+            "peakSampledRssKiB": {
+              "status": "comparable",
+              "baseline": 223952,
+              "current": 177728,
+              "delta": -46224,
+              "improvementPercent": 20.64
+            },
+            "requestLatencyP50Ms": {
+              "status": "comparable",
+              "baseline": 102,
+              "current": 103,
+              "delta": 1,
+              "improvementPercent": -0.98
+            },
+            "requestLatencyP95Ms": {
+              "status": "comparable",
+              "baseline": 103,
+              "current": 103,
+              "delta": 0,
+              "improvementPercent": 0
+            },
+            "maxConcurrency": {
+              "status": "comparable",
+              "baseline": 2,
+              "current": 1,
+              "delta": -1,
+              "improvementPercent": 50
+            }
+          }
+        },
+        {
+          "key": "2:duplicate",
+          "status": "comparable",
+          "metrics": {
+            "actionsRunRequests": {
+              "status": "comparable",
+              "baseline": 2,
+              "current": 1,
+              "delta": -1,
+              "improvementPercent": 50
+            },
+            "recordedFixtureStarts": {
+              "status": "comparable",
+              "baseline": 8,
+              "current": 5,
+              "delta": -3,
+              "improvementPercent": 37.5
+            },
+            "observers": {
+              "status": "comparable",
+              "baseline": 2,
+              "current": 1,
+              "delta": -1,
+              "improvementPercent": 50
+            },
+            "coreChargedUnits": {
+              "status": "comparable",
+              "baseline": 5,
+              "current": 2,
+              "delta": -3,
+              "improvementPercent": 60
+            },
+            "graphqlChargedUnits": {
+              "status": "comparable",
+              "baseline": 0,
+              "current": 1,
+              "delta": 1,
+              "improvementPercent": null
+            },
+            "subprocessCount": {
+              "status": "comparable",
+              "baseline": 8,
+              "current": 8,
+              "delta": 0,
+              "improvementPercent": 0
+            },
+            "elapsedMs": {
+              "status": "comparable",
+              "baseline": 8115,
+              "current": 8185,
+              "delta": 70,
+              "improvementPercent": -0.86
+            },
+            "sampledCpuSeconds": {
+              "status": "comparable",
+              "baseline": 0.8500000000000002,
+              "current": 0.8100000000000002,
+              "delta": -0.040000000000000036,
+              "improvementPercent": 4.71
+            },
+            "peakSampledRssKiB": {
+              "status": "comparable",
+              "baseline": 349808,
+              "current": 319664,
+              "delta": -30144,
+              "improvementPercent": 8.62
+            },
+            "requestLatencyP50Ms": {
+              "status": "comparable",
+              "baseline": 102,
+              "current": 103,
+              "delta": 1,
+              "improvementPercent": -0.98
+            },
+            "requestLatencyP95Ms": {
+              "status": "comparable",
+              "baseline": 104,
+              "current": 103,
+              "delta": -1,
+              "improvementPercent": 0.96
+            },
+            "maxConcurrency": {
+              "status": "comparable",
+              "baseline": 3,
+              "current": 2,
+              "delta": -1,
+              "improvementPercent": 33.33
+            }
+          }
+        },
+        {
+          "key": "7:duplicate",
+          "status": "comparable",
+          "metrics": {
+            "actionsRunRequests": {
+              "status": "comparable",
+              "baseline": 7,
+              "current": 1,
+              "delta": -6,
+              "improvementPercent": 85.71
+            },
+            "recordedFixtureStarts": {
+              "status": "comparable",
+              "baseline": 23,
+              "current": 10,
+              "delta": -13,
+              "improvementPercent": 56.52
+            },
+            "observers": {
+              "status": "comparable",
+              "baseline": 2,
+              "current": 1,
+              "delta": -1,
+              "improvementPercent": 50
+            },
+            "coreChargedUnits": {
+              "status": "comparable",
+              "baseline": 15,
+              "current": 2,
+              "delta": -13,
+              "improvementPercent": 86.67
+            },
+            "graphqlChargedUnits": {
+              "status": "comparable",
+              "baseline": 0,
+              "current": 1,
+              "delta": 1,
+              "improvementPercent": null
+            },
+            "subprocessCount": {
+              "status": "comparable",
+              "baseline": 23,
+              "current": 18,
+              "delta": -5,
+              "improvementPercent": 21.74
+            },
+            "elapsedMs": {
+              "status": "comparable",
+              "baseline": 8118,
+              "current": 8298,
+              "delta": 180,
+              "improvementPercent": -2.22
+            },
+            "sampledCpuSeconds": {
+              "status": "comparable",
+              "baseline": 3.239999999999999,
+              "current": 3.13,
+              "delta": -0.10999999999999899,
+              "improvementPercent": 3.4
+            },
+            "peakSampledRssKiB": {
+              "status": "comparable",
+              "baseline": 1581760,
+              "current": 1129696,
+              "delta": -452064,
+              "improvementPercent": 28.58
+            },
+            "requestLatencyP50Ms": {
+              "status": "comparable",
+              "baseline": 103,
+              "current": 102,
+              "delta": -1,
+              "improvementPercent": 0.97
+            },
+            "requestLatencyP95Ms": {
+              "status": "comparable",
+              "baseline": 109,
+              "current": 109,
+              "delta": 0,
+              "improvementPercent": 0
+            },
+            "maxConcurrency": {
+              "status": "comparable",
+              "baseline": 14,
+              "current": 7,
+              "delta": -7,
+              "improvementPercent": 50
+            }
+          }
+        },
+        {
+          "key": "10:duplicate",
+          "status": "comparable",
+          "metrics": {
+            "actionsRunRequests": {
+              "status": "comparable",
+              "baseline": 10,
+              "current": 2,
+              "delta": -8,
+              "improvementPercent": 80
+            },
+            "recordedFixtureStarts": {
+              "status": "comparable",
+              "baseline": 32,
+              "current": 14,
+              "delta": -18,
+              "improvementPercent": 56.25
+            },
+            "observers": {
+              "status": "comparable",
+              "baseline": 2,
+              "current": 1,
+              "delta": -1,
+              "improvementPercent": 50
+            },
+            "coreChargedUnits": {
+              "status": "comparable",
+              "baseline": 21,
+              "current": 2,
+              "delta": -19,
+              "improvementPercent": 90.48
+            },
+            "graphqlChargedUnits": {
+              "status": "comparable",
+              "baseline": 0,
+              "current": 1,
+              "delta": 1,
+              "improvementPercent": null
+            },
+            "subprocessCount": {
+              "status": "comparable",
+              "baseline": 32,
+              "current": 25,
+              "delta": -7,
+              "improvementPercent": 21.88
+            },
+            "elapsedMs": {
+              "status": "comparable",
+              "baseline": 8145,
+              "current": 8359,
+              "delta": 214,
+              "improvementPercent": -2.63
+            },
+            "sampledCpuSeconds": {
+              "status": "comparable",
+              "baseline": 4.860000000000001,
+              "current": 4.999999999999999,
+              "delta": 0.1399999999999979,
+              "improvementPercent": -2.88
+            },
+            "peakSampledRssKiB": {
+              "status": "comparable",
+              "baseline": 2015056,
+              "current": 1611040,
+              "delta": -404016,
+              "improvementPercent": 20.05
+            },
+            "requestLatencyP50Ms": {
+              "status": "comparable",
+              "baseline": 103,
+              "current": 103,
+              "delta": 0,
+              "improvementPercent": 0
+            },
+            "requestLatencyP95Ms": {
+              "status": "comparable",
+              "baseline": 104,
+              "current": 109,
+              "delta": 5,
+              "improvementPercent": -4.81
+            },
+            "maxConcurrency": {
+              "status": "comparable",
+              "baseline": 16,
+              "current": 10,
+              "delta": -6,
+              "improvementPercent": 37.5
+            }
+          }
+        },
+        {
+          "key": "10:distinct",
+          "status": "comparable",
+          "metrics": {
+            "actionsRunRequests": {
+              "status": "comparable",
+              "baseline": 10,
+              "current": 10,
+              "delta": 0,
+              "improvementPercent": 0
+            },
+            "recordedFixtureStarts": {
+              "status": "comparable",
+              "baseline": 32,
+              "current": 22,
+              "delta": -10,
+              "improvementPercent": 31.25
+            },
+            "observers": {
+              "status": "comparable",
+              "baseline": 2,
+              "current": 1,
+              "delta": -1,
+              "improvementPercent": 50
+            },
+            "coreChargedUnits": {
+              "status": "comparable",
+              "baseline": 21,
+              "current": 11,
+              "delta": -10,
+              "improvementPercent": 47.62
+            },
+            "graphqlChargedUnits": {
+              "status": "comparable",
+              "baseline": 0,
+              "current": 1,
+              "delta": 1,
+              "improvementPercent": null
+            },
+            "subprocessCount": {
+              "status": "comparable",
+              "baseline": 32,
+              "current": 33,
+              "delta": 1,
+              "improvementPercent": -3.13
+            },
+            "elapsedMs": {
+              "status": "comparable",
+              "baseline": 8152,
+              "current": 8379,
+              "delta": 227,
+              "improvementPercent": -2.78
+            },
+            "sampledCpuSeconds": {
+              "status": "comparable",
+              "baseline": 4.910000000000003,
+              "current": 5.629999999999999,
+              "delta": 0.7199999999999962,
+              "improvementPercent": -14.66
+            },
+            "peakSampledRssKiB": {
+              "status": "comparable",
+              "baseline": 1322400,
+              "current": 1619136,
+              "delta": 296736,
+              "improvementPercent": -22.44
+            },
+            "requestLatencyP50Ms": {
+              "status": "comparable",
+              "baseline": 103,
+              "current": 103,
+              "delta": 0,
+              "improvementPercent": 0
+            },
+            "requestLatencyP95Ms": {
+              "status": "comparable",
+              "baseline": 105,
+              "current": 104,
+              "delta": -1,
+              "improvementPercent": 0.95
+            },
+            "maxConcurrency": {
+              "status": "comparable",
+              "baseline": 10,
+              "current": 10,
+              "delta": 0,
+              "improvementPercent": 0
+            }
+          }
+        }
+      ],
+      "unavailable": {
+        "sourceToDisplayLatency": "The compatible Phase 1 workload injected no source changes.",
+        "coalescedConsumers": "The Phase 1 capture exposed no coalescing metric.",
+        "queueWait": "The Phase 1 capture exposed no queue-wait metric."
+      }
+    }
+  },
+  "releaseGate": {
+    "passed": true,
+    "reason": "positive-request-improvement"
+  },
+  "hiddenListKeys": [
+    {
+      "id": "K1",
+      "keyReads": 120,
+      "keyUnits": 120,
+      "rowReads": 26,
+      "fills": 26,
+      "singlesFetched": 0,
+      "busyFetches": 0,
+      "badReads": 0,
+      "missingSeen": 0,
+      "restoredSeen": 0,
+      "deferredTicks": 0,
+      "lostServing": 0,
+      "failedObserverTicks": 0,
+      "badSettlements": 0,
+      "failedReads": 0,
+      "scheduledGrants": 402,
+      "startedGrants": 146,
+      "underReserveGrants": 0,
+      "keyOutcomes": [
+        {
+          "at": 1467,
+          "status": "ok",
+          "reason": null,
+          "retry": 31467
+        }
+      ],
+      "passed": true
+    },
+    {
+      "id": "K2",
+      "keyReads": 60,
+      "keyUnits": 60,
+      "rowReads": 2,
+      "fills": 2,
+      "singlesFetched": 0,
+      "busyFetches": 0,
+      "badReads": 0,
+      "missingSeen": 0,
+      "restoredSeen": 0,
+      "deferredTicks": 0,
+      "lostServing": 0,
+      "failedObserverTicks": 0,
+      "badSettlements": 0,
+      "failedReads": 0,
+      "scheduledGrants": 4,
+      "startedGrants": 62,
+      "underReserveGrants": 0,
+      "keyOutcomes": [
+        {
+          "at": 600000,
+          "status": "deferred",
+          "reason": "admission",
+          "retry": 605000
+        },
+        {
+          "at": 605000,
+          "status": "ok",
+          "reason": null,
+          "retry": 635000
+        }
+      ],
+      "passed": true
+    },
+    {
+      "id": "K3",
+      "keyReads": 120,
+      "keyUnits": 120,
+      "rowReads": 16,
+      "fills": 16,
+      "singlesFetched": 0,
+      "busyFetches": 0,
+      "badReads": 0,
+      "missingSeen": 0,
+      "restoredSeen": 0,
+      "deferredTicks": 0,
+      "lostServing": 0,
+      "failedObserverTicks": 0,
+      "badSettlements": 0,
+      "failedReads": 0,
+      "scheduledGrants": 29,
+      "startedGrants": 136,
+      "underReserveGrants": 0,
+      "keyOutcomes": [
+        {
+          "at": 0,
+          "status": "deferred",
+          "reason": "admission",
+          "retry": 5000
+        },
+        {
+          "at": 5000,
+          "status": "ok",
+          "reason": null,
+          "retry": 35000
+        }
+      ],
+      "passed": true
+    },
+    {
+      "id": "K4",
+      "keyReads": 120,
+      "keyUnits": 120,
+      "rowReads": 77,
+      "fills": 26,
+      "singlesFetched": 40,
+      "busyFetches": 10,
+      "badReads": 0,
+      "missingSeen": 0,
+      "restoredSeen": 0,
+      "deferredTicks": 0,
+      "lostServing": 0,
+      "failedObserverTicks": 0,
+      "badSettlements": 0,
+      "failedReads": 0,
+      "scheduledGrants": 447,
+      "startedGrants": 197,
+      "underReserveGrants": 0,
+      "keyOutcomes": [
+        {
+          "at": 1624,
+          "status": "ok",
+          "reason": null,
+          "retry": 31624
+        }
+      ],
+      "detected": 40,
+      "delayP95Ms": 27287,
+      "delayMaxMs": 28848,
+      "passed": true
+    },
+    {
+      "id": "K5",
+      "keyReads": 80,
+      "keyUnits": 80,
+      "rowReads": 10,
+      "fills": 10,
+      "singlesFetched": 0,
+      "busyFetches": 0,
+      "badReads": 0,
+      "missingSeen": 0,
+      "restoredSeen": 0,
+      "deferredTicks": 1195,
+      "lostServing": 0,
+      "failedObserverTicks": 0,
+      "badSettlements": 0,
+      "failedReads": 0,
+      "scheduledGrants": 62,
+      "startedGrants": 90,
+      "underReserveGrants": 0,
+      "keyOutcomes": [
+        {
+          "at": 0,
+          "status": "deferred",
+          "reason": "admission",
+          "retry": 5000
+        },
+        {
+          "at": 5000,
+          "status": "ok",
+          "reason": null,
+          "retry": 35000
+        },
+        {
+          "at": 1205000,
+          "status": "deferred",
+          "reason": "reserve",
+          "retry": 2400000
+        },
+        {
+          "at": 2401459,
+          "status": "ok",
+          "reason": null,
+          "retry": 2431459
+        }
+      ],
+      "firstAfterResetMs": 1459,
+      "passed": true
+    },
+    {
+      "id": "K6",
+      "keyReads": 114,
+      "keyUnits": 114,
+      "rowReads": 10,
+      "fills": 10,
+      "singlesFetched": 0,
+      "busyFetches": 0,
+      "badReads": 0,
+      "missingSeen": 0,
+      "restoredSeen": 0,
+      "deferredTicks": 0,
+      "lostServing": 0,
+      "failedObserverTicks": 180,
+      "badSettlements": 0,
+      "failedReads": 0,
+      "scheduledGrants": 60,
+      "startedGrants": 124,
+      "underReserveGrants": 0,
+      "keyOutcomes": [
+        {
+          "at": 258,
+          "status": "ok",
+          "reason": null,
+          "retry": 30258
+        },
+        {
+          "at": 605000,
+          "status": "deferred",
+          "reason": "probe-failed",
+          "retry": 635000
+        },
+        {
+          "at": 785000,
+          "status": "ok",
+          "reason": null,
+          "retry": 815000
+        }
+      ],
+      "recoveryDelayMs": 5000,
+      "passed": true
+    },
+    {
+      "id": "K7",
+      "keyReads": 121,
+      "keyUnits": 121,
+      "rowReads": 6,
+      "fills": 6,
+      "singlesFetched": 0,
+      "busyFetches": 0,
+      "badReads": 0,
+      "missingSeen": 0,
+      "restoredSeen": 0,
+      "deferredTicks": 0,
+      "lostServing": 0,
+      "failedObserverTicks": 0,
+      "badSettlements": 0,
+      "failedReads": 0,
+      "scheduledGrants": 23,
+      "startedGrants": 127,
+      "underReserveGrants": 0,
+      "keyOutcomes": [
+        {
+          "at": 263,
+          "status": "ok",
+          "reason": null,
+          "retry": 30263
+        }
+      ],
+      "readerRecoveryMs": 1641,
+      "passed": true
+    },
+    {
+      "id": "K8",
+      "keyReads": 120,
+      "keyUnits": 120,
+      "rowReads": 8,
+      "fills": 8,
+      "singlesFetched": 0,
+      "busyFetches": 0,
+      "badReads": 0,
+      "missingSeen": 20,
+      "restoredSeen": 80,
+      "deferredTicks": 0,
+      "lostServing": 0,
+      "failedObserverTicks": 0,
+      "badSettlements": 0,
+      "failedReads": 0,
+      "scheduledGrants": 39,
+      "startedGrants": 128,
+      "underReserveGrants": 0,
+      "keyOutcomes": [
+        {
+          "at": 1365,
+          "status": "ok",
+          "reason": null,
+          "retry": 31365
+        }
+      ],
+      "passed": true
+    },
+    {
+      "id": "K9",
+      "keyReads": 120,
+      "keyUnits": 120,
+      "rowReads": 64,
+      "fills": 64,
+      "singlesFetched": 0,
+      "busyFetches": 0,
+      "badReads": 0,
+      "missingSeen": 0,
+      "restoredSeen": 0,
+      "deferredTicks": 0,
+      "lostServing": 0,
+      "failedObserverTicks": 0,
+      "badSettlements": 0,
+      "failedReads": 0,
+      "scheduledGrants": 2459,
+      "startedGrants": 184,
+      "underReserveGrants": 0,
+      "keyOutcomes": [
+        {
+          "at": 0,
+          "status": "deferred",
+          "reason": "admission",
+          "retry": 5000
+        },
+        {
+          "at": 5000,
+          "status": "ok",
+          "reason": null,
+          "retry": 35000
+        }
+      ],
+      "passed": true
+    },
+    {
+      "id": "K10",
+      "keyReads": 120,
+      "keyUnits": 120,
+      "rowReads": 8,
+      "fills": 2,
+      "singlesFetched": 6,
+      "busyFetches": 0,
+      "badReads": 0,
+      "missingSeen": 0,
+      "restoredSeen": 0,
+      "deferredTicks": 0,
+      "lostServing": 0,
+      "failedObserverTicks": 0,
+      "badSettlements": 0,
+      "failedReads": 0,
+      "scheduledGrants": 91,
+      "startedGrants": 128,
+      "underReserveGrants": 0,
+      "keyOutcomes": [
+        {
+          "at": 587,
+          "status": "ok",
+          "reason": null,
+          "retry": 30587
+        }
+      ],
+      "detected": 6,
+      "delayP95Ms": 29762,
+      "delayMaxMs": 29762,
+      "passed": true
+    }
+  ]
+}

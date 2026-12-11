@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-11
+
+### Changed
+
+- All four data tabs now refresh by default. Standalone panes sharing the same GitHub access check up to 32 repositories for Issues and Pull request changes every 30 seconds when quota permits. At the default refresh floor, budget up to 120 one-point change checks per hour, plus four row fetches per quiet hidden list or up to 30 per continuously changing hidden list. Hidden Actions and Security now make more conditional REST requests. Use `--background on-demand` to keep the previous behavior. After upgrading, restart every pane together. The new build migrates the shared quota ledger to protocol 9, and older builds refuse that ledger.
+
+### Fixed
+
+- A scrolled Issues or Pull requests list keeps its rows and their observation time when an automatic refresh stops partway through. A newly opened pane can reuse a fresh list that already covers its requested pages.
+
 ## [0.21.0] - 2026-11-28
 
 ### Added
@@ -1514,7 +1524,8 @@ engineering, security, QA and UX. What follows is what changed as a result.
 - The `main` field from `package.json`. It advertised the file as importable,
   but importing it took over the terminal or exited the host process.
 
-[Unreleased]: https://github.com/juan294/gh-glance/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/juan294/gh-glance/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/juan294/gh-glance/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/juan294/gh-glance/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/juan294/gh-glance/compare/v0.19.4...v0.20.0
 [0.19.4]: https://github.com/juan294/gh-glance/compare/v0.19.3...v0.19.4

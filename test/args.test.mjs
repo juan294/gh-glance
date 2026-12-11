@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -300,6 +300,19 @@ test("--background accepts all, off and on-demand without overriding the runtime
   assert.throws(() => parse(["--background", "Off"]), /--background must be one of/, "case sensitive");
 });
 
+test("the runtime uses all by default and honors explicit on-demand", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "gh-glance-background-args-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = fileURLToPath(new URL("./pty/fixtures/", import.meta.url));
+  for (const [args, mode] of [[[], "all"], [["--background", "on-demand"], "on-demand"]]) {
+    const report = execFileSync(process.execPath, [ENTRY, "--doctor", "--repo", "acme/widget", ...args], {
+      encoding: "utf8", env: { HOME: root, GH_CONFIG_DIR: root, XDG_CONFIG_HOME: root,
+        PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, GH_GLANCE_FIXTURE_LOG: "/dev/null" },
+    });
+    assert.match(report, new RegExp(`^projected demand.*background ${mode},`, "m"));
+  }
+});
+
 test("a flag missing its value is an error, not a silent default", () => {
   for (const bad of [["--repo"], ["--refresh"], ["--tab"], ["-R"], ["--background"]]) {
     assert.throws(() => parse(bad), /needs a value/, JSON.stringify(bad));
@@ -318,6 +331,8 @@ test("--help describes refresh as a shared-governor floor", () => {
   const help = execFileSync(process.execPath, [ENTRY, "--help"], { encoding: "utf8" });
   assert.match(help, /Set a 15-second active-tab poll floor/);
   assert.match(help, /Safe shared grants may run later/);
+  assert.match(help, /Minimum timed poll interval/);
+  assert.match(help, /a shared change check can refresh\s+selected Issues or Pull requests sooner/i);
   assert.match(help, /preserves a hard reserve/);
   assert.match(help, /manual refresh do not bypass that safety check/);
   assert.match(help, /A qualified GH_REPO also\n\s+supplies the host/);
@@ -326,7 +341,9 @@ test("--help describes refresh as a shared-governor floor", () => {
   // The two manual intentions are separate keys, and --help is the one place
   // that has to say so: `r` is a conditional check, `R` throws the cache away.
   assert.match(help, /^[ \t]*R[ \t]+Resynchronize the current tab, ignoring cached validators and backoff$/m);
-  assert.match(help, /--background <mode>\s+all or off or on-demand \(default on-demand\)/);
+  assert.match(help, /--background <mode>\s+all or off or on-demand \(default all\)/);
+  assert.match(help, /all refreshes every data tab/);
+  assert.match(help, /By default every data tab refreshes/);
   assert.match(help, /never requests data\n\s+for a tab you are not looking at/);
   assert.match(help, /when the terminal reports focus,\n\s+returning to the pane checks the selected tab if its\n\s+data is at least 15s old/);
   assert.match(help, /set -g focus-events on/);

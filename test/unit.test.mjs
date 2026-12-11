@@ -2720,34 +2720,42 @@ test("projected hourly demand is a policy-derived range, not one fixed figure", 
   // gated on IS_MAIN), so these are the default-floor figures. The maximum is
   // the fastest cadence the policy allows -- the active tab at its floor, with
   // Actions treated as busy -- and the minimum is the quiet cadence each tab
-  // settles into. Inactive tabs contribute their background interval to both.
+  // settles into. Both ends include the shared key read in standalone all mode.
   //
   // Explicit all mode, Actions active: 720/h at the 5s floor, or 120/h once quiet, plus Security
   // at 12/h x 6 calls in the background. Issues and PRs are GraphQL only.
   assert.deepEqual(projectedHourlyCost("actions", { background: "all" }), {
     rest: { min: 192, max: 792 },
-    graphql: { min: 120, max: 120 },
+    graphql: { min: 256, max: 360 },
   });
   assert.deepEqual(projectedHourlyCost("issues", { background: "all" }), {
     rest: { min: 102, max: 102 },
-    graphql: { min: 300, max: 1500 },
+    graphql: { min: 488, max: 1740 },
   });
   assert.deepEqual(projectedHourlyCost("prs", { background: "all" }), {
     rest: { min: 102, max: 102 },
-    graphql: { min: 300, max: 1500 },
+    graphql: { min: 488, max: 1740 },
   });
   assert.deepEqual(projectedHourlyCost("security", { background: "all" }), {
     rest: { min: 390, max: 4350 },
-    graphql: { min: 120, max: 120 },
+    graphql: { min: 256, max: 360 },
   });
-  // The default budgets automatic active Actions only. Secondary observations
-  // are requested by the user and do not contribute a recurring hourly cost.
-  assert.deepEqual(projectedHourlyCost("actions"), {
+  for (const connect of ["local", "ssh:collector"]) {
+    assert.deepEqual(projectedHourlyCost("actions", { background: "all", connect }), {
+      rest: { min: 192, max: 792 },
+      graphql: { min: 120, max: 120 },
+    });
+  }
+  for (const key of ["actions", "issues", "prs", "security"]) {
+    assert.deepEqual(projectedHourlyCost(key), projectedHourlyCost(key, { background: "all" }));
+  }
+  // On-demand budgets automatic active Actions only.
+  assert.deepEqual(projectedHourlyCost("actions", { background: "on-demand" }), {
     rest: { min: 120, max: 720 },
     graphql: { min: 0, max: 0 },
   });
   for (const key of ["issues", "prs", "security"]) {
-    assert.deepEqual(projectedHourlyCost(key), {
+    assert.deepEqual(projectedHourlyCost(key, { background: "on-demand" }), {
       rest: { min: 0, max: 0 },
       graphql: { min: 0, max: 0 },
     });

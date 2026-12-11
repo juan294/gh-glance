@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { graphqlInput } from "../../index.mjs";
+import { graphqlInput, listKeyVariables } from "../../index.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURE = join(HERE, "fixtures", "gh");
@@ -144,4 +144,41 @@ test("GQL-03 a connection larger than one page is walked by explicit cursors", (
   const third = envelope(invoke(PAGE("issues", second.pageInfo.endCursor), env)).data.repository.issues;
   assert.equal(third.nodes.length, 20);
   assert.equal(third.pageInfo.hasNextPage, false);
+});
+
+test("FX-03/04 the fixture preserves partial key answers and isolates key failures from list and observer reads", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gh-glance-key-response-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "sources.json");
+  const nodes = [{ number: 17, updatedAt: "2026-12-09T01:00:00Z" }];
+  writeFileSync(file, JSON.stringify({ repositories: {
+    "acme/widget": { sources: { issues: nodes, prs: [] } }, "acme/missing": { unavailable: true },
+  } }));
+  const keys = graphqlInput("keys", listKeyVariables(["acme/widget", "acme/missing"]).variables);
+  const statePath = join(dir, "state.json");
+  const budget = { limit: 5000, used: 0, remaining: 5000, resetMs: Date.now() + 3_600_000 };
+  writeFileSync(statePath, JSON.stringify({ createdAt: Date.now(), core: budget, graphql: budget, events: [] }));
+  for (const extra of [{}, { GH_GLANCE_FIXTURE_STATE: statePath }]) {
+    const result = invoke(keys, { GH_GLANCE_ATTENTION_FILE: file, ...extra });
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /^HTTP\/2 200/);
+    const { data, errors } = envelope(result);
+    assert.equal(data.rateLimit.cost, 1);
+    assert.deepEqual(data.r0.issues, { totalCount: 1, nodes });
+    assert.deepEqual(data.r0.pullRequests, { totalCount: 0, nodes: [] });
+    assert.equal(data.r1, null);
+    assert.equal(errors[0].type, "NOT_FOUND");
+    assert.deepEqual(errors[0].path, ["r1"]);
+  }
+  const state = JSON.parse(readFileSync(statePath, "utf8"));
+  state.failure = { remaining: 1, selector: "graphql-keys", message: "keys unavailable" };
+  writeFileSync(statePath, JSON.stringify(state));
+  const env = { GH_GLANCE_FIXTURE_STATE: statePath };
+  assert.equal(invoke(PAGE("prs"), env).status, 0);
+  assert.equal(invoke(graphqlInput("observer", {}), env).status, 0);
+  const failure = invoke(keys, env);
+  assert.equal(failure.status, 1);
+  assert.match(failure.stderr, /keys unavailable/);
+  const starts = JSON.parse(readFileSync(statePath, "utf8")).events.filter(e => e.type === "start");
+  assert.deepEqual(starts.map(e => e.graphqlOperation), ["lists.keys", "pulls.page", "graphql.observer", "lists.keys"]);
 });

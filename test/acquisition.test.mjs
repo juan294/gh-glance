@@ -17,6 +17,8 @@ import {
   GOVERNOR_LEASE_TTL_MS,
   GOVERNOR_LOCK_ORPHAN_MS,
   acquisitionQueryKey,
+  acquisitionPublicationDeadline,
+  pollSchedule,
   acquisitionDiagnostics,
   acquisitionRequestMetrics,
   acquisitionStorePath,
@@ -507,6 +509,56 @@ test("SHARE-01: publication satisfies every subscriber in the pre-claim demand c
   assert.equal(next.value.role, "producer", "a post-publication subscriber did not request a new generation");
   assert.equal(next.value.snapshot.generation, 2);
   assert.equal(calls, 2);
+});
+
+test("RV-02 a late list subscriber reuses rows only when they cover its age and page demand", async t => {
+  const box = fixture(t);
+  const publisher = createAcquisitionEngine(box);
+  const reader = createAcquisitionEngine(box);
+  t.after(() => { publisher.close(); reader.close(); });
+  const list = query("R_widget", "prs");
+  const demand = { active: false, floorMs: 2_000 };
+  const writer = publisher.subscribe(list, demand).value.id;
+  const publication = pageInfo => {
+    const rows = Array.from({ length: 50 * (pageInfo?.loadedPages ?? 1) }, (_, index) => ({ number: index + 1 }));
+    return { ...snapshot("pulls", { at: box.now() }), rows, raw: JSON.stringify(rows), entities: [], pageInfo };
+  };
+  const publish = async pageInfo => {
+    const result = await publisher.refresh(writer, { force: true, acquire: () => publication(pageInfo) });
+    assert.equal(result.value.role, "producer");
+  };
+  const check = async (pages, options, expected, message, active = false) => {
+    const { id } = reader.subscribe(list, { ...demand, pages, active }).value;
+    const result = await reader.refresh(id, { ...options, acquire: () => publication({ loadedPages: pages, hasNextPage: true }) });
+    assert.equal(result.value.role, expected, message);
+    reader.unsubscribe(id);
+  };
+  await publish({ loadedPages: 2, hasNextPage: true });
+  box.setNow(NOW + 1000);
+  await check(1, {}, "follower", "one-second-old opening fill");
+  await check(2, {}, "follower", "both requested pages already present");
+  await check(3, {}, "producer", "one requested page missing");
+  await publish(null);
+  await check(2, {}, "producer", "older snapshots with unknown coverage cannot satisfy two pages");
+  await check(2, {}, "follower", "updated page coverage is used");
+  const selected = reader.subscribe(list, { ...demand, active: true }).value.id;
+  assert.equal((await reader.refresh(selected)).value.reason, "fresh");
+  box.setNow(box.now() + demand.floorMs);
+  const activePoll = await reader.refresh(selected, { acquire: () => publication({ loadedPages: 2, hasNextPage: true }) });
+  assert.equal(activePoll.value.role, "producer", "the active pane polls at its own floor after following a hidden publisher");
+  box.setNow(box.now() + demand.floorMs);
+  assert.equal((await reader.refresh(selected)).value.reason, "fresh", "subsequent publications use the shared deadline");
+  reader.unsubscribe(selected);
+  await check(1, {}, "producer", "a selected list has its own refresh floor", true);
+  await publish({ loadedPages: 1, hasNextPage: false });
+  await check(3, {}, "follower", "the first page reached the end");
+  const publishedAt = box.now();
+  box.setNow(publishedAt + 5_000);
+  await check(1, { newerThan: publishedAt }, "follower", "keyed age requirement still satisfied");
+  await check(1, {}, "producer", "ordinary deadline reached");
+  box.setNow(box.now() + 1);
+  await check(1, { newerThan: box.now() }, "producer", "intervening change");
+  await check(1, { force: true }, "producer", "explicit refresh");
 });
 
 test("SHARE-07: replacing deferred work cancels its governor intent and acquisition claim together", () => {
@@ -2461,4 +2513,207 @@ test("rejected or unwritable disk candidates preserve the previous generation an
   assert.equal(retried.ok, true);
   assert.equal(read().generation, next.generation);
   assert.equal(read().rows[0].displayTitle, "smaller");
+});
+
+test("ST-01 a shared change timestamp refreshes stale rows only once", async (t) => {
+  const box = fixture(t);
+  const engines = [createAcquisitionEngine(box), createAcquisitionEngine(box)];
+  t.after(() => engines.forEach(engine => engine.close()));
+  const ids = engines.map(engine => engine.subscribe(query(), { active: false, floorMs: 5000 }).value.id);
+  let calls = 0;
+  const acquire = async () => { calls++; return snapshot("rows", { at: box.now() }); };
+  assert.equal((await engines[0].refresh(ids[0], { acquire })).value.role, "producer");
+  assert.equal((await engines[1].refresh(ids[1], { newerThan: NOW - 1, acquire })).value.reason, "fresh");
+  box.setNow(NOW + 100);
+  const outcomes = await Promise.all(engines.map((engine, i) => engine.refresh(ids[i], { newerThan: NOW + 100, acquire })));
+  assert.equal(outcomes.filter(r => r.value.role === "producer").length, 1);
+  assert.equal((await engines[1].refresh(ids[1], { newerThan: NOW + 100, acquire })).value.reason, "fresh");
+  assert.equal(calls, 2);
+});
+
+test("P34-01 two hidden panes retry metered list failures once per interval", async (t) => {
+  const box = fixture(t);
+  const engines = [createAcquisitionEngine(box), createAcquisitionEngine(box)];
+  t.after(() => engines.forEach(engine => engine.close()));
+  for (const [tab, floorMs, interval] of [["issues", 5_000, 120_000], ["prs", 20_000, 240_000]]) {
+    const demand = { active: false, floorMs };
+    const ids = engines.map(engine => engine.subscribe(query("R_widget", tab), demand).value.id);
+    const start = box.now();
+    const attempts = [];
+    const fail = async () => {
+      attempts.push(box.now() - start);
+      throw Object.assign(new Error("Bad Gateway"), { requestMetrics: { httpRequests: 1, failedRequests: 1 } });
+    };
+    for (let elapsed = 0; elapsed <= 2 * interval; elapsed += 30_000) {
+      box.setNow(start + elapsed);
+      for (const [pane, engine] of engines.entries()) {
+        const result = engine.refresh(ids[pane], { backgroundList: true, newerThan: box.now(), acquire: fail });
+        if (pane === 0 && elapsed % interval === 0) await assert.rejects(result, /Bad Gateway/);
+        else {
+          const held = (await result).value;
+          assert.equal(held.reason, "row-retry");
+          assert.equal(held.retryAt, start + (Math.floor(elapsed / interval) + 1) * interval);
+        }
+      }
+    }
+    assert.deepEqual(attempts, [0, interval, 2 * interval]);
+    // Forced requests and a selected tab can go to the provider while the retry is held.
+    await assert.rejects(engines[1].refresh(ids[1], { backgroundList: true, force: true, newerThan: box.now(), acquire: fail }), /Bad Gateway/);
+    engines[1].updateDemand(ids[1], { active: true, floorMs });
+    const at = box.now();
+    const good = await engines[1].refresh(ids[1], { backgroundList: true, newerThan: at, acquire: async () => ({
+      ...snapshot("rows", { at }), rows: [], raw: "[]", entities: [], totalCount: 0,
+    }) });
+    assert.equal(good.value.role, "producer");
+    const fresh = await engines[0].refresh(ids[0], { backgroundList: true, newerThan: at, acquire: fail });
+    assert.equal(fresh.value.reason, "fresh");
+    box.setNow(at + 1);
+    // A refused admission before HTTP leaves the next new change immediately eligible.
+    await assert.rejects(engines[0].refresh(ids[0], { backgroundList: true, newerThan: box.now(), acquire: async () => {
+      throw new Error("API budget paused");
+    } }), /budget paused/);
+    await assert.rejects(engines[0].refresh(ids[0], { backgroundList: true, newerThan: box.now(), acquire: fail }), /Bad Gateway/);
+  }
+});
+
+test("P34-01 a failed maximum-age read survives a pane restart and releases at its deadline", async (t) => {
+  const box = fixture(t);
+  const owner = createAcquisitionEngine(box);
+  const demand = { active: false, floorMs: 5_000 };
+  const list = query("R_widget", "issues");
+  const id = owner.subscribe(list, demand).value.id;
+  const good = async () => ({ ...snapshot("rows", { at: box.now() }), rows: [], raw: "[]", entities: [], totalCount: 0 });
+  const fail = async () => { throw Object.assign(new Error("Bad Gateway"), { requestMetrics: { httpRequests: 1 } }); };
+  await owner.refresh(id, { acquire: good });
+  const due = NOW + 900_000;
+  box.setNow(due);
+  const ageCutoff = () => box.now() - 900_000 + 1;
+  await assert.rejects(owner.refresh(id, { backgroundList: true, newerThan: ageCutoff(), acquire: fail }), /Bad Gateway/);
+  owner.close();
+  const reopened = createAcquisitionEngine(box);
+  t.after(() => reopened.close());
+  const sibling = reopened.subscribe(list, demand).value.id;
+  const other = reopened.subscribe({ ...list, accessKey: "b".repeat(64) }, demand).value.id;
+  assert.equal((await reopened.refresh(other, { backgroundList: true, newerThan: ageCutoff(), acquire: good })).value.role, "producer");
+  box.setNow(due + 119_999);
+  // A restarted pane has no serving keys or local age cutoff on its first timed wake.
+  const held = await reopened.refresh(sibling, { backgroundList: true, acquire: fail });
+  assert.equal(held.value.retryAt, due + 120_000);
+  box.setNow(due + 120_000);
+  await assert.rejects(reopened.refresh(sibling, { backgroundList: true, acquire: fail }), /Bad Gateway/);
+  // A backward wall-clock adjustment cannot turn a stored failure into a prolonged hold.
+  box.setNow(due + 60_000);
+  assert.equal((await reopened.refresh(sibling, { backgroundList: true, newerThan: ageCutoff(), acquire: good })).value.role, "producer");
+});
+
+test("ST-02 live targets deduplicate and sort only repositories in the same access partition", (t) => {
+  const box = fixture(t);
+  const kill = pid => { if (pid === 12) throw Object.assign(new Error("dead"), { code: "ESRCH" }); };
+  const engine = createAcquisitionEngine({ ...box, pid: 11, kill });
+  const departed = createAcquisitionEngine({ ...box, pid: 12, kill });
+  t.after(() => { engine.close(); departed.close(); });
+  const demand = { active: true, floorMs: 5000 };
+  for (const q of [query("R_z"), query("R_z", "issues"), query("R_A"), query("R_b", "actions", { accessKey: "b".repeat(64) }),
+    query("R_enterprise", "actions", { host: "enterprise.example" })]) {
+    assert.equal(engine.subscribe(q, demand).ok, true);
+  }
+  assert.equal(departed.subscribe(query("R_dead"), demand).ok, true);
+  assert.deepEqual(engine.liveTargets({ host: "github.com", accessKey: ACCESS }), ["acme/a", "acme/dead", "acme/z"]);
+  box.setNow(NOW + 600_000);
+  assert.deepEqual(engine.liveTargets({ host: "github.com", accessKey: ACCESS }), ["acme/a", "acme/z"]);
+});
+
+test("ST-03 the open total survives artifact adoption independently of the row digest", async (t) => {
+  const box = fixture(t);
+  const engine = createAcquisitionEngine(box);
+  t.after(() => engine.close());
+  const demand = { active: false, floorMs: 5000 };
+  const sub = engine.subscribe(query(), demand).value.id;
+  const digests = [];
+  for (const [extra, expected] of [[{ totalCount: 7 }, 7], [{}, null], [{ totalCount: -1 }, null], [{ totalCount: 1.5 }, null]]) {
+    assert.equal((await engine.refresh(sub, { force: true, acquire: () => ({ ...snapshot("same"), ...extra }) })).ok, true);
+    const follower = createAcquisitionEngine(box);
+    t.after(() => follower.close());
+    const subscription = follower.subscribe(query(), demand, null, { resumeFreshSnapshot: true });
+    assert.equal(subscription.ok, true);
+    const adopted = subscription.value.snapshot;
+    assert.equal(adopted.totalCount, expected);
+    digests.push(adopted.contentDigest);
+  }
+  assert.equal(new Set(digests).size, 1);
+});
+
+test("ST-04 preserves capacity for selected tabs and admits hidden tabs after release", (t) => {
+  const engine = createAcquisitionEngine(fixture(t));
+  t.after(() => engine.close());
+  const hidden = { active: false, floorMs: 5_000 };
+  const subscribe = (demand, options) => engine.subscribe(query(), demand, null, options);
+  const ids = [];
+  for (let i = 0; i < 96; i++) {
+    const sub = subscribe(hidden, { backgroundLimit: true });
+    assert.equal(sub.ok, true);
+    ids.push(sub.value.id);
+  }
+  assert.equal(subscribe(hidden, { backgroundLimit: true }).reason, "background-capacity");
+  engine.unsubscribe(ids.pop());
+  assert.equal(subscribe(hidden, { backgroundLimit: true }).ok, true);
+  assert.equal(subscribe({ ...hidden, active: true }, { backgroundLimit: true }).ok, true);
+  for (let i = 97; i < 128; i++) assert.equal(subscribe(hidden).ok, true);
+  assert.equal(subscribe(hidden, { backgroundLimit: true }).reason, "background-capacity");
+  assert.equal(subscribe({ ...hidden, active: true }, { backgroundLimit: true }).reason, "capacity");
+  assert.equal(subscribe(hidden).reason, "capacity");
+});
+
+
+test("a keyed hidden list at the 300s floor refreshes once at its 15-minute age boundary", async (t) => {
+  const box = fixture(t);
+  const engines = [createAcquisitionEngine(box), createAcquisitionEngine(box)];
+  t.after(() => engines.forEach(engine => engine.close()));
+  const demand = { active: false, floorMs: 300_000 };
+  const ids = engines.map(engine => engine.subscribe(query("R_widget", "issues"), demand).value.id);
+  let rowsFetched = 0;
+  const acquire = async () => {
+    rowsFetched++;
+    const at = box.now();
+    return { ...snapshot("rows", { at }), rows: [], raw: "[]", entities: [], totalCount: 0,
+      nextDueAt: acquisitionPublicationDeadline(at, { tab: "issues", demand: "inactive", floorMs: demand.floorMs }) };
+  };
+  const first = await engines[0].refresh(ids[0], { acquire });
+  assert.equal(first.value.snapshot.nextDueAt, NOW + 3_600_000);
+  box.setNow(NOW + 900_000);
+  const { due } = pollSchedule({ nowMs: box.now(), floorMs: demand.floorMs, activeKey: "actions",
+    background: "all", states: { issues: { keyed: true } }, dueAt: { actions: box.now() + 1, issues: box.now() } });
+  assert.equal(due[0].key, "issues");
+  const options = { newerThan: due[0].newerThan, acquire };
+  const results = await Promise.all(engines.map((engine, i) => engine.refresh(ids[i], options)));
+  assert.equal(results.filter(result => result.value.role === "producer").length, 1);
+  assert.equal((await engines[1].refresh(ids[1], options)).value.reason, "fresh");
+  assert.equal(rowsFetched, 2);
+});
+
+test("staggered keyed panes share four quiet maximum-age row fetches per hour", async (t) => {
+  const box = fixture(t);
+  const engines = [createAcquisitionEngine(box), createAcquisitionEngine(box)];
+  t.after(() => engines.forEach(engine => engine.close()));
+  const demand = { active: false, floorMs: 5_000 };
+  const ids = engines.map(engine => engine.subscribe(query("R_widget", "issues"), demand).value.id);
+  const fetchTimes = [];
+  const acquire = async () => {
+    const at = box.now();
+    fetchTimes.push(at - NOW);
+    return { ...snapshot("rows", { at }), rows: [], raw: "[]", entities: [], totalCount: 0,
+      nextDueAt: acquisitionPublicationDeadline(at,
+      { tab: "issues", demand: "inactive", floorMs: demand.floorMs }) };
+  };
+  await engines[0].refresh(ids[0], { acquire });
+  for (const offset of [300_000, 900_000, 1_200_000, 1_800_000, 2_100_000, 2_700_000, 3_000_000, 3_600_000]) {
+    const pane = offset % 900_000 === 0 ? 0 : 1;
+    const at = NOW + offset;
+    box.setNow(at);
+    const { due } = pollSchedule({ nowMs: at, floorMs: demand.floorMs, activeKey: "actions", background: "all",
+      states: { issues: { keyed: true } }, dueAt: { actions: at + 1, issues: at } });
+    const result = await engines[pane].refresh(ids[pane], { newerThan: due[0].newerThan, acquire });
+    assert.equal(result.ok, true, result.reason);
+  }
+  assert.deepEqual(fetchTimes, [0, 900_000, 1_800_000, 2_700_000, 3_600_000]);
 });

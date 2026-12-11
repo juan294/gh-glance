@@ -318,6 +318,45 @@ test("PAGE-01 scrolling toward the end acquires one page, and only then", (t) =>
   assert.doesNotMatch(frame, /Issues \(50\+\)/);
 });
 
+test("a timed walk that misses page two keeps the scrolled rows until the next complete walk", (t) => {
+  const box = fixture(t, { failure: { selector: "graphql-data", cursor: "cursor:50",
+    skip: 1, remaining: 1, message: "HTTP 502: fixture second page unavailable" } });
+  // Scroll past row 50. Keep the cursor active there, away from either demand
+  // threshold, until the automatic walk after the failed second page succeeds.
+  const store = join(box.root, "gh-glance", "coordination-v2", "acquisition.json");
+  const result = capture({ cols: 80, rows: 24, signal: "none", settle: 145,
+    args: "--repo acme/widget --refresh 5 --tab issues", configHome: box.root,
+    env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1", GH_GLANCE_FIXTURE_STATE: box.statePath, GH_GLANCE_FIXTURE_GRAPHQL_ROWS: "120" },
+    stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Issues (50+)") { ok=1 }', 200) +
+      "i=0; while [ $i -lt 45 ]; do printf j; i=$((i + 1)); sleep .08; done; " +
+      waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Issues (100+)") { ok=1 }', 200) +
+      `cp '${store}' '${box.root}/full.json'; ` +
+      "i=0; while [ $i -lt 16 ]; do printf j; i=$((i + 1)); sleep .08; done; " +
+      waitForAwk('"$GH_GLANCE_CAPTURE_OUT.calls"', 'index($0, "issues.page") && index($0, "after=cursor:50") { n++ } END { if (n >= 2) ok=1 }', 480) +
+      waitForAwk(`'${store}'`, '/"lastRowFailureAt":[1-9]/ { ok=1 }', 30) +
+      `cp '${store}' '${box.root}/partial.json'; ` +
+      'i=0; while [ "$(grep -c "graphql issues.page.*after=cursor:50" "$GH_GLANCE_CAPTURE_OUT.calls")" -lt 3 ] && [ $i -lt 100 ]; do ' +
+      'printf j; sleep .4; printf k; sleep .6; i=$((i + 1)); done; sleep .6; printf q',
+  });
+  assert.equal(result.exitCode, 0);
+  assert.equal(box.read().failure.remaining, 0, "the timed walk must reach the injected second-page failure");
+  const firstFull = result.raw.indexOf("Issues (100+)");
+  assert.notEqual(firstFull, -1);
+  assert.equal(result.raw.includes("Issues (50+)", firstFull), false, "the displayed list shrank after a partial refresh");
+  const readIssues = name => Object.values(JSON.parse(readFileSync(join(box.root, name), "utf8")).queries)
+    .find(record => record.query.resource === "issues");
+  const full = readIssues("full.json");
+  const partial = readIssues("partial.json");
+  assert.ok(partial.lastRowFailureAt > full.snapshot.lastSuccessAt);
+  assert.equal(partial.snapshot.lastSuccessAt, full.snapshot.lastSuccessAt);
+  assert.equal(partial.snapshot.contentDigest, full.snapshot.contentDigest);
+  assert.ok(result.fixtureCalls.filter(call => call === "graphql issues.page first=50 after=cursor:50").length >= 3,
+    "the next automatic walk must still request the second page");
+  const frame = result.finalFrame.lines.join("\n");
+  assert.match(frame, /Issues \(100\+\)/);
+  assert.match(frame, /#105[0-9]/, "the cursor viewport must still include rows beyond the first page");
+});
+
 test("PAGE-01 a list nobody scrolls never asks for a second page", (t) => {
   const box = fixture(t);
   const result = capture({
@@ -342,19 +381,20 @@ test("PAGE-01 a list nobody scrolls never asks for a second page", (t) => {
 });
 
 
-test("default on-demand tabs stop after opening and refresh again with r", (t) => {
+test("HL-11 on-demand tabs stop after opening and refresh again with r", (t) => {
   const box = fixture(t, { apiEntities: { [RUNS_PATH]: { sequence: [{ etag: '"running"',
     body: readFileSync(join(HERE, "fixtures", "actions-runs-running.json"), "utf8") }] } } });
   const result = capture({
     cols: 110, rows: 24, signal: "none", settle: 65,
     stdin: waitForActionsRuns(3) + "printf 2; " + waitForIssuePages(1) +
       "sleep 12; printf r; " + waitForIssuePages(2) + "sleep 4; printf q",
-    args: "--repo acme/widget --refresh 2", configHome: box.root,
+    args: "--repo acme/widget --refresh 2 --background on-demand", configHome: box.root,
     env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1", GH_GLANCE_FIXTURE_STATE: box.statePath },
   });
   const state = box.read();
   const issues = graphqlEvents(state, "issues.page");
   assert.equal(issues.length, 2, "secondary data must only load on opening and explicit refresh");
+  assert.equal(graphqlEvents(state, "lists.keys").length, 0, "on-demand must not read shared keys");
   assert.ok(issues[1].at - issues[0].at >= 11_000, "secondary tab polled before the key press");
   assert.ok(pathEvents(state, RUNS_PATH).length >= 3, "active Actions must keep updating");
   assert.equal(graphqlEvents(state, "pulls.page").length, 0, "unopened PRs must not fetch");
@@ -376,7 +416,7 @@ test("cached secondary age advances while no new observation is requested", (t) 
     cols: 110, rows: 24, signal: "none", settle: 25,
     stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Cached") { ok=1 }') +
       "sleep 5; printf q",
-    args: "--repo acme/widget --refresh 2 --tab issues", configHome: box.root,
+    args: "--repo acme/widget --refresh 2 --tab issues --background on-demand", configHome: box.root,
     env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1", GH_GLANCE_FIXTURE_STATE: box.statePath },
   });
   const frame = result.finalFrame.lines.join("\n");

@@ -29,6 +29,10 @@ single combined query reinstates exactly that barrier.
 **No-go.** The `gh` CLI stays the data layer. Actions, Issues, PRs and the three
 alert endpoints keep their own invocations.
 
+### Shared list change check (2026-12-09)
+
+Standalone panes may share one governed GraphQL request to detect changes to open Issues and Pull requests. It returns counts, item numbers and update times. Each tab still fetches and commits its own rows. A slow or unavailable repository cannot delay another tab's publication.
+
 ## Why
 
 ### The premise does not hold: workflow runs are unreachable from GraphQL
@@ -161,5 +165,5 @@ storage GET. Optional TypeSafe interpretation is another explicit network path,
 enabled only with `--jev`, an API key and scoped consent. Its observations and
 badges are not acquisition authority and do not change GitHub facts or exact
 attention membership/order. These bounded paths do not replace the ordinary
-`gh` data layer. See [selected CI evidence](../../README.md#selected-ci-evidence)
+`gh` data layer. See [selected CI evidence](../user-manual.md#selected-ci-evidence)
 and the [security model](../../SECURITY.md#security-model).

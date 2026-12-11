@@ -61,6 +61,7 @@ import {
   governorResourceDecision,
   governorResourceHeld,
   governorControlRetryAt,
+  undispatchedRowRetryAt,
   governorHealth,
   governorWakeTimes,
   governorPhaseOffset,
@@ -103,6 +104,7 @@ import {
   retryRateLimitBlockPublication,
   runtimeIntentGate,
   runAdmittedOperation,
+  fetchGraphqlList,
   ghApi,
   parseActionsSetup,
   runGh,
@@ -676,6 +678,45 @@ test("an unsafe admitted operation performs zero calls and independent wakes rem
   assert.ok(wakes.dataAt > now);
 });
 
+test("PAGE-01 a scrolled-for page keeps its scheduled slot behind a shared key read", async (t) => {
+  const box = sandbox(t);
+  const leaseId = randomUUID();
+  registerLease(box.scope, lease(leaseId));
+  publishInitial(box.scope, leaseId, NOW, budgets(NOW, { remaining: 2000 }));
+  box.setNow(NOW + GOVERNOR_PHASE_WINDOW_MS + 1);
+  const cursors = [];
+  const { signal } = new AbortController();
+  const result = await fetchGraphqlList("issues", row => row, {
+    signal,
+    pages: 2,
+    governor: {
+      scope: box.scope, leaseId, pagePriority: "manual", now: box.now,
+      wait: async (ms, waitSignal) => {
+        assert.equal(waitSignal, signal);
+        box.setNow(box.now() + Math.ceil(ms));
+        return true;
+      },
+    },
+    fetchPage: async (_kind, { after = null, operation }) => {
+      cursors.push(after);
+      if (after === null) {
+        const keys = admitGovernorOperation(box.scope, leaseId, "keys:lists", "background", box.now());
+        assert.equal(keys.value.status, "started");
+        const slot = inspectGovernor(box.scope, box.now()).value.budgets.graphql.laneNextAt;
+        assert.ok(slot - box.now() > GOVERNOR_ADMISSION_WAIT_MS);
+      } else {
+        await runGh(["api", "synthetic-page"], { operation, execute: () => closedGh("rows") });
+      }
+      return { ok: true, observedCost: 2, observations: [], data: { repository: { issues: {
+        nodes: [{ number: after === null ? 1 : 2 }], totalCount: 2,
+        pageInfo: { hasNextPage: after === null, endCursor: after === null ? "next" : null },
+      } } } };
+    },
+  });
+  assert.deepEqual(cursors, [null, "next"]);
+  assert.deepEqual(result.parse().map(row => row.number), [1, 2]);
+});
+
 test("a separately admitted operation waits out a lane gap instead of being refused", async (t) => {
   const now = Date.now();
   const box = sandbox(t, { now, authIdentity: "admission-wait" });
@@ -1188,6 +1229,48 @@ test("abort and signal outcomes retain each operation's worst-case reservation",
     assert.equal(reservation.outcome, name);
     assert.deepEqual(reservation.actualCosts, operationCost("doctor:security-endpoint"));
   }
+});
+
+test("a hidden row poll retries a busy pre-dispatch lock without waiting for its row interval", async (t) => {
+  const box = sandbox(t);
+  const leaseId = randomUUID();
+  registerLease(box.scope, lease(leaseId));
+  publishInitial(box.scope, leaseId);
+  let starts = 0;
+  let refusal;
+  const result = await runAdmittedOperation({
+    scope: box.scope, leaseId, operation: "tab:issues", now: box.now,
+    waitMs: GOVERNOR_PHASE_WINDOW_MS + 2_000,
+    wait: async (ms) => box.setNow(box.now() + ms + 1),
+    run: async () => {
+      const lock = box.scope.path + ".lock";
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce: randomUUID() }), { flag: "wx" });
+      try {
+        await runGh(["api", "synthetic-row"], {
+          operation: "tab:issues", execute: () => { starts++; return Promise.resolve({ stdout: "{}" }); },
+        });
+      } catch (error) {
+        refusal = error;
+        throw error;
+      } finally {
+        rmSync(lock);
+      }
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(starts, 0);
+  assert.equal(refusal.notStarted, true);
+  assert.equal(refusal.coordinationReason, "transport-busy");
+  const poll = (error, due = NOW + 120_000) => undispatchedRowRetryAt(error, due, NOW, 5000);
+  assert.equal(poll(refusal), NOW + 1000);
+  assert.equal(poll(refusal, NOW + 500), NOW + 500);
+  assert.equal(poll(refusal, Infinity), null);
+  assert.equal(poll({ ...refusal, httpStarted: true }), null);
+  assert.equal(poll({ ...refusal, requestMetrics: { httpRequests: 1 } }), null);
+  for (const reason of ["throttle-paused", "receipt-expired", "blocked", "corrupt", undefined]) {
+    assert.equal(poll({ notStarted: true, coordinationReason: reason }), null);
+  }
+  assert.equal(poll({ coordinationReason: "transport-busy" }), null);
 });
 
 test("a stopped real child cannot authorize another dispatch after the absolute receipt deadline", async (t) => {
@@ -2034,7 +2117,8 @@ test("a GraphQL-only minute claim does not poll an exhausted core observer", (t)
 
 test("the shared probe wrapper publishes once and failed probes pause only background work", async (t) => {
   const { scope } = sandbox(t);
-  const leaseId = randomUUID();
+  // This lease has a future core phase when the probe fails at NOW + 1.
+  const leaseId = "00000000-0000-4000-8000-000000000001";
   registerLease(scope, lease(leaseId));
   let reads = 0;
   const refreshed = await refreshSharedBudget(scope, leaseId, null, {
@@ -2073,6 +2157,11 @@ test("the shared probe wrapper publishes once and failed probes pause only backg
     costs: { core: 0, graphql: 2 },
   }));
   assert.equal(active.value.status, "scheduled");
+
+  const dueAt = coreBackground.value.notBefore;
+  const coreDue = readIntentDecision(scope, coreBackground.value.intentId, dueAt);
+  assert.equal(coreDue.value.status, "scheduled");
+  assert.equal(coreDue.value.notBefore, dueAt);
 
   const malformedBox = sandbox(t, { authIdentity: "auth-malformed" });
   const malformedLeaseId = randomUUID();

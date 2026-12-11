@@ -231,7 +231,7 @@ const runtime = {
   host: null,
   repoExplicit: false,
   refreshMs: REFRESH_MS,
-  background: "on-demand",
+  background: "all",
   verbose: false,
   connect: null,
   initialTabIndex: 0,
@@ -772,6 +772,12 @@ function operationPausedUntil(operation, now = Date.now()) {
   return until;
 }
 
+function preDispatchError(message, reason) {
+  const error = new Error(`${message} (${reason})`);
+  if (reason === "busy") error.coordinationReason = "transport-busy";
+  return error;
+}
+
 async function runGh(args, { signal, operation, input = null, execute = null,
   closeWaitMs = 15_000, timeoutMs = GH_TIMEOUT_MS, maxBuffer = GH_MAX_BUFFER } = {}) {
   if (operationCost(operation) === null) {
@@ -830,13 +836,13 @@ async function runGh(args, { signal, operation, input = null, execute = null,
     }
     if (bound && !local && !CONTROL_OPERATIONS.includes(operation)) {
       const ready = inspectAdmittedHttpStart(bound, operation, requestNow);
-      if (!ready.ok) throw new Error(`API budget paused (${ready.reason})`);
+      if (!ready.ok) throw preDispatchError("API budget paused", ready.reason);
     }
     const acquisitionFence = acquisitionFenceStorage.getStore();
     if (acquisitionFence && !CONTROL_OPERATIONS.includes(operation)) {
       const current = acquisitionFence();
       if (!current.ok) {
-        const error = new Error(`acquisition claim fenced (${current.reason})`);
+        const error = preDispatchError("acquisition claim fenced", current.reason);
         error.name = "AbortError";
         throw error;
       }
@@ -855,7 +861,7 @@ async function runGh(args, { signal, operation, input = null, execute = null,
       const issued = issueGovernorDispatch(bound, dispatchCapability, operation, requestNow());
       if (!issued.ok) {
         releaseActiveDispatch();
-        throw new Error(`API receipt paused (${issued.reason})`);
+        throw preDispatchError("API receipt paused", issued.reason);
       }
       dispatchEvidence = issued.value;
     }
@@ -1089,6 +1095,17 @@ const GRAPHQL_OBSERVER_POINTS = 1;
 // 50 rows per page and no more than three pages preserves the existing
 // LIST_LIMIT of 150 while making every page a separately admitted request.
 const GRAPHQL_PAGE_SIZE = 50;
+const LIST_KEYS_SLOTS = 32;
+const LIST_KEYS_PAIRS = 10;
+const LIST_KEYS_MIN_PERIOD_MS = 30_000;
+const LIST_KEYS_STALE_MS = 150_000;
+const LIST_KEYS_MAX_AGE_MS = 900_000;
+const LIST_KEYS_CLAIM_TTL_MS = 45_000;
+const LIST_KEYS_FAILURE_RETRY_MS = 60_000;
+const LIST_KEYS_MAX_BYTES = 256 * 1024;
+// The 2026-12-09 probe cost one point for 1 to 32 slots with 10 or 50 pairs.
+// Reserve a second point because settlement rejects a cost above the reservation.
+const GRAPHQL_KEYS_POINTS = 2;
 // Two hours: comfortably past any real primary window, and short enough that a
 // nonsense timestamp cannot park the budget in a reset that never arrives.
 const GRAPHQL_MAX_RESET_MS = 2 * 60 * 60 * 1000;
@@ -1172,7 +1189,259 @@ c24:issueOrPullRequest(number:$n24) @include(if:$use24){__typename ... on Issue{
 rateLimit{cost limit used remaining resetAt}
 }`;
 
+function listKeysQuery(slots) {
+  const declarations = ["$k:Int!"];
+  const fields = [];
+  const connection = "(first:$k,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount nodes{number updatedAt}}";
+  for (let i = 0; i < slots; i++) {
+    declarations.push(`$o${i}:String!`, `$n${i}:String!`, `$u${i}:Boolean!`);
+    fields.push(`r${i}:repository(owner:$o${i},name:$n${i}) @include(if:$u${i}){issues${connection} pullRequests${connection}}`);
+  }
+  return `query(${declarations.join(",")}){\n${fields.join("\n")}\nrateLimit{cost limit used remaining resetAt}\n}`;
+}
+
+function listKeyVariables(repositories) {
+  if (!Array.isArray(repositories) || repositories.length > LIST_KEYS_SLOTS ||
+      new Set(repositories).size !== repositories.length) throw new Error("invalid list key targets");
+  const variables = { k: LIST_KEYS_PAIRS };
+  for (let i = 0; i < LIST_KEYS_SLOTS; i++) {
+    const used = i < repositories.length;
+    const slug = repositories[i];
+    if (used && (typeof slug !== "string" || REPO_PATTERN.exec(slug)?.[0] !== slug ||
+        slug !== slug.toLowerCase())) throw new Error("invalid list key repository");
+    const [owner, name] = used ? slug.split("/") : ["-", "-"];
+    variables[`o${i}`] = owner;
+    variables[`n${i}`] = name;
+    variables[`u${i}`] = used;
+  }
+  return { variables, slots: [...repositories] };
+}
+
+function validListKeyPair(pair) {
+  return Number.isSafeInteger(pair?.number) && pair.number > 0 && typeof pair.updatedAt === "string";
+}
+
+function parseListKeyConnection(connection) {
+  if (!Number.isSafeInteger(connection?.totalCount) || connection.totalCount < 0 ||
+      !Array.isArray(connection.nodes) || !connection.nodes.every(validListKeyPair)) return null;
+  const pairs = connection.nodes.slice(0, LIST_KEYS_PAIRS).map(({ number, updatedAt }) => ({ number, updatedAt }));
+  return { total: connection.totalCount, pairs };
+}
+
+function parseListKeys(page, slots) {
+  const repositories = {};
+  if (page?.status !== 200 || !isRecord(page.data)) return { usable: false, repositories };
+  // gh can exit nonzero for one missing slot while returning data for the others.
+  for (const [i, repository] of slots.entries()) {
+    const slot = page.data[`r${i}`];
+    const issues = parseListKeyConnection(slot?.issues);
+    const prs = parseListKeyConnection(slot?.pullRequests);
+    repositories[repository] = issues && prs ? { state: "ok", issues, prs } : { state: "unavailable" };
+  }
+  return { usable: true, repositories };
+}
+
+function listKeysVerdict({ entry, observedAt, held }) {
+  if (!Number.isSafeInteger(entry?.total) || entry.total < 0 || !Array.isArray(entry.pairs) ||
+      !entry.pairs.every(validListKeyPair)) return "unknown";
+  if (!Array.isArray(held.rows)) return "changed";
+  if (held.lastSuccessAt >= observedAt) return "same";
+  if (held.total !== entry.total) return "changed";
+  const updated = new Map(held.rows.map(row => [row.number, row.updatedAt]));
+  return entry.pairs.every(pair => updated.get(pair.number) === pair.updatedAt) ? "same" : "changed";
+}
+
+function listKeysPath(scope) {
+  if (!scope?.coordinationRoot || !normalizeHost(scope.host) || !/^[0-9a-f]{64}$/.test(scope.accessKey ?? "")) {
+    throw new Error("Missing list key partition");
+  }
+  return join(scope.coordinationRoot, `list-keys-${privateIdentityDigest("list-keys-v1", scope.host, scope.accessKey)}.json`);
+}
+
+function emptyListKeys() {
+  return { version: 1, generation: 0, claim: null, attemptedAt: 0, observedAt: null, nextDueAt: 0,
+    outcome: "failed", reason: "unobserved", repositories: {} };
+}
+
+function validStoredList(entry) {
+  return exactKeys(entry, ["total", "pairs"]) && Number.isSafeInteger(entry.total) && entry.total >= 0 &&
+    Array.isArray(entry.pairs) && entry.pairs.length <= LIST_KEYS_PAIRS &&
+    entry.pairs.every(pair => exactKeys(pair, ["number", "updatedAt"]) && validListKeyPair(pair));
+}
+
+function validListKeyTime(value) {
+  return Number.isFinite(value) && value >= 0 && Number.isFinite(new Date(value).getTime());
+}
+
+function validListKeys(doc) {
+  if (!exactKeys(doc, ["version", "generation", "claim", "attemptedAt", "observedAt", "nextDueAt",
+    "outcome", "reason", "repositories"]) || doc.version !== 1 || !Number.isSafeInteger(doc.generation) ||
+    doc.generation < 0 || !validListKeyTime(doc.attemptedAt) || !validListKeyTime(doc.nextDueAt) ||
+    !(doc.generation === 0 ? doc.observedAt === null : validListKeyTime(doc.observedAt)) ||
+    !["ok", "deferred", "failed"].includes(doc.outcome) || doc.outcome === "ok" && doc.observedAt === null ||
+    !(doc.reason === null || typeof doc.reason === "string" && doc.reason.length <= 128) ||
+    !isRecord(doc.repositories) || Object.keys(doc.repositories).length > LIST_KEYS_SLOTS) return false;
+  const claim = doc.claim;
+  if (claim !== null && !(exactKeys(claim, ["pid", "nonce", "leaseUntil"]) && Number.isSafeInteger(claim.pid) &&
+    claim.pid > 0 && validGovernorId(claim.nonce) && validListKeyTime(claim.leaseUntil) && claim.leaseUntil >= doc.attemptedAt)) return false;
+  return Object.entries(doc.repositories).every(([slug, entry]) =>
+    REPO_PATTERN.exec(slug)?.[0] === slug && slug === slug.toLowerCase() &&
+    (exactKeys(entry, ["state"]) && entry.state === "unavailable" ||
+      exactKeys(entry, ["state", "issues", "prs"]) && entry.state === "ok" &&
+      validStoredList(entry.issues) && validStoredList(entry.prs)));
+}
+
+function loadListKeys(path) {
+  let fd;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > LIST_KEYS_MAX_BYTES || typeof process.getuid === "function" && stat.uid !== process.getuid() ||
+        process.platform !== "win32" && (stat.mode & 0o077) !== 0) return { status: "unreadable" };
+    const doc = JSON.parse(readFileSync(fd, "utf8"));
+    return validListKeys(doc) ? { status: doc.outcome, doc } : { status: "unreadable" };
+  } catch (error) {
+    return { status: error?.code === "ENOENT" ? "missing" : "unreadable" };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function readListKeys(scope) {
+  try {
+    const { status, doc } = loadListKeys(listKeysPath(scope));
+    return { ...(doc ?? emptyListKeys()), status };
+  } catch {
+    return { ...emptyListKeys(), status: "unreadable" };
+  }
+}
+
+function updateListKeys(scope, change) {
+  try {
+    const path = listKeysPath(scope);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const result = withPersistenceLock(path, () => {
+      const doc = loadListKeys(path).doc ?? emptyListKeys();
+      const changed = change(doc);
+      if (!changed.ok) return changed;
+      const bytes = JSON.stringify(doc);
+      if (!validListKeys(doc) || Buffer.byteLength(bytes) > LIST_KEYS_MAX_BYTES) return { ok: false, reason: "invalid" };
+      const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        writeFileSync(temp, bytes, { mode: 0o600, flag: "wx" });
+        renameSync(temp, path);
+        return changed;
+      } catch {
+        try { unlinkSync(temp); } catch { /* only the task-owned temp */ }
+        return { ok: false, reason: "unwritable" };
+      }
+    });
+    if (!result.ok && !result.reason) return { ok: false, reason: result.busy ? "busy" : "unwritable" };
+    return result;
+  } catch {
+    return { ok: false, reason: "unwritable" };
+  }
+}
+
+function claimListKeys(scope, { now = Date.now, pid = process.pid, kill = process.kill.bind(process), createId = randomUUID } = {}) {
+  return updateListKeys(scope, doc => {
+    const at = now();
+    if (doc.nextDueAt > at) return { ok: false, reason: "waiting", retryAt: doc.nextDueAt };
+    if (doc.claim?.leaseUntil > at && acquisitionOwnerStatus(doc.claim.pid, kill) !== "dead") {
+      return { ok: false, reason: "waiting", retryAt: doc.claim.leaseUntil };
+    }
+    doc.attemptedAt = at;
+    doc.claim = { pid, nonce: createId(), leaseUntil: at + LIST_KEYS_CLAIM_TTL_MS };
+    return { ok: true, nonce: doc.claim.nonce };
+  });
+}
+
+function publishListKeys(scope, nonce, result, { now = Date.now } = {}) {
+  return updateListKeys(scope, doc => {
+    if (!doc.claim || doc.claim.nonce !== nonce) return { ok: false, reason: "stale" };
+    doc.claim = null;
+    doc.outcome = result.outcome;
+    doc.reason = result.reason ?? null;
+    if (result.outcome === "ok") {
+      doc.generation++;
+      doc.observedAt = now();
+      doc.nextDueAt = doc.observedAt + LIST_KEYS_MIN_PERIOD_MS;
+      doc.repositories = result.repositories;
+    } else {
+      doc.nextDueAt = result.retryAt;
+    }
+    return { ok: true };
+  });
+}
+
+function listKeysServing(view, nowMs) {
+  return view.status === "deferred" || ["ok", "failed"].includes(view.status) &&
+    Number.isFinite(view.observedAt) && nowMs - view.observedAt <= LIST_KEYS_STALE_MS;
+}
+
+function servingListKeyEntry(view, repository, nowMs) {
+  const entry = view?.repositories[repository?.toLowerCase()];
+  return entry?.state === "ok" && listKeysServing(view, nowMs) ? entry : null;
+}
+
+function listKeysWakeAt(view, nowMs, jitter) {
+  if (["missing", "unreadable"].includes(view.status)) return nowMs + LIST_KEYS_MIN_PERIOD_MS;
+  // Node's timers accept a signed 32-bit delay. Preserve the shared deadline
+  // and recheck it locally when a longer deferral cannot fit in one timer.
+  const next = Math.min(nowMs + 2 ** 31 - 1, Math.max(nowMs + 5000, view.nextDueAt) + jitter);
+  return view.status === "failed" && listKeysServing(view, nowMs)
+    ? Math.min(next, view.observedAt + LIST_KEYS_STALE_MS + 1) : next;
+}
+
+function keyedListDueAt({ nowMs, lastOkAt, intervalMs, selected }) {
+  return selected || !Number.isFinite(lastOkAt) ? nowMs : Math.max(nowMs, lastOkAt + intervalMs);
+}
+
+async function refreshListKeys(scope, leaseId, signal, {
+  targets, admit = runAdmittedOperation, fetchPage = fetchGraphqlPage, now = Date.now, ...options
+} = {}) {
+  if (!targets?.length || signal?.aborted) return readListKeys(scope);
+  const claim = claimListKeys(scope, { ...options, now });
+  if (!claim.ok) return readListKeys(scope);
+  const operation = "keys:lists";
+  const failed = reason => ({ outcome: "failed", reason, retryAt: now() + LIST_KEYS_FAILURE_RETRY_MS });
+  let result;
+  try {
+    const { slots, variables } = listKeyVariables(targets);
+    const admitted = await admit({ scope, leaseId, operation, priority: "background", signal, now,
+      waitMs: GOVERNOR_ADMISSION_WAIT_MS,
+      run: async () => {
+        const page = await fetchPage("keys", { variables, host: scope.host, operation, signal });
+        const parsed = parseListKeys(page, slots);
+        if (page.overrun || page.observedCost > GRAPHQL_KEYS_POINTS) {
+          const reset = page.observations?.at(-1)?.resetMs;
+          const retryAt = Number.isFinite(reset) ? reset + BUDGET_RESET_GRACE_MS : now() + LIST_KEYS_FAILURE_RETRY_MS;
+          pauseOperation(operation, retryAt);
+          result = { outcome: "failed", reason: "overrun", retryAt };
+        } else {
+          result = parsed.usable ? { outcome: "ok", repositories: parsed.repositories }
+            : failed(page.reason ?? "unusable");
+        }
+        const measured = { ...page, ok: result.outcome === "ok" };
+        return { ...measured, requestMetrics: graphqlPageRequestMetrics(measured), budgetObservations: page.observations };
+      } });
+    if (admitted.skipped) {
+      const decision = admitted.decision?.value ?? admitted.decision;
+      const deadline = decision?.retryAt ?? decision?.notBefore ?? decision?.resetMs;
+      result = { outcome: "deferred", reason: decision?.reason ?? "admission",
+        retryAt: Math.max(now() + 5000, deadline ?? now() + LIST_KEYS_MIN_PERIOD_MS) };
+    } else if (!admitted.ok && result?.reason !== "overrun") {
+      result = failed("request-failed");
+    }
+  } catch {
+    if (result?.reason !== "overrun") result = failed("transport");
+  }
+  publishListKeys(scope, claim.nonce, result ?? failed("unusable"), { now });
+  return readListKeys(scope);
+}
+
 const GRAPHQL_QUERIES = Object.freeze({
+  keys: { query: listKeysQuery(LIST_KEYS_SLOTS), connection: null, points: GRAPHQL_KEYS_POINTS },
   attention: {query:ATTENTION_DETAILS_QUERY,connection:null,points:2},
   repository: { query: REPOSITORY_QUERY, connection: null, points: GRAPHQL_OBSERVER_POINTS },
   issues: { query: ISSUE_PAGE_QUERY, connection: "issues", points: GRAPHQL_PAGE_POINTS },
@@ -2579,9 +2848,11 @@ async function fetchGraphqlList(kind, mapRow, {
     const admitted = await admit({
       ...governor,
       operation: `page:${kind}`,
-      priority: "background",
+      priority: governor.pagePriority ?? "background",
       signal,
-      waitMs: GOVERNOR_ADMISSION_WAIT_MS,
+      // Keep a user's scheduled slot while its intent is valid. The outer
+      // acquisition signal still bounds the complete walk, including waits.
+      waitMs: governor.pagePriority === "manual" ? GOVERNOR_LEASE_TTL_MS : GOVERNOR_ADMISSION_WAIT_MS,
       run: (admittedSignal) => fetchPage(kind, { signal: admittedSignal, after: cursor, operation: `page:${kind}` }),
     });
     // A later page that is denied, fails, or returns errors leaves the rows
@@ -2644,6 +2915,7 @@ async function fetchGraphqlList(kind, mapRow, {
     totalCount,
     hasNextPage: merged.hasNextPage,
     generation: merged.generation,
+    interruptedAtRows: truncatedWalk ? merged.rows.length : null,
     loadedPages: merged.pages,
     parse: () => merged.rows,
   };
@@ -2769,6 +3041,7 @@ const OPERATION_COSTS = Object.freeze({
   "failure-context:repository": { core: 0, graphql: GRAPHQL_OBSERVER_POINTS },
   // Each page past the first reserves its own envelope, so a denial there is a
   // scheduling outcome rather than an unadmitted overspend.
+  "keys:lists": { core: 0, graphql: GRAPHQL_KEYS_POINTS },
   "page:issues": { core: 0, graphql: GRAPHQL_PAGE_POINTS },
   "page:prs": { core: 0, graphql: GRAPHQL_PAGE_POINTS },
   // The one claimed GraphQL observer. Not free, and not describable as free:
@@ -4419,12 +4692,12 @@ const GOVERNOR_SCOPE_VERSION = 1;
 // 5: scheduling fairness is persisted, because the starvation it prevents
 // happens *between* planning passes -- each manual refresh is its own pass, so
 // a counter that lives only inside one cannot see a run of them.
-const GOVERNOR_STATE_VERSION = 8;
+const GOVERNOR_STATE_VERSION = 9;
 const GOVERNOR_RECEIPT_SHAPE_VERSION = 7;
 // Readable-as-evidence, never written: the shapes a still-running older pane
 // holds. Recognising that such a pane owns a live lease is what the restart
 // boundary depends on.
-const LEGACY_GOVERNOR_VERSIONS = [GOVERNOR_STATE_VERSION, 7, 6, 5, 4, 3, 2];
+const LEGACY_GOVERNOR_VERSIONS = [GOVERNOR_STATE_VERSION, 8, 7, 6, 5, 4, 3, 2];
 // The first version whose file is already in the per-resource observer shape.
 // Anything below it is adapted before it can be read; see readLegacyGovernorState.
 const GOVERNOR_OBSERVER_SPLIT_VERSION = 4;
@@ -5038,10 +5311,10 @@ function serializeGovernorState(state) {
 function migrateGovernorState(raw, nowMs) {
   if (!isRecord(raw) || !Number.isSafeInteger(raw.version) || raw.version < 1) return null;
   if (raw.version >= GOVERNOR_STATE_VERSION) return null;
-  if (raw.version === 7) {
+  if (raw.version === 7 || raw.version === 8) {
     // Receipt shape 7 already carries complete accounting. Validate without
     // pruning, then change only the protocol discriminator.
-    return normalizeGovernorState(raw, nowMs, { prune: false, acceptVersion: 7 })
+    return normalizeGovernorState(raw, nowMs, { prune: false, acceptVersion: raw.version })
       ? { ...structuredClone(raw), version: GOVERNOR_STATE_VERSION } : null;
   }
   if (raw.version === 1) return migrateV1GovernorState(raw, nowMs);
@@ -5466,7 +5739,7 @@ function readGovernorState(path, nowMs, { persistMigration = true } = {}) {
     }
     const migrated = migrateGovernorState(parsed, nowMs);
     if (!migrated) return { ok: false, reason: "corrupt" };
-    if (parsed.version === 7 && Object.values(parsed.leases).some((lease) => lease.expiresAt > nowMs)) {
+    if ([7, 8].includes(parsed.version) && Object.values(parsed.leases).some((lease) => lease.expiresAt > nowMs)) {
       return { ok: false, reason: "restart-required",
         retryAt: Math.max(...Object.values(parsed.leases).map((lease) => lease.expiresAt)) };
     }
@@ -5483,7 +5756,10 @@ function readGovernorState(path, nowMs, { persistMigration = true } = {}) {
 
 // Called only while the canonical scope lock is held. Every first upgraded
 // write consumes the original descriptor, including rejected mutator paths.
-function governorMigrationBackupPath(path,migration){return `${path}${migration.originalVersion===6?'.pre-v7.backup':'.pre-v8.backup'}`;}
+function governorMigrationBackupPath(path, migration) {
+  const version = migration.originalVersion === 8 ? 9 : migration.originalVersion === 6 ? 7 : 8;
+  return `${path}.pre-v${version}.backup`;
+}
 function inspectGovernorMigrationBackup(path,migration){
   const backupPath=governorMigrationBackupPath(path,migration);
   try{
@@ -7078,6 +7354,8 @@ function doctorCachedQuotaScope(host, { root = identityRegistryRoot(), nowMs = D
   if (quotas.size === 0) return { ok: false, reason: "cached identity missing" };
   if (quotas.size !== 1) return { ok: false, reason: "ambiguous cached identities" };
   const quotaKey = quotas.values().next().value;
+  const accesses = new Set(Object.values(registry.identities).filter(item => item.host === host).map(item => item.accessKey));
+  const keysScope = accesses.size === 1 ? { host, coordinationRoot: root, accessKey: [...accesses][0] } : null;
   const path = join(root, `quota-${quotaKey}.json`);
   try {
     if (!lstatSync(path).isFile()) return { ok: false, reason: "unsafe quota path", path };
@@ -7089,7 +7367,7 @@ function doctorCachedQuotaScope(host, { root = identityRegistryRoot(), nowMs = D
   // reports the same reason the panes act on.
   const result = readIdentityQuotaState(registry, { path, quotaKey }, nowMs, { persistMigration: false });
   return result.ok && !result.missing
-    ? { ok: true, result, path, quotaKey }
+    ? { ok: true, result, path, quotaKey, keysScope }
     : { ok: false, reason: result.ok ? "cached quota missing" : result.reason, path, ...(result.backupPath?{backupPath:result.backupPath}:{}) };
 }
 
@@ -10184,16 +10462,18 @@ function collectorPublicationFromResult(resource, result, previous, demand, comp
   // A Security batch that only replayed capability backoff made no request. It
   // republishes the previous observation unchanged, with its success time, so
   // neither freshness nor webhook completion can advance on it.
-  const observed = result.sourceObserved !== false;
-  const transition = !observed ? { kind: "unchanged", completedAt } : pollResultTransition({
+  const transition = result.sourceObserved === false ? { kind: "unchanged", completedAt } : pollResultTransition({
     key: resource,
     previousRaw: previous?.raw ?? null,
+    previousRowCount: previous?.rows?.length ?? 0,
+    interruptedAtRows: result.interruptedAtRows,
     raw: result.raw,
     parse: result.parse,
     limit: result.limit,
     completedAt,
   });
-  if (!["changed", "unchanged"].includes(transition.kind)) {
+  const observed = result.sourceObserved !== false && transition.kind !== "partial";
+  if (!["changed", "unchanged", "partial"].includes(transition.kind)) {
     const error = new Error("collector received unusable data");
     error.requestMetrics = acquisitionRequestMetrics(result);
     throw error;
@@ -10208,7 +10488,7 @@ function collectorPublicationFromResult(resource, result, previous, demand, comp
   state.unchangedCount = advanceUnchangedCount(state.unchangedCount ?? 0, transition.kind);
   return {
     rows,
-    pageInfo: {
+    pageInfo: transition.kind === "partial" ? previous.pageInfo ?? null : {
       loadedPages: result.loadedPages ?? previous?.pageInfo?.loadedPages ?? demand.pages,
       hasNextPage: result.hasNextPage === true,
     },
@@ -11769,10 +12049,13 @@ async function readSharedBudgetSources(signal, host = effectiveRuntimeHost(), {
 function projectedHourlyCost(activeKey, {
   floorMs = runtime.refreshMs,
   background = runtime.background,
+  connect = runtime.connect,
 } = {}) {
+  const keyed = background === "all" && connect === null;
   const perHour = (intervalMs) =>
     Number.isFinite(intervalMs) && intervalMs > 0 ? 3_600_000 / intervalMs : 0;
-  const totals = { rest: { min: 0, max: 0 }, graphql: { min: 0, max: 0 } };
+  const keyDemand = keyed ? GRAPHQL_KEYS_POINTS * perHour(LIST_KEYS_MIN_PERIOD_MS) : 0;
+  const totals = { rest: { min: 0, max: 0 }, graphql: { min: keyDemand, max: keyDemand } };
   for (const tab of TAB_KEYS) {
     const demand = tab === activeKey ? "active" : "inactive";
     // Fastest: nothing has been observed unchanged yet, and Actions has work in
@@ -11781,12 +12064,12 @@ function projectedHourlyCost(activeKey, {
       tab, floorMs, demand, unchangedCount: 0, inProgressCI: true, background,
     });
     const slowest = pollPolicyInterval({
-      tab, floorMs, demand, unchangedCount: POLL_QUIET_AFTER, background,
+      tab, floorMs, demand, unchangedCount: POLL_QUIET_AFTER, background, keyed,
     });
     totals.rest.min += REST_PER_FETCH[tab] * perHour(slowest);
     totals.rest.max += REST_PER_FETCH[tab] * perHour(fastest);
-    totals.graphql.min += GRAPHQL_PER_FETCH[tab] * perHour(slowest);
-    totals.graphql.max += GRAPHQL_PER_FETCH[tab] * perHour(fastest);
+    totals.graphql.min += GRAPHQL_PER_FETCH[tab] * perHour(Math.max(slowest, fastest));
+    totals.graphql.max += GRAPHQL_PER_FETCH[tab] * perHour(Math.min(slowest, fastest));
   }
   return {
     rest: { min: Math.round(totals.rest.min), max: Math.round(totals.rest.max) },
@@ -11933,18 +12216,32 @@ function doctorAcquisitionDiagnostic({ nowMs = Date.now(), source = "standalone"
     const normalized = normalizeAcquisitionDiagnosticMetadata(raw, path);
     metadata = normalized ? "healthy" : "corrupt";
     diagnostic = normalized
-      ? acquisitionDiagnostics(normalized, { nowMs, source })
+      ? { ...acquisitionDiagnostics(normalized, { nowMs, source }), slotsUsed: Object.values(normalized.subscriptions)
+        .filter(sub => acquisitionSubscriptionLive(sub, nowMs, process.kill.bind(process))).length }
       : unavailableAcquisitionDiagnostic("corrupt", source);
   } catch (error) {
     const reason = error?.code === "ENOENT" ? "missing"
       : error instanceof SyntaxError ? "corrupt" : "unreadable";
     metadata = reason === "corrupt" ? "corrupt" : "unavailable";
     diagnostic = unavailableAcquisitionDiagnostic(reason, source);
+    if (reason === "missing") diagnostic.slotsUsed = 0;
   }
   return { ...diagnostic, metadata, lock,
     status: metadata === "healthy" && lock.status === "unobstructed" ? "healthy"
       : metadata === "corrupt" ? "corrupt" : lock.status === "unobstructed"
         ? diagnostic.status : "unavailable" };
+}
+
+function doctorListKeys(scope, nowMs = Date.now()) {
+  if (runtime.background !== "all" || runtime.connect !== null) return "not in use";
+  const view = readListKeys(scope);
+  const repository = effectiveRuntimeRepository();
+  const serving = repository ? servingListKeyEntry(view, repository, nowMs) : listKeysServing(view, nowMs);
+  const fallback = serving ? "" : ", timed refresh in use";
+  if (view.status === "ok") return `ok, read ${Math.max(0, Math.floor((nowMs - view.observedAt) / 1000))}s ago${fallback}`;
+  if (view.status === "deferred") return `deferred until ${new Date(view.nextDueAt).toISOString()}${fallback}`;
+  if (view.status === "failed") return `failed (${safe(view.reason ?? "unknown")})${fallback}`;
+  return `unreadable${fallback}`;
 }
 
 function collectorSocketDiagnostic(pathOptions = {}) {
@@ -12091,6 +12388,7 @@ async function runDoctor({ probeEndpoints = false } = {}) {
     : runtime.connect?.startsWith("ssh:") ? "SSH collector" : "standalone";
   const acquisitionDiagnostic = doctorAcquisitionDiagnostic({ source: diagnosticSource });
 
+  const slots = acquisitionDiagnostic.slotsUsed;
   const lines = [
     "gh-glance doctor",
     "================",
@@ -12169,6 +12467,8 @@ async function runDoctor({ probeEndpoints = false } = {}) {
       ? "unavailable" : `${currentRecovery.terminalizationBacklog} (last recorded)`),
     "",
     ...section("Acquisition metrics"),
+    field("shared list keys", doctorListKeys(probeEndpoints ? scopeResult.value : cachedQuota?.keysScope)),
+    field("background refresh", slots == null ? "unavailable" : `${slots} of ${ACQUISITION_MAX_SUBSCRIPTIONS} coordination slots in use${slots >= ACQUISITION_BACKGROUND_SUBSCRIPTION_LIMIT ? ", limited" : ""}`),
     field("source", acquisitionDiagnostic?.source ?? "standalone"),
     field("status", acquisitionDiagnostic?.status ?? "unavailable"),
     field("metadata", acquisitionDiagnostic?.metadata ?? "unavailable"),
@@ -12548,17 +12848,20 @@ Options:
                            data-residency tenant (e.g. tenant.ghe.com/acme/api)
                            and is unnecessary when running inside a clone of
                            that repository.
-  --refresh <seconds>      Minimum active-tab poll interval (${MIN_REFRESH_SECONDS}-${MAX_REFRESH_SECONDS},
-                           default ${REFRESH_MS / 1000}). A floor, never a ceiling:
+  --refresh <seconds>      Minimum timed poll interval for the active tab
+                           (${MIN_REFRESH_SECONDS}-${MAX_REFRESH_SECONDS} seconds, default ${REFRESH_MS / 1000}). At the default,
                            a quiet tab slows to ${POLL_QUIET_MS.actions / 1000}s (${POLL_QUIET_MS.security / 1000}s for Security),
                            and running Actions are checked every ${POLL_ACTIVE_CI_MS / 1000}s.
                            Safe shared grants may run later.
+                           A shared change check can refresh
+                           selected Issues or Pull requests sooner.
   --tab <name>             Tab to start on: ${TAB_KEYS.join(", ")}.
-  --background <mode>      ${BACKGROUND_MODES.join(" or ")} (default on-demand).
-                           on-demand watches active Actions; other tabs refresh
+  --background <mode>      ${BACKGROUND_MODES.join(" or ")} (default all).
+                           all refreshes every data tab. In standalone mode a
+                           shared check detects changes to Issues and Pull requests.
+                           on-demand watches active Actions. Other tabs refresh
                            when opened or with r, then keep cached results.
-                           all polls every tab; off polls the selected tab.
-                           \`off\` never requests data
+                           off polls the selected tab. It never requests data
                            for a tab you are not looking at; its count stays at
                            the last known value and visibly ages.
                            In standalone mode, when the terminal reports focus,
@@ -12593,11 +12896,12 @@ Run it from inside a locally cloned GitHub repository; the repo is inferred
 from the git remote, the same way \`gh\` does it. Requires the \`gh\` CLI
 (2.20 or newer), authenticated via \`gh auth login\`.
 
-By default, active Actions is considered every ${REFRESH_MS / 1000}s while its
-content is changing, then every ${POLL_QUIET_MS.actions / 1000}s once two checks in a row come back
-unchanged. Secondary tabs check on opening or r and retain cached results.
-With --background all, inactive tabs are considered about every
-${Math.max(REFRESH_MS * BACKGROUND_EVERY, POLL_BACKGROUND_MS.actions) / 1000}s (Security is slower). Quota-consuming
+By default every data tab refreshes. Active Actions checks every ${REFRESH_MS / 1000}s while
+its content changes, then every ${POLL_QUIET_MS.actions / 1000}s after two unchanged checks.
+Standalone panes share one change check for Issues and Pull requests. Hidden
+lists refresh when they change and at least every ${LIST_KEYS_MAX_AGE_MS / 60_000} minutes when quota allows.
+With --background on-demand, secondary tabs check on opening or r and keep
+cached results. With --background off, only the selected tab polls. Quota-consuming
 calls still need a shared, resource-specific grant that preserves a hard reserve.
 Scheduled checks and manual refresh do not bypass that safety check: neither
 refresh key can spend past the reserve.
@@ -14379,9 +14683,9 @@ function shouldCheckpointFreshness({ persistedAt, completedAt }) {
 // to an independent request: that would defeat its only security property.
 const ACQUISITION_CLAIM_TTL_MS = 45_000;
 const ACQUISITION_UNSTARTED_DEADLINE_MS = 2 * GOVERNOR_LEASE_TTL_MS;
-// Lists and Security have at most three sequential requests. Each may wait
-// for the shared HTTP permit and then spend a full gh timeout; the two nested
-// requests may also spend the bounded governor admission wait.
+// Allow three HTTP permit waits and gh timeouts, plus two ordinary admission
+// waits. A scrolled-for page can spend more of this same overall deadline
+// waiting for its lane slot.
 const ACQUISITION_STARTED_DEADLINE_MS =
   3 * (HTTP_PERMIT_MAX_MS + GH_TIMEOUT_MS) + 2 * GOVERNOR_ADMISSION_WAIT_MS;
 
@@ -14397,6 +14701,7 @@ const ACQUISITION_MAX_ENTITY_BYTES = 1024 * 1024;
 const ACQUISITION_MAX_ENTITIES = 512;
 const ACQUISITION_MAX_LIVE_TARGETS = 32;
 const ACQUISITION_MAX_SUBSCRIPTIONS = 128;
+const ACQUISITION_BACKGROUND_SUBSCRIPTION_LIMIT = 96;
 const ACQUISITION_READ_MAX_ATTEMPTS = 24;
 const ACQUISITION_READ_MAX_MS = 1_500;
 let acquisitionTempSequence = 0;
@@ -14475,6 +14780,23 @@ function settleAcquisitionWaiters(state, queryKey, generation, at) {
   acquisitionMetricState(state).queueWaitMs += queueWaitMs;
 }
 
+function recordListRowFailure(record, metrics, at) {
+  if ((record.query.resource === "issues" || record.query.resource === "prs") && metrics?.httpRequests > 0) {
+    record.lastRowFailureAt = at;
+    return at;
+  }
+  return null;
+}
+
+function latestListRowFailure(records) {
+  const times = records.map(([, record]) => record.lastRowFailureAt).filter(Number.isFinite);
+  return times.length ? Math.max(...times) : null;
+}
+
+function listRowRetryAt(resource, failureAt, floorMs) {
+  return failureAt + pollPolicyInterval({ tab: resource, floorMs, demand: "inactive" });
+}
+
 function settleInvalidAcquisitionPublication(state, record, claim, requestMetrics, receipts, at) {
   const normalized = requestMetrics ?? {};
   addAcquisitionRequestMetrics(state, {
@@ -14482,6 +14804,7 @@ function settleInvalidAcquisitionPublication(state, record, claim, requestMetric
     failedRequests: Math.max(1, normalized.failedRequests ?? 0),
   });
   settleAcquisitionWaiters(state, record.query.queryKey, claim.generation, at);
+  recordListRowFailure(record, normalized, at);
   record.claim = null;
   record.hold = { reason: "primary", at };
   record.lastUsedAt = at;
@@ -14713,6 +15036,7 @@ function admitAcquisitionRepositoryIdentity(state, evidence) {
     claim: { ...claimed, generation: generation + 1 },
     snapshot,
     hold: related.map(([, record]) => record.hold).find(Boolean) ?? null,
+    lastRowFailureAt: latestListRowFailure(related),
     lastUsedAt: Math.max(...related.map(([, record]) => record.lastUsedAt)),
   };
   const remapped = {};
@@ -14848,6 +15172,7 @@ function normalizeAcquisitionSnapshot(raw, query, generation, producerEpoch) {
     queryKey: query.queryKey,
     generation,
     rows,
+    totalCount: Number.isSafeInteger(raw.totalCount) && raw.totalCount >= 0 ? raw.totalCount : null,
     pageInfo,
     raw: acquisitionContentRaw(query.resource, { rows, truncated: raw.meta.truncated,
       hasNextPage: pageInfo?.hasNextPage, notes: securityNotes, blind: raw.securityBlind }),
@@ -14996,7 +15321,10 @@ function normalizeAcquisitionStore(raw) {
     if (value.snapshot !== null && !snapshot) return null;
     const hold = normalizeAcquisitionHold(value.hold);
     if (value.hold !== undefined && value.hold !== null && hold === null) return null;
-    state.queries[key] = { query, generation: value.generation, claim, snapshot, hold, lastUsedAt: value.lastUsedAt };
+    const lastRowFailureAt = value.lastRowFailureAt ?? null;
+    if (lastRowFailureAt !== null && !(Number.isSafeInteger(lastRowFailureAt) && lastRowFailureAt >= 0)) return null;
+    state.queries[key] = { query, generation: value.generation, claim, snapshot, hold, lastRowFailureAt,
+      lastUsedAt: value.lastUsedAt };
   }
   for (const [id, value] of Object.entries(raw.subscriptions)) {
     const demand = normalizeAcquisitionDemand(value?.demand);
@@ -15204,10 +15532,14 @@ function acquisitionOwnerStatus(pid, kill) {
   }
 }
 
+function acquisitionSubscriptionLive(subscription, at, kill) {
+  return subscription.expiresAt > at || acquisitionOwnerStatus(subscription.pid, kill) !== "dead";
+}
+
 function reapAcquisitionSubscriptions(state, at, kill) {
   let removed = 0;
   for (const [id, subscription] of Object.entries(state.subscriptions)) {
-    if (subscription.expiresAt > at || acquisitionOwnerStatus(subscription.pid, kill) !== "dead") continue;
+    if (acquisitionSubscriptionLive(subscription, at, kill)) continue;
     delete state.subscriptions[id];
     removed += 1;
   }
@@ -15307,6 +15639,20 @@ function createAcquisitionEngine({
   const load = () => storage?.load
     ? storage.load({ now: now(), path })
     : loadAcquisitionMetadata(path);
+
+  function liveTargets({ host, accessKey }) {
+    const metadata = load();
+    if (!metadata.ok) return [];
+    const targets = new Set();
+    const at = now();
+    for (const subscription of Object.values(metadata.value.subscriptions)) {
+      const query = metadata.value.queries[subscription.queryKey]?.query;
+      if (query?.host === host && query.accessKey === accessKey && acquisitionSubscriptionLive(subscription, at, kill)) {
+        targets.add(query.repository.toLowerCase());
+      }
+    }
+    return [...targets].sort();
+  }
 
   function loadRecordSnapshot(record) {
     return storage ? { ok: true, value: record?.snapshot ?? null } : readAcquisitionSnapshot(path, record);
@@ -15414,12 +15760,12 @@ function createAcquisitionEngine({
     timer?.unref?.();
   }
 
-  function subscribe(queryInput, demandInput, callback = null, { resumeFreshSnapshot = false } = {}) {
+  function subscribe(queryInput, demandInput, callback = null, { resumeFreshSnapshot = false, backgroundLimit = false } = {}) {
     if (closing) return { ok: false, reason: "closed" };
     const demand = normalizeAcquisitionDemand(demandInput);
     const preliminaryKey = acquisitionQueryKey(queryInput);
     if (!preliminaryKey || !demand || callback !== null && typeof callback !== "function" ||
-        typeof resumeFreshSnapshot !== "boolean") {
+        typeof resumeFreshSnapshot !== "boolean" || typeof backgroundLimit !== "boolean") {
       return { ok: false, reason: "invalid" };
     }
     const id = createId("acquisition-subscription", preliminaryKey, local.size);
@@ -15467,6 +15813,7 @@ function createAcquisitionEngine({
           claim: null,
           snapshot: loaded.value ? { ...loaded.value, queryKey: canonicalKey, generation } : null,
           hold: holds[0] ?? null,
+          lastRowFailureAt: latestListRowFailure(matching),
           lastUsedAt: Math.max(...matching.map(([, record]) => record.lastUsedAt)),
         };
         for (const [key] of matching) delete state.queries[key];
@@ -15487,7 +15834,11 @@ function createAcquisitionEngine({
       const [queryKey, existingMatch] = matching[0] ?? [canonicalKey, null];
       const query = existingMatch?.query ?? canonicalQuery;
       if (!query) return { ok: false, reason: "invalid" };
-      if (Object.keys(state.subscriptions).length >= ACQUISITION_MAX_SUBSCRIPTIONS) {
+      const occupied = Object.keys(state.subscriptions).length;
+      if (backgroundLimit && !demand.active && occupied >= ACQUISITION_BACKGROUND_SUBSCRIPTION_LIMIT) {
+        return { ok: false, reason: "background-capacity" };
+      }
+      if (occupied >= ACQUISITION_MAX_SUBSCRIPTIONS) {
         return { ok: false, reason: "capacity" };
       }
       const liveTargets = new Set(Object.values(state.subscriptions).map((subscription) =>
@@ -15509,9 +15860,13 @@ function createAcquisitionEngine({
         return { ok: false, reason: "capacity" };
       }
       const queryRecord = state.queries[queryKey];
+      // A late list subscriber can start at the shared generation. Its first
+      // refresh still checks the requested age, page count and force flag.
+      const reuseList = (query.resource === "issues" || query.resource === "prs") &&
+        queryRecord.snapshot && !queryRecord.hold;
+      const resume = reuseList || (resumeFreshSnapshot && queryRecord.snapshot?.nextDueAt > now());
       const requestedGeneration = queryRecord.claim?.generation ??
-        (resumeFreshSnapshot && queryRecord.snapshot?.nextDueAt > now()
-          ? queryRecord.generation : queryRecord.generation + 1);
+        (resume ? queryRecord.generation : queryRecord.generation + 1);
       state.subscriptions[id] = {
         pid,
         nonce,
@@ -15534,7 +15889,9 @@ function createAcquisitionEngine({
     // first so every failure still has a cleanup owner, then follow the
     // subscription ID in fresh metadata rather than the old query key.
     local.set(id, { nonce, queryKey: result.value.queryKey, callback, generation: 0,
-      claimNonce: null, pending: null });
+      claimNonce: null, pending: null,
+      openingListGeneration: !resumeFreshSnapshot && demand.active && ["issues", "prs"].includes(queryInput.resource)
+        ? result.value.snapshot?.generation : null });
     ensureTimer();
     const deadline = performance.now() + ACQUISITION_READ_MAX_MS;
     for (let attempt = 0; attempt < ACQUISITION_READ_MAX_ATTEMPTS &&
@@ -15650,6 +16007,7 @@ function createAcquisitionEngine({
         record.claim = previousClaim;
         return { value: { ok: false, reason: "capacity", retryClaim: effectiveClaim, remapped } };
       }
+      record.lastRowFailureAt = null;
       addAcquisitionRequestMetrics(state, requestMetrics);
       settleAcquisitionWaiters(state, record.query.queryKey, effectiveClaim.generation, now());
       return { value: { ok: true, value: { role: "producer", snapshot,
@@ -15719,7 +16077,9 @@ function createAcquisitionEngine({
       record.claim = null;
       record.hold = { reason: hold, at: now() };
       record.lastUsedAt = now();
-      return { value: { ok: true, value: true, definitive: true } };
+      const lastRowFailureAt = recordListRowFailure(record, requestMetrics, record.hold.at);
+      return { value: { ok: true, value: true, definitive: true,
+        ...(lastRowFailureAt === null ? {} : { lastRowFailureAt }) } };
     });
     const rawResult = result.ok ? result.value : result;
     const { definitive: _definitive, ...value } = rawResult;
@@ -15814,7 +16174,7 @@ function createAcquisitionEngine({
       ? { ok: true } : { ok: false, reason: "stale" };
   }
 
-  async function refresh(id, { force = false, acquire = null, claim = null, publish: publication,
+  async function refresh(id, { force = false, newerThan, backgroundList = false, acquire = null, claim = null, publish: publication,
     cancel: cancellation = null, failure = null, started = null } = {}) {
     const item = local.get(id);
     if (!item && cancellation !== null && isRecord(cancellation)) {
@@ -15841,7 +16201,8 @@ function createAcquisitionEngine({
       const queryKey = subscription?.queryKey;
       const record = state.queries[queryKey];
       if (!subscription || subscription.nonce !== item.nonce || !record) return { ok: false, reason: "stale" };
-      const requestedGeneration = force
+      const olderSnapshot = Number.isFinite(newerThan) && (!record.snapshot || record.snapshot.lastSuccessAt < newerThan);
+      const requestedGeneration = force || olderSnapshot
         ? Math.max(subscription.requestedGeneration,
           record.claim?.generation ?? record.generation + 1)
         : subscription.requestedGeneration;
@@ -15849,10 +16210,33 @@ function createAcquisitionEngine({
       if (demandChanged) {
         subscription.requestedGeneration = requestedGeneration;
       }
-      if (requestedGeneration <= record.generation && record.snapshot?.nextDueAt > now()) {
-        return { changed: reaped > 0 || demandChanged,
-          value: { role: "follower", reason: "fresh", queryKey, snapshot: record.snapshot,
-            sharingCount: acquisitionSharingCount(state, queryKey) } };
+      // A caller with an explicit row-age requirement can reuse a sibling's
+      // publication after the ordinary timed deadline has passed.
+      // The first publication a newly selected list pane inherits may have
+      // been scheduled by a hidden pane. Its next local poll must use the
+      // selected pane's floor. Later publications reflect the shared demand.
+      const openingExpired = subscription.demand.active && record.generation === item.openingListGeneration &&
+        record.snapshot.lastSuccessAt + subscription.demand.floorMs <= now();
+      const fresh = !openingExpired && (Number.isFinite(newerThan)
+        ? record.snapshot?.lastSuccessAt >= newerThan
+        : record.snapshot?.nextDueAt > now());
+      let snapshot = record.snapshot;
+      if (requestedGeneration <= record.generation && fresh) {
+        const pages = subscription.demand.pages;
+        let covered = true;
+        if (pages > 1 && (record.query.resource === "issues" || record.query.resource === "prs")) {
+          const loaded = loadRecordSnapshot(record);
+          if (!loaded.ok) return loaded;
+          if (loaded.replaced) return { ok: false, reason: "stale" };
+          snapshot = loaded.value;
+          const pageInfo = snapshot?.pageInfo;
+          covered = pageInfo?.loadedPages >= pages || pageInfo?.hasNextPage === false;
+        }
+        if (covered) {
+          return { changed: reaped > 0 || demandChanged,
+            value: { role: "follower", reason: "fresh", queryKey, snapshot,
+              sharingCount: acquisitionSharingCount(state, queryKey) } };
+        }
       }
       if (record.claim) {
         const absoluteDeadline = acquisitionClaimDeadline(record.claim);
@@ -15867,7 +16251,18 @@ function createAcquisitionEngine({
           }
           return { changed: reaped > 0 || demandChanged || joined,
             value: { role: "follower", reason: expired ? `owner-${owner}` : "claimed",
-            queryKey, snapshot: record.snapshot, sharingCount: acquisitionSharingCount(state, queryKey) } };
+            queryKey, snapshot, sharingCount: acquisitionSharingCount(state, queryKey) } };
+        }
+      }
+      const checkedAt = now();
+      if (backgroundList && !force && !subscription.demand.active &&
+          Number.isFinite(record.lastRowFailureAt) && record.lastRowFailureAt <= checkedAt &&
+          record.lastRowFailureAt >= (record.snapshot?.lastSuccessAt ?? 0)) {
+        const retryAt = listRowRetryAt(record.query.resource, record.lastRowFailureAt, subscription.demand.floorMs);
+        if (checkedAt < retryAt) {
+          return { changed: reaped > 0 || demandChanged,
+            value: { role: "follower", reason: "row-retry", retryAt, queryKey, snapshot,
+              sharingCount: acquisitionSharingCount(state, queryKey) } };
         }
       }
       const nonce = createId("acquisition-claim", queryKey, record.generation + 1);
@@ -15884,12 +16279,12 @@ function createAcquisitionEngine({
       subscription.waitingSinceAt = null;
       record.lastUsedAt = now();
       return { value: { role: "producer", nonce, generation: record.claim.generation,
-        queryKey, query: record.query, snapshot: record.snapshot,
+        queryKey, query: record.query, snapshot,
         demand: aggregateAcquisitionDemand(state, queryKey),
         sharingCount: acquisitionSharingCount(state, queryKey) } };
     });
     if (claimed.ok && claimed.value?.queryKey) item.queryKey = claimed.value.queryKey;
-    if (claimed.ok && claimed.value?.snapshot) {
+    if (claimed.ok && claimed.value?.snapshot && !Array.isArray(claimed.value.snapshot.rows)) {
       const record = claimed.state.queries[claimed.value.queryKey];
       const loadedSnapshot = loadRecordSnapshot(record);
       if (!loadedSnapshot.ok) return loadedSnapshot;
@@ -16058,6 +16453,7 @@ function createAcquisitionEngine({
     subscribe,
     updateDemand,
     refresh,
+    liveTargets,
     currentClaim,
     unsubscribe,
     inspect,
@@ -16114,12 +16510,14 @@ function pollPolicyInterval({
   inProgressCI = false,
   background = "all",
   requested = false,
+  keyed = false,
 }) {
   if (background === "on-demand" &&
       (demand !== "active" || (tab !== "actions" && !requested))) return Number.POSITIVE_INFINITY;
   if (demand === "none") return Number.POSITIVE_INFINITY;
   if (demand === "inactive") {
     if (background === "off") return Number.POSITIVE_INFINITY;
+    if (keyed && (tab === "issues" || tab === "prs")) return LIST_KEYS_MAX_AGE_MS;
     return Math.max(BACKGROUND_EVERY * floorMs, pick(POLL_BACKGROUND_MS, tab, 0));
   }
   // Work in flight outranks the quiet counter: a repository whose list has not
@@ -16132,7 +16530,7 @@ function pollPolicyInterval({
 // A published snapshot needs a finite freshness hint even when this pane has
 // no automatic wake for the inactive source. The local polling policy stays off.
 function acquisitionPublicationDeadline(completedAt,policy){
-  const interval=pollPolicyInterval(policy);
+  const interval=pollPolicyInterval({...policy,keyed:false});
   return completedAt+(Number.isFinite(interval)?interval:pollPolicyInterval({...policy,demand:'active',background:'all'}));
 }
 
@@ -16266,6 +16664,7 @@ function pollSchedule({
       unchangedCount: states[key]?.unchangedCount ?? 0,
       inProgressCI: states[key]?.inProgressCI === true,
       requested: states[key]?.requested === true,
+      keyed: states[key]?.keyed === true,
       background,
     });
     if (!Number.isFinite(step)) {
@@ -16290,7 +16689,11 @@ function pollSchedule({
       backgroundTaken = true;
       nextBackgroundIndex = (backgroundKeys.indexOf(key) + 1) % backgroundKeys.length;
     }
-    due.push({ key, kind: isActive ? "active" : "background" });
+    // At a long floor the shared timed deadline can exceed the local age
+    // limit. A timestamp lets another pane's intervening publication satisfy both.
+    const keyedHidden = !isActive && background === "all" && states[key]?.keyed && (key === "issues" || key === "prs");
+    const newerThan = Math.max(states[key]?.keyDue ?? 0, keyedHidden ? nowMs - LIST_KEYS_MAX_AGE_MS + 1 : 0);
+    due.push({ key, kind: isActive ? "active" : "background", ...(newerThan > 0 ? { newerThan } : {}) });
     next[key] = nowMs + step;
   }
   return {
@@ -16402,6 +16805,17 @@ function tabEpochChanged(previous, next, key) {
     costs[resource] > 0 && previous[resource] !== next[resource]);
 }
 
+function pollDeadlineAfterEpochChange({ previous, next, key, dueAt, nowMs, floorMs, keyedHidden, lastOkAt, keyDue }) {
+  if (!tabEpochChanged(previous, next, key)) return dueAt;
+  if (!keyedHidden) return nowMs + 1;
+  // GitHub can alternate healthy budget windows. A new epoch releases an
+  // overdue list, but does not make an unchanged list or a recent change due.
+  const intervalMs = keyDue > lastOkAt
+    ? Math.min(LIST_KEYS_MAX_AGE_MS, pollPolicyInterval({ tab: key, floorMs, demand: "inactive" }))
+    : LIST_KEYS_MAX_AGE_MS;
+  return Math.min(dueAt, keyedListDueAt({ nowMs: nowMs + 1, lastOkAt, intervalMs }));
+}
+
 function governorDataReady(refreshResult, snapshot, activeKey, nowMs) {
   const costs = tabRequestCost(activeKey);
   if (!costs) return false;
@@ -16426,6 +16840,12 @@ function governorTabControlReady(snapshot, key, nowMs) {
 
 function governorControlRetryAt(nowMs, floorMs) {
   return nowMs + Math.min(floorMs, 1000);
+}
+
+function undispatchedRowRetryAt(error, dueAt, nowMs, floorMs) {
+  if (!Number.isFinite(dueAt) || error?.coordinationReason !== "transport-busy" ||
+      error.notStarted !== true || error.httpStarted === true || (error.requestMetrics?.httpRequests ?? 0) !== 0) return null;
+  return Math.min(dueAt, governorControlRetryAt(nowMs, floorMs));
 }
 
 function createInitialPollWake(scheduler) {
@@ -16695,7 +17115,7 @@ const RECOVERY_COPY = Object.freeze({
   unavailable: ["Repository or endpoint unavailable", "Check the selected repository and permissions", "Repo; check access"],
   "source-incomplete": ["GitHub response incomplete", "Retry source observation automatically", "Incomplete; retry"],
   "unknown-scope": ["GitHub account scope unavailable", "Run gh auth status; retry when identity is verified", "Login; gh auth status"],
-  "backup-conflict": ["Governor backup conflicts", "Preserve the .pre-v8.backup under an unused archival filename before retry; keep the shared quota ledger", "Backup conflict; preserve"],
+  "backup-conflict": ["Governor backup conflicts", "Preserve the reported backup under an unused archival filename before retry; keep the shared quota ledger", "Backup conflict; preserve"],
   "version-mismatch": ["Coordination protocol requires an update", "Update gh-glance. Restart all gh-glance panes with the new version; keep the shared quota ledger", "Old pane; restart"],
   "unsafe-permissions": ["Local coordination permissions are unsafe", "Run gh-glance --doctor; repair directory permissions", "Permissions; doctor"],
   "disk-full": ["Local coordination storage is full", "Run gh-glance --doctor; free local storage", "Disk full; doctor"],
@@ -18044,9 +18464,10 @@ async function runAdmittedOperation({
   // the same time the governor scheduled the slot on.
   now = Date.now,
   wait = (ms, waitSignal) => abortableDelay(ms, waitSignal),
+  admit = admitGovernorOperation,
 }) {
   const attempt = await resolveGovernorAdmission({
-    scope, leaseId, operation, priority, signal, waitMs, now, wait,
+    scope, leaseId, operation, priority, signal, waitMs, now, wait, admit,
   });
   const { admitted } = attempt;
   if (!attempt.started) {
@@ -18102,7 +18523,12 @@ async function runAdmittedOperation({
   }
 }
 
-function pollResultTransition({ key, previousRaw, raw, parse, limit, completedAt }) {
+function pollResultTransition({ key, previousRaw, raw, parse, limit, completedAt, interruptedAtRows, previousRowCount }) {
+  // A partial traversal cannot replace a wider observation. Keep its rows and
+  // observation time together until a walk covers the demand or reaches the end.
+  if (Number.isSafeInteger(interruptedAtRows) && interruptedAtRows < previousRowCount) {
+    return { kind: "partial", nextRaw: null };
+  }
   if (previousRaw === raw) return { kind: "unchanged", completedAt };
   let value;
   try {
@@ -19879,6 +20305,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         ]
       : securityNotes;
   const admittedCadenceRef = useRef({});
+  const listTotalsRef = useRef({});
   // Last *successful* poll per tab, wall-clock. Wall-clock on purpose: a laptop
   // sleeping is exactly the gap this is meant to report, and a monotonic clock
   // does not advance across suspend. Never written on the failure path, or a
@@ -21145,12 +21572,12 @@ function App({ onCreateRemote = () => {} } = {}) {
               });
           if (terminal.status === "retryable") recordRuntimeRecovery(key, "receipt-retry");
           if (terminal.status === "blocked" || terminal.status === "compacted") {
-            failAcquisition(acquisition, { requestMetrics: acquisitionRequestMetrics(result), hold: "primary" });
+            failAcquisition(key, acquisition, { requestMetrics: acquisitionRequestMetrics(result), hold: "primary" });
             pauseCoordination(key, terminalizationRecoveryCode(terminal), null, true);
             return;
           }
           if (!currentAccess()) {
-            failAcquisition(acquisition, {
+            failAcquisition(key, acquisition, {
               requestMetrics: acquisitionRequestMetrics(result),
               hold: "disconnected",
             });
@@ -21170,6 +21597,7 @@ function App({ onCreateRemote = () => {} } = {}) {
           if (acquisition) {
             acquisition.capabilities = result.capabilities ?? {};
             acquisition.repositoryIdentity = result.repositoryIdentity;
+            acquisition.totalCount = result.totalCount;
             acquisition.requestMetrics = acquisitionRequestMetrics(result);
           }
           // Identical payload: skip the parse *and* the state update. Returning
@@ -21195,6 +21623,8 @@ function App({ onCreateRemote = () => {} } = {}) {
           const transition = pollResultTransition({
             key,
             previousRaw: rawRef.current[key],
+            interruptedAtRows: result.interruptedAtRows,
+            previousRowCount: Math.max(dataRef.current[key]?.length ?? 0, acquisition?.previousRowCount ?? 0),
             raw,
             parse,
             limit,
@@ -21204,9 +21634,9 @@ function App({ onCreateRemote = () => {} } = {}) {
           // the last-good rows and freshness clock, and clear the raw comparison
           // so the next admitted tick parses its response instead of taking the
           // identical-output fast path.
-          if (transition.kind === "unusable") {
+          if (transition.kind === "unusable" || transition.kind === "partial") {
             recordRuntimeRecovery(key, "source-incomplete", { origin: "source" });
-            failAcquisition(acquisition, {
+            failAcquisition(key, acquisition, {
               requestMetrics: acquisition?.requestMetrics ?? {},
               hold: "primary",
             });
@@ -21221,7 +21651,7 @@ function App({ onCreateRemote = () => {} } = {}) {
           // retry is parsed instead of taking the identical-payload fast path.
           if (transition.kind === "blind") {
             recordRuntimeRecovery(key, "security-incomplete", { origin: "source" });
-            failAcquisition(acquisition, {
+            failAcquisition(key, acquisition, {
               requestMetrics: acquisition?.requestMetrics ?? {},
               hold: "primary",
             });
@@ -21259,6 +21689,8 @@ function App({ onCreateRemote = () => {} } = {}) {
             pauseCoordination(key, publication.reason, null, true);
             return;
           }
+          if (completedAt >= keyDue[key]) delete keyDue[key];
+          if (key === "issues" || key === "prs") listTotalsRef.current[key] = result.totalCount ?? null;
           unchangedPolls[key] = publicationView.unchangedCount;
           rescheduleTab(key, completedAt, {
             actionRows: key === "actions" && transition.kind === "changed" ? transition.data : undefined,
@@ -21305,19 +21737,30 @@ function App({ onCreateRemote = () => {} } = {}) {
           });
         })
         .catch((err) => {
-          failAcquisition(acquisition, {
+          failAcquisition(key, acquisition, {
             requestMetrics: err?.requestMetrics ?? {},
             hold: acquisitionFailureHold(err),
           });
           const terminal = queueTerminalization(settlementScope, scope.receiptCapability, {
             outcome: governorOutcomeForError(err),
+            neverStarted: err?.notStarted === true,
             observations: err?.budgetObservations ?? [],
           });
           if (terminal.status === "retryable") recordRuntimeRecovery(key, "receipt-retry");
           if (terminal.status === "blocked" || terminal.status === "compacted") {
             pauseCoordination(key, terminalizationRecoveryCode(terminal), null, true);
           }
-          if (cancelled || !currentAccess() || err?.name === "AbortError") return;
+          if (cancelled || !currentAccess()) return;
+          // A receipt or claim lock can be busy after admission but before gh starts.
+          // Keep the row poll eligible even when no advisory key read is available.
+          if ((key === "issues" || key === "prs") && terminal.status !== "blocked" && terminal.status !== "compacted") {
+            const retryAt = undispatchedRowRetryAt(err, pollDueAt[key], Date.now(), runtime.refreshMs);
+            if (retryAt !== null) {
+              pollDueAt[key] = retryAt;
+              armWake("data", retryAt, dataWake);
+            }
+          }
+          if (err?.name === "AbortError") return;
           // Preserve both the verdict and the bounded raw error in state. The
           // renderer translates recognized verdicts at draw time, which lets a
           // later repository/account context refine the one-line remedy without
@@ -21457,9 +21900,72 @@ function App({ onCreateRemote = () => {} } = {}) {
     const acquisitionSubscriptions = new Map();
     // One-shot demand survives admission delays, but ends when an observation arrives.
     const requestedTabs = new Map();
+    const keyDue = {};
+    let keysView = null;
+    let keysCheckedAt = 0;
+    let keysController = null;
+    const keysJitter = process.pid % 2000;
+
+    function keyedTab(key, at = Date.now()) {
+      return (key === "issues" || key === "prs") && runtime.background === "all" &&
+        acquisitionSubscriptions.has(key) && Boolean(servingListKeyEntry(keysView, effectiveRuntimeRepository({ remoteUrls }), at));
+    }
+
+    async function runKeysWake() {
+      if (keysController || cancelled || !pollDeadlinesOpen || runtime.background !== "all" || !scope ||
+          registeredScopeHash !== scope.hash || identity()?.accessKey !== scope.accessKey) return;
+      const currentScope = scope;
+      keysController = new AbortController();
+      let next = Date.now() + LIST_KEYS_MIN_PERIOD_MS;
+      try {
+        let view = readListKeys(currentScope);
+        const now = Date.now();
+        if (view.nextDueAt <= now && !(view.claim?.leaseUntil > now &&
+            acquisitionOwnerStatus(view.claim.pid, process.kill.bind(process)) !== "dead")) {
+          const signal = AbortSignal.any([controller.signal, keysController.signal]);
+          view = await refreshListKeys(currentScope, leaseId, signal,
+            { targets: acquisitionEngine.liveTargets(currentScope) });
+        }
+        if (cancelled || scope !== currentScope || identity()?.accessKey !== currentScope.accessKey) return;
+        const at = Date.now();
+        const previous = { issues: keyedTab("issues", keysCheckedAt), prs: keyedTab("prs", keysCheckedAt) };
+        keysView = view;
+        keysCheckedAt = at;
+        const entry = servingListKeyEntry(view, effectiveRuntimeRepository({ remoteUrls }), at);
+        const active = TABS[activeIndexRef.current].key;
+        for (const key of ["issues", "prs"]) {
+          const serving = keyedTab(key, at);
+          const lastOkAt = lastOkRef.current[key];
+          if (key !== active && previous[key] !== serving && Number.isFinite(lastOkAt)) {
+            rescheduleTab(key, lastOkAt);
+          }
+          if (serving && listKeysVerdict({ entry: entry[key], observedAt: view.observedAt,
+            held: { rows: dataRef.current[key], total: listTotalsRef.current[key], lastSuccessAt: lastOkAt } }) === "changed") {
+            keyDue[key] = view.observedAt;
+            const intervalMs = pollPolicyInterval({ tab: key, floorMs: runtime.refreshMs, demand: "inactive" });
+            pollDueAt[key] = Math.min(pollDueAt[key], keyedListDueAt({ nowMs: at, lastOkAt, intervalMs, selected: key === active }));
+          }
+        }
+        armWake("data", Math.min(...Object.values(pollDueAt)), dataWake);
+        next = listKeysWakeAt(view, at, keysJitter);
+      } catch {
+        // Keys are advisory. A failed store inspection cannot pause a row acquisition.
+        next = Date.now() + LIST_KEYS_MIN_PERIOD_MS;
+      } finally {
+        keysController = null;
+        if (!cancelled && pollDeadlinesOpen && scope === currentScope) armWake("keys", next, runKeysWake);
+      }
+    }
+
+    function armKeysWake(at) {
+      if (runtime.background === "all" && pollDeadlinesOpen && !keysController && !Number.isFinite(wakeScheduler.at("keys"))) {
+        armWake("keys", at + 1000 + keysJitter, runKeysWake);
+      }
+    }
 
     function adoptAcquisitionSnapshot(key, snapshot, receipt = null) {
       if (!snapshot || cancelled) return;
+      if (snapshot.lastSuccessAt >= keyDue[key]) delete keyDue[key];
       if (requestedTabs.has(key) && !queuedManual.has(key) &&
           snapshot.lastSuccessAt >= requestedTabs.get(key)) {
         requestedTabs.delete(key);
@@ -21483,6 +21989,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         delete next[key];
         return next;
       });
+      if (key === "issues" || key === "prs") listTotalsRef.current[key] = snapshot.totalCount ?? null;
       const snapshotMeta = snapshot.meta ?? { at: snapshot.lastChangedAt, truncated: false };
       const receiptAge = Number.isFinite(receipt?.sourceAgeMs) ? Math.max(0, receipt.sourceAgeMs) : null;
       if (receiptAge === null) {
@@ -21662,7 +22169,7 @@ function App({ onCreateRemote = () => {} } = {}) {
       };
       if (!subscription) {
         const registered = acquisitionEngine.subscribe(query, demand, (snapshot) =>
-          adoptAcquisitionSnapshot(key, snapshot));
+          adoptAcquisitionSnapshot(key, snapshot), { backgroundLimit: true });
         if (!registered.ok) return registered;
         subscription = { ...registered.value, requestedKey: queryKey };
         acquisitionSubscriptions.set(key, subscription);
@@ -21693,6 +22200,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         .map(([entityKey_, entity]) => ({ key: entityKey_, etag: entity.etag, body: entity.body }));
       return {
         rows,
+        totalCount: acquisition.totalCount ?? null,
         pageInfo: {
           loadedPages: publicationView.pageState?.pages ?? 1,
           hasNextPage: publicationView.pageState?.hasNextPage === true,
@@ -21741,10 +22249,17 @@ function App({ onCreateRemote = () => {} } = {}) {
         : Promise.resolve({ ok: true });
     }
 
-    function failAcquisition(acquisition, failure) {
+    function failAcquisition(key, acquisition, failure) {
       if (acquisition) void acquisitionEngine.refresh(acquisition.id, {
         claim: acquisition.claim,
         failure,
+      }).then(result => {
+        if (!result.ok || !Number.isFinite(result.lastRowFailureAt) || cancelled ||
+            identity()?.accessKey !== acquisition.claim.accessKey || TABS[activeIndexRef.current].key === key || !keyedTab(key)) return;
+        // A quiet list's maximum-age check may also fail. Retry it on the timed cadence.
+        const retryAt = listRowRetryAt(key, result.lastRowFailureAt, runtime.refreshMs);
+        pollDueAt[key] = Math.min(pollDueAt[key], retryAt);
+        armWake("data", pollDueAt[key], dataWake);
       });
     }
 
@@ -21793,7 +22308,7 @@ function App({ onCreateRemote = () => {} } = {}) {
               force: item.force,
               catalog: workflowCatalogRef.current,
               pages: item.acquisition.demand?.pages ?? pageStateRef.current[key]?.pages ?? 1,
-              governor: { scope: transportScope, leaseId },
+              governor: { scope: transportScope, leaseId, pagePriority: item.manual ? "manual" : "background" },
               previousRaw: rawRef.current[key] ?? null,
             }),
             {
@@ -21841,6 +22356,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         unchangedCount: unchangedPolls[key],
         inProgressCI: key === "actions" && actionsInProgress(actionRows),
         requested: requestedTabs.has(key),
+        keyed: keyedTab(key),
         background: runtime.background,
       });
     }
@@ -21875,6 +22391,7 @@ function App({ onCreateRemote = () => {} } = {}) {
       }
       pollDueAt = opened;
       pollDeadlinesOpen = true;
+      armKeysWake(at);
       const current = identity();
       armInitialPoll({
         key: activeKey, rows: dataRef.current[activeKey], dueAt: opened[activeKey],
@@ -21949,6 +22466,7 @@ function App({ onCreateRemote = () => {} } = {}) {
     }
 
     function retireCurrentScope() {
+      keysController?.abort();
       ciControllerRef.current?.abort();attentionControllerRef.current?.abort();
       jevOperationRef.current=null;runtimeJevSession?.clear();
       setFeature(null);
@@ -21985,6 +22503,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         rawRef.current = {};
         entityRef.current.clear();
         lastOkRef.current = {};
+        listTotalsRef.current = {};
         // The workflow catalog is repository payload, not scheduling state, so
         // it is fenced with the rows rather than carried into whatever account
         // this pane now holds. The page counts go with it: demand measured
@@ -21998,6 +22517,10 @@ function App({ onCreateRemote = () => {} } = {}) {
         retainedAccessKey = null;
       }
       pendingBlockPublications.clear();
+      keysView = null;
+      delete keyDue.issues;
+      delete keyDue.prs;
+      wakeScheduler.clear("keys");
       pollDeadlinesOpen = false;
       pollDueAt = { ...NEVER_DUE };
       sharedSnapshotDueAt = { ...NEVER_DUE };
@@ -22222,7 +22745,7 @@ function App({ onCreateRemote = () => {} } = {}) {
     // shared engine for a new observation before the snapshot is due, without
     // the manual or forced semantics.
     async function requestTab(key, kind = "active",
-      { force = false, detachTransport = false, newGeneration = false } = {}) {
+      { force = false, detachTransport = false, newGeneration = false, newerThan } = {}) {
       const manual = kind === "manual";
       const signal = controller.signal;
       const monotonicNow = performance.now();
@@ -22282,6 +22805,10 @@ function App({ onCreateRemote = () => {} } = {}) {
       }
       const acquisitionSubscription = ensureAcquisitionSubscription(key, identity());
       if (!acquisitionSubscription?.ok) {
+        if (acquisitionSubscription?.reason === "background-capacity") {
+          pollDueAt[key] = nowMs + 30_000;
+          return { persisted: false, retry: false, kind, key };
+        }
         pauseCoordination(key, acquisitionSubscription?.reason ?? "acquisition-unavailable", null, true);
         return { persisted: false, retry: true, kind, key };
       }
@@ -22290,10 +22817,16 @@ function App({ onCreateRemote = () => {} } = {}) {
         // generation now. Only uppercase R sets transport `force` below and
         // drops validators; lowercase r and pagination remain conditional.
         force: manual || force || newGeneration,
+        newerThan,
+        backgroundList: kind === "background" && runtime.background === "all" && (key === "issues" || key === "prs"),
       });
       if (!ownership.ok) {
         pauseCoordination(key, ownership.reason, null, true);
         return { persisted: false, retry: true, kind, key };
+      }
+      if (ownership.value.reason === "row-retry") {
+        pollDueAt[key] = ownership.value.retryAt;
+        return { persisted: true, retry: false, kind, key };
       }
       setRuntimeAcquisitionHold(
         acquisitionEngine,
@@ -22321,7 +22854,9 @@ function App({ onCreateRemote = () => {} } = {}) {
           setTabGovernorDecision(key, null);
         }
         setTabWaiting(key, false);
-        rescheduleTab(key, nowMs);
+        const sharedAt = ownership.value.reason === "fresh" && kind === "background" && keyedTab(key)
+          ? ownership.value.snapshot?.lastSuccessAt : null;
+        rescheduleTab(key, sharedAt ?? nowMs);
         // A follower of an uncommitted claim must revisit that claim even when
         // its resource is healthy. The owner can die before this tab's normal
         // quiet/background cadence, and it has no local governor intent wake.
@@ -22332,6 +22867,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         id: acquisitionSubscription.value.id,
         queryKey: acquisitionSubscription.value.requestedKey ?? acquisitionSubscription.value.queryKey,
         demand: ownership.value.demand,
+        previousRowCount: ownership.value.snapshot?.rows.length ?? 0,
         claim: {
           nonce: ownership.value.nonce,
           generation: ownership.value.generation,
@@ -22821,13 +23357,15 @@ function App({ onCreateRemote = () => {} } = {}) {
           unchangedCount: unchangedPolls[key],
           inProgressCI: key === "actions" && actionsInProgress(),
           requested: requestedTabs.has(key),
+          keyed: keyedTab(key),
+          keyDue: keyDue[key],
         }])),
       });
       scheduledWakePolls = planned.due;
       pollDueAt = planned.dueAt;
       backgroundIndex = planned.backgroundIndex;
       const outcomes = await Promise.allSettled(
-        planned.due.map(({ key, kind }) => requestTab(key, kind, { detachTransport: true })),
+        planned.due.map(({ key, kind, newerThan }) => requestTab(key, kind, { detachTransport: true, newerThan })),
       );
       const retryAt = governorControlRetryAt(Date.now(), runtime.refreshMs);
       const retried = retryFailedPollBatch({ due: planned.due, outcomes,
@@ -22920,9 +23458,11 @@ function App({ onCreateRemote = () => {} } = {}) {
           heartbeatWake.start();
         } else if (controlEpochs !== null) {
           for (const key of TAB_KEYS) {
-            if (tabEpochChanged(controlEpochs, snapshot.value.epochs, key)) {
-              pollDueAt = { ...pollDueAt, [key]: checkedAt + 1 };
-            }
+            pollDueAt[key] = pollDeadlineAfterEpochChange({
+              previous: controlEpochs, next: snapshot.value.epochs, key, dueAt: pollDueAt[key],
+              nowMs: checkedAt, floorMs: runtime.refreshMs, keyedHidden: key !== activeKey && keyedTab(key, checkedAt),
+              lastOkAt: lastOkRef.current[key], keyDue: keyDue[key],
+            });
           }
         }
         controlEpochs = { ...snapshot.value.epochs };
@@ -22974,6 +23514,8 @@ function App({ onCreateRemote = () => {} } = {}) {
       run: () => {
         if (cancelled || remoteSetupRef.current) return;
         const at = Date.now();
+        if (keysController && identity()?.accessKey !== scope?.accessKey) keysController.abort();
+        armKeysWake(at);
         const clockCause = wallClockRecovery(lastWallAt, at, Math.min(runtime.refreshMs, 5_000));
         lastWallAt = at;
         for (const resource of RATE_RESOURCES) {
@@ -24146,9 +24688,11 @@ export {
   governorWakeTimes,
   governorControlReady,
   tabEpochChanged,
+  pollDeadlineAfterEpochChange,
   governorDataReady,
   governorTabControlReady,
   governorControlRetryAt,
+  undispatchedRowRetryAt,
   createWakeScheduler,
   createInitialPollWake,
   createRecurringWake,
@@ -24248,6 +24792,28 @@ export {
   attentionEligibleRows, projectAttentionView, attentionPanel, attentionDisplay, attentionSemanticIdentity,
   ATTENTION_BADGES, ATTENTION_QUESTION_VERSION, attentionManifest, attentionBatchVariables, normalizeAttentionBatch, buildAttention, buildAttentionJevRequest, fetchAttentionBatch,
   GRAPHQL_QUERIES,
+  GRAPHQL_KEYS_POINTS,
+  LIST_KEYS_PAIRS,
+  LIST_KEYS_MIN_PERIOD_MS,
+  LIST_KEYS_STALE_MS,
+  LIST_KEYS_MAX_AGE_MS,
+  LIST_KEYS_CLAIM_TTL_MS,
+  LIST_KEYS_FAILURE_RETRY_MS,
+  listKeysPath,
+  readListKeys,
+  claimListKeys,
+  publishListKeys,
+  listKeysServing,
+  keyedListDueAt,
+  listKeysWakeAt,
+  refreshListKeys,
+  LIST_KEYS_SLOTS,
+  listKeysQuery,
+  listKeyVariables,
+  parseListKeys,
+  listKeysVerdict,
+  ISSUE_ROW,
+  PR_ROW,
   GRAPHQL_PAGE_SIZE,
   GRAPHQL_PAGE_POINTS,
   GRAPHQL_OBSERVER_POINTS,
