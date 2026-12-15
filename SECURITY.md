@@ -6,7 +6,11 @@ Only the current release line receives security patches.
 
 | Version | Supported           |
 | ------- | ------------------- |
-| 0.18.x  | Yes                 |
+| 0.22.x  | Yes                 |
+| 0.21.x  | No                  |
+| 0.20.x  | No                  |
+| 0.19.x  | No                  |
+| 0.18.x  | No                  |
 | 0.17.x  | No                  |
 | 0.16.x  | No                  |
 | 0.15.x  | No                  |
