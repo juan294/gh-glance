@@ -1,4 +1,4 @@
-<!-- rpi-overlay: skill=rpi-fix-ci; written-against=e5a90fd252e8 -->
+<!-- rpi-overlay: skill=rpi-fix-ci; written-against=v2-50cdff0f79e726a826695021ec4773cc6b4b97d541f2eda8729494a902d9b74d -->
 # Project overlay for rpi-fix-ci
 
 ## Procedure
