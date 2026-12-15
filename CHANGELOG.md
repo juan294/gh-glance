@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-15
+
+### Fixed
+
+- In standalone mode, a manual refresh or queued check starts as soon as its request slot is due. Before, it could wait about one more second when the slot became due while the pane was preparing the request. Slots that are still in the future, rate-limit holds and polling intervals are unchanged.
+- After a rate-limit reset, a background tab no longer sends its request ahead of the selected tab's request that is already due on the same budget. A slot whose request has not started holds that priority for at most five seconds.
+
 ## [0.22.0] - 2026-12-11
 
 ### Changed
@@ -1524,7 +1531,8 @@ engineering, security, QA and UX. What follows is what changed as a result.
 - The `main` field from `package.json`. It advertised the file as importable,
   but importing it took over the terminal or exited the host process.
 
-[Unreleased]: https://github.com/juan294/gh-glance/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/juan294/gh-glance/compare/v0.22.1...HEAD
+[0.22.1]: https://github.com/juan294/gh-glance/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/juan294/gh-glance/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/juan294/gh-glance/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/juan294/gh-glance/compare/v0.19.4...v0.20.0

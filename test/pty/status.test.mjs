@@ -20,6 +20,7 @@ import {
   COORDINATION_NOTICE_AFTER_MS,
 } from "../../index.mjs";
 import { capture, captureAsync, isStatusLine, waitForAwk } from "./capture.mjs";
+import { holdCiAdmission } from "./ci-admission.mjs";
 import { seedKnownHeldIdentity } from "./fixtures/known-identity.mjs";
 
 // What one Actions fetch reserves. Read from the cost table rather than written
@@ -595,6 +596,8 @@ test("a future adapted check stays still, shows next, and then settles", (t) => 
     configHome: box.root,
     env: { GH_GLANCE_FIXTURE_STATE: box.statePath, GH_GLANCE_FIXTURE_PANE: "warm" },
   });
+  // The startup phase can already be due when the warm pane registers.
+  holdCiAdmission(box.root);
   const adapted = capture({
     cols: 80,
     rows: 24,
@@ -619,6 +622,7 @@ test("a future adapted check stays still, shows next, and then settles", (t) => 
   assert.ok(checkingAt > scheduledAt, statuses.join(" -> "));
   assert.equal(new Set(checkingMarkers).size, 1, "adapted automatic Checking animated");
   assert.ok(watchingAt > checkingAt, statuses.join(" -> "));
+  assert.equal(actionsRuns(box.read(), "adapted").length, 1);
   assert.equal(adapted.hasFullKeyHints, true);
 });
 
@@ -1212,6 +1216,7 @@ test("linear screen-reader polling omits adapted Checking but retains manual Che
     configHome: box.root,
     env: { GH_GLANCE_FIXTURE_STATE: box.statePath, GH_GLANCE_FIXTURE_PANE: "reader-warm" },
   });
+  holdCiAdmission(box.root);
   const reader = capture({
     cols: 80,
     rows: 24,
@@ -1223,6 +1228,7 @@ test("linear screen-reader polling omits adapted Checking but retains manual Che
       "i=0; current=$watching; while [ \"$current\" -le \"$watching\" ] && [ $i -lt 200 ]; " +
       `do i=$((i + 1)); sleep .1; current=$(${captureCount("Watching")}); ` +
       "done; " +
+      `${captureCount("Checking")} > "$XDG_CONFIG_HOME/checking-before-r"; ` +
       "printf r; " +
       waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Checking") { ok=1 }', 200) +
       "sleep .3; printf q",
@@ -1238,6 +1244,8 @@ test("linear screen-reader polling omits adapted Checking but retains manual Che
   assert.doesNotMatch(reader.raw, /\bWaiting\b/);
   assert.match(reader.raw, /Watching next (?:<1m|\d+m)/);
   assert.match(reader.raw, /Watching/);
+  assert.equal(readFileSync(join(box.root, "checking-before-r"), "utf8").trim(), "0",
+    "the screen reader announced an automatic check");
   assert.ok(reader.raw.indexOf("Checking") > reader.raw.indexOf("Watching"));
 });
 

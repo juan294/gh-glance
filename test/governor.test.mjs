@@ -70,6 +70,7 @@ import {
   heartbeatLease,
   inspectAdmittedHttpStart,
   inspectGovernor,
+  issueGovernorDispatch,
   maintainControlLease,
   admitGovernorOperation,
   queueTerminalization,
@@ -397,6 +398,94 @@ test("pending intents coalesce while persisted priorities compete", (t) => {
   const waitingBackground = readIntentDecision(box.scope, backgroundId, NOW + 1);
   assert.equal(waitingBackground.value.status, "waiting");
   assert.ok(waitingBackground.value.notBefore > activeReservation.notBefore);
+});
+
+function openGovernorLanes(t, owner, ...others) {
+  const box = sandbox(t);
+  for (const id of [owner, ...others]) assert.equal(registerLease(box.scope, lease(id)).ok, true);
+  publishInitial(box.scope, owner);
+  box.setNow(NOW + GOVERNOR_PHASE_WINDOW_MS + 1);
+  return box;
+}
+
+test("a due background tab waits for the earlier lane owner to dispatch", (t) => {
+  const owner = randomUUID();
+  const follower = randomUUID();
+  const box = openGovernorLanes(t, owner, follower);
+  const { scope } = box;
+  const active = registerIntent(scope, intent(randomUUID(), owner, box.now())).value;
+  assert.equal(active.notBefore, box.now());
+
+  // A different pane wakes at the next open slot while Actions still owns the first.
+  box.setNow(Math.ceil(inspectGovernor(scope, box.now()).value.budgets.core.laneNextAt));
+  const pendingId = randomUUID();
+  const security = registerIntent(scope, intent(pendingId, follower, box.now(), {
+    tab: "security", priority: "background", costs: operationCost("tab:security"),
+  })).value;
+  assert.equal(security.status, "waiting", "the active reservation is still scheduled");
+  assert.equal(security.reason, "priority");
+  assert.ok(security.retryAt > box.now());
+  const issues = registerIntent(scope, intent(randomUUID(), follower, box.now(), {
+    tab: "issues", priority: "background", costs: operationCost("tab:issues"),
+  })).value;
+  assert.equal(issues.notBefore, box.now(), "GraphQL has its own lane");
+  assert.equal(issues.status, "scheduled");
+
+  const started = startReservation(scope, active.reservationId, box.now()).value;
+  assert.equal(started.status, "started");
+  const before = readIntentDecision(scope, pendingId, box.now()).value;
+  assert.equal(before.status, "waiting", "the started receipt has no dispatch yet");
+  assert.equal(issueGovernorDispatch(scope, started.receiptCapability, "tab:actions-runs", box.now()).ok, true);
+  const after = readIntentDecision(scope, pendingId, box.now()).value;
+  assert.equal(after.status, "scheduled", "no need to wait for the response");
+  assert.equal(after.intentId, pendingId);
+  assert.equal(after.notBefore, box.now());
+});
+
+test("a setup start refused by a probe leaves no slot blocking a background tab", async (t) => {
+  const leaseId = randomUUID();
+  const box = openGovernorLanes(t, leaseId);
+  const { scope } = box;
+  const claim = claimNow(scope, leaseId, box.now());
+  let calls = 0;
+  const setup = await runAdmittedOperation({
+    scope, leaseId, operation: "setup:actions-workflows", priority: "manual", now: box.now,
+    waitMs: GOVERNOR_ADMISSION_WAIT_MS,
+    run: async () => { calls += 1; },
+  });
+  assert.equal(setup.skipped, true);
+  assert.equal(setup.decision.value.reason, "probe");
+  assert.equal(calls, 0);
+
+  box.setNow(box.now() + 1_000);
+  assert.equal(publishProbe(scope, leaseId, claim.value.nonce, budgets(), box.now(), "core").ok, true);
+  const security = registerIntent(scope, intent(randomUUID(), leaseId, box.now(), {
+    tab: "security", priority: "background", costs: operationCost("tab:security"),
+  })).value;
+  assert.equal(security.status, "scheduled", "setup abandoned its slot during the probe");
+  assert.equal(startReservation(scope, security.reservationId, box.now()).value.status, "started");
+  assert.deepEqual(Object.keys(inspectGovernor(scope, box.now()).value.reservations), [security.reservationId]);
+});
+
+test("heartbeats cannot keep an abandoned slot ahead of background work forever", (t) => {
+  const leaseId = randomUUID();
+  const box = openGovernorLanes(t, leaseId);
+  const { scope } = box;
+  const lost = registerIntent(scope, intent(randomUUID(), leaseId, box.now())).value;
+  const id = randomUUID();
+  box.setNow(Math.ceil(inspectGovernor(scope, box.now()).value.budgets.core.laneNextAt));
+  const pending = registerIntent(scope, intent(id, leaseId, box.now(), {
+    tab: "security", priority: "background", costs: operationCost("tab:security"),
+  })).value;
+  assert.equal(pending.reason, "priority");
+
+  box.setNow(lost.notBefore + GOVERNOR_PHASE_WINDOW_MS);
+  assert.equal(heartbeatLease(scope, leaseId, { core: 1, graphql: 0 }, box.now()).ok, true);
+  const resumed = readIntentDecision(scope, id, box.now()).value;
+  assert.equal(resumed.status, "scheduled", "the old slot stopped holding priority");
+  assert.equal(resumed.notBefore, box.now());
+  const state = inspectGovernor(scope, box.now()).value;
+  assert.equal(state.reservations[lost.reservationId].status, "scheduled", "the old charge remains");
 });
 
 test("only measured success can reduce the worst-case reservation", (t) => {

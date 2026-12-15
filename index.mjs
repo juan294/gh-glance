@@ -3526,6 +3526,19 @@ function scheduleIntents({
       0,
     ),
   ]));
+  // A prior grant leaves the intent queue before its pane wakes. Give it
+  // one phase window to start. A heartbeat can outlive an abandoned grant.
+  const awaitingDispatch = {};
+  function hasUndispatchedSlot(resource, epoch) {
+    return awaitingDispatch[resource] ??= reservations.some((prior) => {
+      if (prior.epochs?.[resource] !== epoch || !prior.costs?.[resource] ||
+          prior.notBefore > nowMs || !(leaseFor(leases, prior.leaseId)?.expiresAt > nowMs)) return false;
+      if (prior.status === "scheduled") return nowMs - prior.notBefore < GOVERNOR_PHASE_WINDOW_MS;
+      return prior.status === "started" && prior.receipt?.deadline > nowMs &&
+        prior.receipt.dispatches.length === 0;
+    });
+  }
+
   const updatedLanes = structuredClone(lanes);
   const updatedCursors = { ...cursors };
   const grants = [];
@@ -3607,9 +3620,11 @@ function scheduleIntents({
       // Keep its persisted intent until the slot arrives so each new planning
       // pass can apply priority to work that has not started yet.
       if (deferFutureBackground && priority === REQUEST_PRIORITIES.background &&
-          TAB_KEYS.includes(intent.tab) && notBefore > nowMs) {
+          TAB_KEYS.includes(intent.tab) && (notBefore > nowMs ||
+            resources.some((resource) => hasUndispatchedSlot(resource, decisions[resource].epoch)))) {
+        const retryAt = notBefore > nowMs ? notBefore : nowMs + 1_000;
         if (pass.record) denied.push({ intentId: intent.id, mode: "waiting",
-          reason: "priority", retryAt: notBefore, notBefore });
+          reason: "priority", retryAt, notBefore: retryAt });
         continue;
       }
 
@@ -18412,7 +18427,10 @@ async function resolveGovernorAdmission({
   cancel = cancelIntent,
   requireElapsed = false,
 }) {
-  let admitted = admit(scope, leaseId, operation, priority, now());
+  // An immediate start blocked by a probe returns a wait without an ID.
+  // Keep the ID here to release skipped work without changing retained retries.
+  const requestedId = governorId();
+  let admitted = admit(scope, leaseId, operation, priority, now(), requestedId);
   const scheduled = admitted.ok &&
     ["scheduled", "waiting"].includes(admitted.value?.status) &&
     typeof admitted.value.reservationId === "string" &&
@@ -18446,7 +18464,7 @@ async function resolveGovernorAdmission({
       typeof admitted.value?.reservationId === "string"
         ? admitted.value.reservationId.slice("reservation:".length)
         : scheduled?.reservationId?.slice("reservation:".length)
-    );
+    ) ?? (admitted.value?.status === "waiting" ? requestedId : null);
     if (validGovernorId(intentId)) cancel(scope, intentId, now());
   }
   return { admitted, scheduled, started };
@@ -22738,6 +22756,14 @@ function App({ onCreateRemote = () => {} } = {}) {
       }
     }
 
+    // Registration and pending reads can advance the clock under lock. Check
+    // each final reservation now, then let startReservation revalidate it.
+    function dueReservationTime(currentScope, decision, nowMs) {
+      if (decision.status !== "scheduled") return null;
+      const startAt = governorEffectiveTime(currentScope, nowMs);
+      return decision.notBefore > startAt ? null : startAt;
+    }
+
     // `manual` is the user asking now: it bypasses the scheduled deadline and
     // the tab's failure ladder. `force` is the separate, stronger request that
     // also drops validators -- the `R` key. `r` is manual and not forced, which
@@ -22929,7 +22955,8 @@ function App({ onCreateRemote = () => {} } = {}) {
         wasDeferred: false,
         ...sharedLaneEvidence(decision),
       });
-      if (decision.status !== "scheduled" || decision.notBefore > nowMs) {
+      const startAt = dueReservationTime(currentScope, decision, nowMs);
+      if (startAt === null) {
         const item = pending.get(key);
         if (item) item.wasDeferred = true;
         setTabGovernorDecision(key, visibleGovernorDecision(decision));
@@ -22942,7 +22969,7 @@ function App({ onCreateRemote = () => {} } = {}) {
         armFromState(nowMs);
         return Promise.resolve({ persisted: true, retry: false, kind, key });
       }
-      const started = startReservation(currentScope, decision.reservationId, nowMs);
+      const started = startReservation(currentScope, decision.reservationId, startAt);
       if (!started.ok) {
         pauseCoordination(key, started.reason);
         if (pendingFailureIsTerminal(started.reason)) {
@@ -22967,7 +22994,7 @@ function App({ onCreateRemote = () => {} } = {}) {
       const item = pending.get(key);
       if (!item) return { persisted: false, retry: false, kind, key };
       const transport = startPendingAcquisitionTransport(
-        key, item, currentScope, decision.reservationId, nowMs, signal, false,
+        key, item, currentScope, decision.reservationId, startAt, signal, false,
       );
       if (detachTransport) {
         // The scheduling single-flight owns admission, not the HTTP lifetime.
@@ -23276,7 +23303,8 @@ function App({ onCreateRemote = () => {} } = {}) {
           cancelPending(key, currentScope, nowMs);
           continue;
         }
-        if (decision.value.status !== "scheduled" || decision.value.notBefore > nowMs) {
+        const startAt = dueReservationTime(currentScope, decision.value, nowMs);
+        if (startAt === null) {
           item.wasDeferred = true;
           setTabGovernorDecision(key, visibleGovernorDecision({
             ...decision.value,
@@ -23286,7 +23314,7 @@ function App({ onCreateRemote = () => {} } = {}) {
           armWake("data", decision.value.retryAt ?? decision.value.notBefore ?? nowMs + runtime.refreshMs, dataWake);
           continue;
         }
-        const started = startReservation(currentScope, decision.value.reservationId, nowMs);
+        const started = startReservation(currentScope, decision.value.reservationId, startAt);
         if (!started.ok) {
           pauseCoordination(key, started.reason);
           if (pendingFailureIsTerminal(started.reason)) {
@@ -23313,7 +23341,7 @@ function App({ onCreateRemote = () => {} } = {}) {
           item,
           currentScope,
           decision.value.reservationId,
-          nowMs,
+          startAt,
           controller.signal,
           item.wasDeferred && !item.force,
         );
