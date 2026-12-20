@@ -360,3 +360,37 @@ test("a capture gives its stdin script the path and size that waitForScreen repl
   assert.equal(result.hasTabBar, true);
   assert.equal(result.exitCode, 0);
 });
+
+// Ink 8 repaints a frame that fills the viewport with a cursor home and an
+// erase down (homeAndEraseDown in ink/build/ink.js). Ink 7 wrote ESC[2J ESC[3J.
+const APP_ENTRY = `${ALT_ENTER}${ESC}[2J${ESC}[H`;
+const INK7_FULL_REPAINT = `${ESC}[2J${ESC}[3J${ESC}[H`;
+const INK8_FULL_REPAINT = `${ESC}[1;1H${ESC}[J`;
+
+test("a full repaint by the renderer counts as a full clear in the Ink 7 and the Ink 8 form", () => {
+  const frame = (clear) => `${SYNC_START}${clear}[1:Actions]\r\nrow\r\n${SYNC_END}`;
+  const dimensions = { cols: 24, rows: 5 };
+  assert.equal(parseCapture(APP_ENTRY + frame(INK7_FULL_REPAINT).repeat(3), dimensions).fullClears, 4);
+  assert.equal(parseCapture(APP_ENTRY + frame(INK8_FULL_REPAINT).repeat(3), dimensions).fullClears, 4);
+  // A healthy Ink 8 run moves the cursor and erases to the end of one line.
+  const steady = APP_ENTRY + frame("") + `${SYNC_START}${ESC}[1A${ESC}[1G${ESC}[Krow 2\r\n${SYNC_END}`;
+  assert.equal(parseCapture(steady, dimensions).fullClears, 1);
+});
+
+test("an erase after the alternate screen is left is a clear of the primary buffer", () => {
+  const dimensions = { cols: 24, rows: 5 };
+  const dashboard = `${APP_ENTRY}${SYNC_START}[1:Actions]\r\n${SYNC_END}${ALT_EXIT}`;
+  const cleared = (tail) => parseCapture(dashboard + tail, dimensions).afterRestore.hasClear;
+  assert.equal(cleared(`${ESC}[?25h`), false);
+  assert.equal(cleared(`${INK7_FULL_REPAINT}dead frame`), true);
+  assert.equal(cleared(`${INK8_FULL_REPAINT}dead frame`), true);
+  // Ink 8 after the terminal lost rows: cursor up, first column, erase down.
+  assert.equal(cleared(`${ESC}[3A${ESC}[G${ESC}[Jdead frame`), true);
+});
+
+test("without a replay the final frame starts after the last Ink 8 full repaint", () => {
+  const raw = APP_ENTRY +
+    `${INK8_FULL_REPAINT}[1:Actions]\r\nfirst frame\r\n` +
+    `${INK8_FULL_REPAINT}[1:Actions]\r\nsecond frame\r\n`;
+  assert.deepEqual(parseCapture(raw).finalFrame.lines, ["[1:Actions]", "second frame"]);
+});

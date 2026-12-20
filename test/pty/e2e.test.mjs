@@ -226,6 +226,8 @@ test("nothing is written to the primary buffer after the alternate screen is lef
   // exactly fills the viewport, so that repaint takes the
   // `isUnmounting && previousOutputHeight >= viewportRows` branch and is
   // preceded by ESC[2J ESC[3J -- and ESC[3J erases the user's scrollback.
+  // Ink 8 writes a cursor home and an erase down there; `hasClear` reports
+  // both forms.
   const after = wide().afterRestore;
   assert.equal(
     after.hasScrollbackErase,

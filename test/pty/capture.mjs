@@ -3,10 +3,11 @@
 //
 // Two details are easy to get wrong and were both learned by getting them wrong:
 //
-//   1. Ink repaints without a separating newline. It emits an erase/cursor-up
-//      run and then rewrites the whole frame (ink/build/log-update.js:20-57), so
-//      measuring line widths over the raw capture measures several concatenated
-//      frames at once and reports roughly 3x the real width.
+//   1. Ink repaints without a separating newline. It moves the cursor up and
+//      rewrites the frame, or with incremental rendering only its changed
+//      lines (createStandard and createIncremental in ink/build/log-update.js),
+//      so measuring line widths over the raw capture measures several
+//      concatenated frames at once and reports roughly 3x the real width.
 //   2. GNU script(1) writes "Script started on ..." and "Script done on ..."
 //      into the capture file even under -q. Those lines are longer than a narrow
 //      terminal, so a width check that does not skip them fails on Linux only.
@@ -39,9 +40,20 @@ const OSC = new RegExp(`${ESC}\\][^\\x07${ESC}]*(?:\\x07|${ESC}\\\\)`, "g");
 const SGR_MOUSE = new RegExp(`${ESC}\\[<[0-9]+;[0-9]+;[0-9]+[Mm]`, "g");
 const CSI = new RegExp(`${ESC}\\[[0-9;?]*[A-Za-z]`, "g");
 const CHARSET = new RegExp(`${ESC}[()][A-Za-z0-9]`, "g");
+// The cursor home as Ink writes it: ESC[H in Ink 7, ESC[1;1H in Ink 8.
+const HOME = `${ESC}\\[(?:1;1)?H`;
 // Any of these can begin a repaint, so the last one marks the start of the
 // final frame.
-const FRAME_BOUNDARY = new RegExp(`${ESC}\\[[0-9]*A|${ESC}\\[2J|${ESC}\\[H`, "g");
+const FRAME_BOUNDARY = new RegExp(`${ESC}\\[[0-9]*A|${ESC}\\[2J|${HOME}`, "g");
+// A repaint of the whole screen. Ink 7 erases the display (ESC[2J, with
+// ESC[3J). Ink 8 homes the cursor and erases down (homeAndEraseDown in
+// ink/build/ink.js), and a healthy Ink 8 run never writes an erase down.
+// test/renderer-full-repaint.test.mjs checks this against the installed Ink.
+const FULL_CLEAR = new RegExp(`${ESC}\\[2J|${HOME}${ESC}\\[0?J`, "g");
+// After the alternate screen is left, an erase down, up or of the whole
+// display removes part of the user's primary buffer. ESC[3J, the scrollback,
+// is reported on its own.
+const PRIMARY_ERASE = new RegExp(`${ESC}\\[[0-2]?J`);
 const SCRIPT_BANNER = /^Script (started|done) on /;
 // Named tabs read "1:Actions" (or a truncated "1:Act"); a narrow pane drops the
 // names and keeps the five digits with their counts, e.g. "[1(4)] 2(3) ... 5".
@@ -453,7 +465,7 @@ export function parseCapture(raw, dimensions = null) {
     altEnter: countOf(raw, ALT_ENTER),
     altExit: altExitPositions.length,
     cursorShows: countOf(raw, `${ESC}[?25h`),
-    fullClears: countOf(raw, `${ESC}[2J`),
+    fullClears: raw.match(FULL_CLEAR)?.length ?? 0,
     mouse1002Enter: mouse1002EnterPositions.length,
     mouse1002Exit: mouse1002ExitPositions.length,
     mouse1006Enter: mouse1006EnterPositions.length,
@@ -484,7 +496,7 @@ export function parseCapture(raw, dimensions = null) {
     afterRestore: {
       bytes: tail.length,
       visible: afterRestoreVisible,
-      hasClear: tail.includes(`${ESC}[2J`),
+      hasClear: PRIMARY_ERASE.test(tail),
       hasScrollbackErase: tail.includes(`${ESC}[3J`),
       mouseReportingEnabled,
     },
