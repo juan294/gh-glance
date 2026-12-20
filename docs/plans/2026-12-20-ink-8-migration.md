@@ -21,7 +21,7 @@ Baseline: `develop` at `37ef8a6264392ac0f41f9e1ba3debcb33e8aa84e`, Node v24.23.0
 
 **Partial line writes.** With `incrementalRendering`, Ink 8 leaves the unchanged start of a line on screen and writes only from the first changed column (`node_modules/ink/build/line-update.js`). The user sees the same screen. The byte stream differs: "Checking Actions" to "Could not load Actions" is written as `ESC[4G ESC[K ould not load Actions`, and a running time of 13s to 14s is written as `4s`. A test that searches the raw bytes for "Could not load Actions" or `1[4-9]s` never matches. The terminal replay in `test/pty/capture.mjs:130` shows the correct screen in every case.
 
-**Silent effects on tests.** Partial writes also weaken tests that still pass. A temporary log in the harness recorded every byte-stream wait that ended by timeout. VERIFIED: on Ink 8, 20 waits timed out while their tests passed. 13 of them time out on Ink 7.1.1 too and are not part of this change. The other 7 come from five call sites and are caused by Ink 8: `test/pty/adaptive-polling.test.mjs:290` and `:295`, `test/pty/onboarding.test.mjs:185`, `test/pty/status.test.mjs:101` (at three widths) and `test/pty/status.test.mjs:922`. A wait that times out becomes a fixed sleep of 10 to 20 seconds, so the test no longer waits for the state it names. INFERRED from the same mechanism, not shown on a defect: an assertion that a text never appeared, written against `result.raw`, can pass on Ink 8 when the text was displayed, because Ink 8 may never write it whole. 20 assertions of this kind read a dashboard capture.
+**Silent effects on tests.** Partial writes also weaken tests that still pass. A temporary log in the harness recorded every byte-stream wait that ended by timeout. VERIFIED: on Ink 8, 20 waits timed out while their tests passed. 13 of them time out on Ink 7.1.1 too and are not part of this change. The other 7 come from five call sites and are caused by Ink 8: `test/pty/adaptive-polling.test.mjs:290` and `:295`, `test/pty/onboarding.test.mjs:185`, `test/pty/status.test.mjs:101` (at three widths) and `test/pty/status.test.mjs:922`. A wait that times out becomes a fixed sleep of 10 to 20 seconds, so the test no longer waits for the state it names. INFERRED from the same mechanism, not shown on a defect: an assertion that a text never appeared, written against `result.raw`, can pass on Ink 8 when the text was displayed, because Ink 8 may never write it whole. 20 assertions of this kind were counted. 19 read a dashboard frame; one reads linear screen-reader output, which Ink writes whole in both versions.
 
 **No effect found.** Key handling, the terminal lifecycle, remote setup handoff and screen-reader output behave as before, and the other 294 PTY tests pass unchanged. Ink 8 keeps the same CI detection as 7.1.1 (`ink.js:420` in 8.0.0, `ink.js:707` in 7.1.1) and the same 20 ms window for an incomplete escape sequence (`App.js:53` in 8.0.0, `App.js:45` in 7.1.1). Ink 8 now strips control characters other than tab and line feed from text (`sanitize-ansi.js:3-4` in 8.0.0), so a carriage return or a bell no longer survives. OSC sequences and line feeds still pass, so the sanitizer at `index.mjs:268-307` stays required.
 
@@ -45,7 +45,7 @@ Rejected routes:
 
 - (a) the three readers that fail on Ink 8;
 - (b) the five wait call sites that time out only on Ink 8;
-- (c) the 20 assertions that a text never appeared. Each keeps its byte assertion and gains a screen assertion beside it.
+- (c) the 19 assertions that a text never appeared on a dashboard frame. Each keeps its byte assertion and gains a screen assertion beside it.
 
 The rest stays. A positive byte assertion fails loudly if Ink 8 splits its text, and none fails today. The 13 waits that already time out on Ink 7 are existing behavior. Converting the other byte-stream waits (about 75 call sites) has no present benefit.
 
@@ -86,9 +86,11 @@ do:
      state.pending = that suffix; state.pendingAt = nowMs
   4. return the reports
 fail: none. The function is total. Text that is not a report gives no report.
-risk: Ink's flush timer and this comparison can disagree by about 1 ms at the
-      20 ms edge. The report is then lost, as it is today when a report stalls
-      for more than 20 ms. It is never dispatched twice.
+risk: Ink's flush timer and this comparison can disagree. When the event loop
+      stalls for 20 ms or more between the two parts, Ink's timer has not fired
+      and Ink joins them, but the clock comparison drops the first part. The
+      report is then lost, as it is today when a report stalls for more than
+      20 ms. It is never dispatched twice.
 ```
 
 ```text
@@ -109,13 +111,13 @@ fail: onReport throws -> ignore the error; the chunk still returns to Ink.
 
 ```text
 @ App report dispatch
-ctx: main creates terminalReports = { subscribe(listener) -> unsubscribe } beside
+ctx: main creates terminalReports, an EventEmitter with one "report" event, beside
      render() (index.mjs:24334) and passes it as a prop with the tapped stream
 do:
   1. every render: reportHandlerRef.current = the handler in step 3
      (same freshness rule as the refs at index.mjs:20626-20629)
   2. one effect whose only dependency is the terminalReports prop:
-     subscribe((report) => reportHandlerRef.current(report)); the cleanup unsubscribes
+     on("report", (report) => reportHandlerRef.current(report)); the cleanup calls off
      (react-hooks/exhaustive-deps is an error, eslint.config.js:40-41)
   3. handler: mouse -> event = parseSgrMouse(report.input); if event: handleSgrMouse(event)
               focus-in -> handleTerminalFocusIn()
@@ -135,15 +137,20 @@ do: replay the capture when called; take the screen at every synchronized frame
     pattern 1 must match a frame, pattern 2 a later frame, and so on;
     true when the last pattern has matched
 fx: parseCapture keeps no per-frame state, so the drivers that poll it pay nothing
-fail: no replay (dimensions unknown, or linear screen-reader output) ->
-      test a single pattern against the visible bytes, as the byte readers do today
+fail: no complete replayed frame (dimensions unknown, or no frame has ended) -> throw.
+      Linear screen-reader output is taller than the pane; its tests read the bytes.
 
-@ waitForScreen(patterns, { cols, rows }, attempts) -> shell text for a capture stdin script
+@ waitForScreen(patterns, attempts) -> shell text for a capture stdin script
+ctx: capture() exports GH_GLANCE_CAPTURE_COLS and GH_GLANCE_CAPTURE_ROWS, the size
+     the result is parsed at, beside GH_GLANCE_CAPTURE_OUT
 do:
-  1. run: node test/pty/wait-screen.mjs "$GH_GLANCE_CAPTURE_OUT" cols rows attempts
-     followed by a source and a flags argument for each pattern
+  1. run: node test/pty/wait-screen.mjs "$GH_GLANCE_CAPTURE_OUT" "$GH_GLANCE_CAPTURE_COLS"
+     "$GH_GLANCE_CAPTURE_ROWS" attempts, followed by a source and a flags argument
+     for each pattern
   2. the helper polls every 100 ms: exit 0 when
-     parseCapture(file, { cols, rows }).everShown(patterns) is true; exit 1 after attempts
+     parseCapture(file, { cols, rows }).everShown(patterns) is true; exit 1 after attempts.
+     A poll that reads the same text as the poll before skips the replay; a throw
+     from everShown means "poll again"
 fx: reads the capture only. The test is "shown at some time", the same meaning
     as an awk wait over the byte history. The spike tested the last frame only,
     which is a narrower form of the same test.
@@ -182,8 +189,8 @@ grep -a -c "waitForAwk(" test/pty/*.mjs
 | CX-05/11 waits and raw assertion | `test/pty/onboarding.test.mjs:52-56` | 1: `waitForScreen`, `everShown` |
 | RT-04 wait and raw assertions | `test/pty/review-1031-clock.test.mjs:43-52` | 1: `waitForScreen`, `everShown` |
 | Waits that time out only on Ink 8 | `test/pty/adaptive-polling.test.mjs:290` and `:295`, `test/pty/onboarding.test.mjs:185`, `test/pty/status.test.mjs:101`, `test/pty/status.test.mjs:922` | 1: `waitForScreen` |
-| Assertions that a text never appeared | `adaptive-polling.test.mjs:343-345`; `ci-observations.test.mjs:58`, `:75`; `collector.test.mjs:106`, `:127`; `identity-switch.test.mjs:78`, `:141`, `:168`; `keys.test.mjs:235`; `notifications.test.mjs:70`; `onboarding.test.mjs:69`; `remote-collector.test.mjs:85`; `runtime-remediation.test.mjs:331`, `:370`; `status.test.mjs:333`, `:385`, `:405`, `:946`, `:1118`, `:1123` (all under `test/pty/`) | 1: add an `everShown` assertion beside each |
-| The same kind, not a dashboard frame | `test/pty/startup.test.mjs:67` (output of a failed start), `test/pty/status.test.mjs:1244` (linear screen-reader output) | excluded: no frame exists to replay |
+| Assertions that a text never appeared | `adaptive-polling.test.mjs:343-345`; `ci-observations.test.mjs:58`, `:75`; `collector.test.mjs:106`, `:127`; `identity-switch.test.mjs:78`, `:141`, `:168`; `keys.test.mjs:235`; `notifications.test.mjs:70`; `remote-collector.test.mjs:85`; `runtime-remediation.test.mjs:331`, `:370`; `status.test.mjs:333`, `:385`, `:405`, `:946`, `:1118`, `:1123` (all under `test/pty/`) | 1: add an `everShown` assertion beside each |
+| The same kind, not a dashboard frame | `test/pty/startup.test.mjs:67` (output of a failed start), `test/pty/onboarding.test.mjs:69` and `test/pty/status.test.mjs:1244` (linear screen-reader output) | excluded: no dashboard frame holds the text. Reader output is taller than the pane and is written whole in both Ink versions |
 | Waits that time out on Ink 7.1.1 too | `test/pty/collector.test.mjs:102`, `:124`, `:154`; `test/pty/remote-collector.test.mjs:75`; `test/pty/runtime-remediation.test.mjs:295`; `test/pty/status.test.mjs:649` | excluded: existing behavior, the same on both versions |
 | Other byte-stream readers | about 75 `waitForAwk` call sites on the terminal capture in 16 files, about 9 inline `grep` loops and the positive assertions on `result.raw` | excluded: they match on Ink 8. See R3 |
 | Generated stdin drivers that poll `parseCapture` | nine PTY files (for example `test/pty/terminal-focus.test.mjs:44-75`) and two measurement scripts in `scripts/` | excluded: they already read the replayed screen. `everShown` replays only when called, so their polls cost the same |
@@ -243,3 +250,4 @@ Manual criterion (Phase 2 only): the terminal check for R1. It is terminal speci
 - **Review.** An independent read-only review checked every `file:line` reference and the consumer sweep on 2026-12-20. Its one wrong range, five weak citations, six missed readers and eight gaps are repaired in these files.
 - **Local resources.** The two planning worktrees and the local branch `probe/ink8-2026-12-20` were removed on 2026-12-20 after the last run, and both Rex check tabs are closed. No planning resource remains. Each phase creates and removes its own worktree.
 - **Next action.** Phase 1, then Phase 2, then a stop before the push of `develop`.
+- **Implementation record.** The phase handoffs and every deviation from this plan are in the [notes](2026-12-20-ink-8-migration-notes.md#phase-1-implementation-handoff). The Design section and the consumer sweep above were corrected on 2026-12-20 to match the implemented Phase 1 (deviations P1-1 to P1-6).

@@ -2,6 +2,8 @@
 
 Part of [Migrate the terminal renderer to Ink 8](../2026-12-20-ink-8-migration.md). Read the master plan first: it holds the decisions, the pseudocode and the consumer sweep.
 
+**Executed on 20 December 2026.** The steps below are the approved text. The results and the nine deviations (P1-1 to P1-9) are in the [notes](../2026-12-20-ink-8-migration-notes.md#phase-1-implementation-handoff).
+
 **Outcome.** On Ink 7.1.1 the app handles mouse and focus reports through its own channel, and the terminal tests that Ink 8 would break or weaken read the replayed screen. The user sees no change. No dependency changes.
 
 **Depends on.** `develop` at `37ef8a6264392ac0f41f9e1ba3debcb33e8aa84e` or later with `index.mjs` and `test/pty/capture.mjs` unchanged. If either file moved, reread the cited lines before editing.
