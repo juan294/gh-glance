@@ -13330,6 +13330,67 @@ function parseSgrMouse(input) {
   };
 }
 
+// Mouse (SGR, mode 1006) and focus (mode 1004) reports are read by the app
+// itself. Ink 7 passes a complete unrecognised CSI sequence to useInput; Ink 8
+// drops it first, so useInput cannot be the source.
+const TERMINAL_REPORT_PENDING_MS = 20;
+// eslint-disable-next-line no-control-regex -- every report begins with Escape
+const TERMINAL_REPORT = /\x1b\[(?:(<\d+;\d+;\d+[Mm])|([IO]))/g;
+// A report that the read cut short: Escape, "[", "<" and then at most 24 digits
+// or semicolons, which is longer than any report a terminal sends.
+// eslint-disable-next-line no-control-regex -- every report begins with Escape
+const TERMINAL_REPORT_PREFIX = /\x1b(?:\[(?:<[\d;]{0,24})?)?$/;
+
+// Returns scan(chunk, nowMs) -> reports for one input stream. A mouse report
+// carries the form parseSgrMouse accepts. A report split across two reads is
+// joined only within 20 ms, the window after which Ink flushes an incomplete
+// escape sequence as text. The caller passes the time, so there is no timer.
+function createTerminalReportScanner() {
+  let pending = "";
+  let pendingAt = 0;
+  return (chunk, nowMs) => {
+    const text = (nowMs - pendingAt <= TERMINAL_REPORT_PENDING_MS ? pending : "") + chunk;
+    // No report terminator is a prefix character, so a prefix at the end of
+    // the text always lies after the last complete report.
+    pending = TERMINAL_REPORT_PREFIX.exec(text)?.[0] ?? "";
+    pendingAt = nowMs;
+    return Array.from(text.matchAll(TERMINAL_REPORT), (match) => match[1]
+      ? { type: "mouse", input: `[${match[1]}` }
+      : { type: match[2] === "I" ? "focus-in" : "focus-out" });
+  };
+}
+
+// The input stream to hand to Ink's render(). Ink takes input only through
+// read() inside its "readable" listener, so this read() sees each chunk Ink
+// sees and returns it unchanged. Every other property resolves on the real
+// stream: listeners, raw mode, encoding and ref counts never rest on the
+// Proxy. The tap adds no listener and holds no byte, so when Ink stops reading
+// (terminal handoff, exit) it sees nothing and a child process loses nothing.
+function observeTerminalReports(stdin, onReport, now = () => performance.now()) {
+  const scan = createTerminalReportScanner();
+  const read = (...args) => {
+    const chunk = stdin.read(...args);
+    if (chunk !== null) {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("latin1");
+      for (const report of scan(text, now())) {
+        try {
+          onReport(report);
+        } catch {
+          // A failed report handler must not break Ink's read loop.
+        }
+      }
+    }
+    return chunk;
+  };
+  return new Proxy(stdin, {
+    get(target, property) {
+      if (property === "read") return read;
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 function dividerHandles({ header, metrics }) {
   if (
     !Array.isArray(header) ||
@@ -19880,7 +19941,7 @@ function jevErrorMessage(code, stats={}) {
 
 // ---------- App ----------
 
-function App({ onCreateRemote = () => {} } = {}) {
+function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const screenReader = process.env.INK_SCREEN_READER === "true";
   const { stdout } = useStdout();
   const { isRawModeSupported } = useStdin();
@@ -20956,24 +21017,37 @@ function App({ onCreateRemote = () => {} } = {}) {
       });
   }
 
+  // Reports arrive from the tap on the input stream, outside useInput. The ref
+  // gives the one listener the handlers of the current render.
+  const terminalReportRef = useRef(null);
+  terminalReportRef.current = (report) => {
+    if (report.type === "mouse") {
+      const mouse = parseSgrMouse(report.input);
+      if (mouse) handleSgrMouse(mouse);
+    } else if (report.type === "focus-in") {
+      handleTerminalFocusIn();
+    }
+  };
+  useEffect(() => {
+    const onReport = (report) => terminalReportRef.current(report);
+    terminalReports.on("report", onReport);
+    return () => terminalReports.off("report", onReport);
+  }, [terminalReports]);
+
   useInput(
     (input, key) => {
-      // Ink delivers a complete unrecognised CSI token with its leading Escape
-      // removed. Consume the whole SGR namespace here, including unsupported
-      // buttons/modifiers, so no report can fall through to keyboard bindings.
-      if (input.startsWith("[<")) {
-        const mouse = parseSgrMouse(input);
-        if (mouse) handleSgrMouse(mouse);
-        return;
-      }
+      // Mouse and focus reports are handled where the input is read (see
+      // observeTerminalReports), never here. Ink 7 still delivers a complete
+      // unrecognised CSI token to this handler with its leading Escape
+      // removed, and Ink flushes the head of an incomplete one here as text.
+      // Consume the whole SGR namespace, including unsupported
+      // buttons/modifiers, so neither falls through to keyboard bindings.
+      if (input.startsWith("[<")) return;
       // Terminal focus reports (mode 1004) arrive the same way, as "[I" and
       // "[O", or with an Escape read in the same chunk kept in front. Consume
       // them before every binding: a leaked Escape would quit.
       // eslint-disable-next-line no-control-regex -- the optional Escape is the point
-      if (/^\x1b?\[[IO]$/.test(input)) {
-        if (input.endsWith("I")) handleTerminalFocusIn();
-        return;
-      }
+      if (/^\x1b?\[[IO]$/.test(input)) return;
       if(featureRef.current?.mode==='ci' && featureRef.current.ciRange && !(input==='c' && key.ctrl)){
         const current=featureRef.current;
         if(key.escape)setFeature({...current,ciRange:null});
@@ -24338,7 +24412,11 @@ if (IS_MAIN && !runtime.headlessMode) {
         process.exitCode = 1;
       });
   };
-  app = render(e(App, { onCreateRemote: createRemote }), { incrementalRendering: true });
+  const terminalReports = new EventEmitter();
+  app = render(e(App, { onCreateRemote: createRemote, terminalReports }), {
+    incrementalRendering: true,
+    stdin: observeTerminalReports(process.stdin, (report) => terminalReports.emit("report", report)),
+  });
   // Ink's q/Esc/Ctrl+C exit unmounts directly rather than calling unmountApp.
   // Only close the identity coordinator after that actual application exit,
   // not when a polling effect reruns. Rejections reach the crash handler above.
@@ -24887,6 +24965,8 @@ export {
   headerGutterKey,
   HeaderCells,
   parseSgrMouse,
+  createTerminalReportScanner,
+  observeTerminalReports,
   dividerHandles,
   hitDivider,
   beginDividerDrag,

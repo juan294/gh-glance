@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 
 import {
@@ -70,6 +71,8 @@ import {
   REFRESH_STATUS_GLYPHS,
   headerGutterKey,
   parseSgrMouse,
+  createTerminalReportScanner,
+  observeTerminalReports,
   dividerHandles,
   hitDivider,
   beginDividerDrag,
@@ -2031,6 +2034,92 @@ test("SGR mouse parsing accepts only unmodified left-button press, drag, and rel
   ]) {
     assert.equal(parseSgrMouse(input), null, input);
   }
+});
+
+test("terminal report scanner finds mouse and focus reports in the text Ink reads", () => {
+  const press = createTerminalReportScanner()(`${ESC}[<0;34;4M`, 0);
+  assert.deepEqual(press, [{ type: "mouse", input: "[<0;34;4M" }]);
+  assert.deepEqual(parseSgrMouse(press[0].input), { x: 33, y: 3, action: "press" });
+
+  assert.deepEqual(createTerminalReportScanner()(`q${ESC}[<0;1;1M${ESC}[Ix`, 0), [
+    { type: "mouse", input: "[<0;1;1M" },
+    { type: "focus-in" },
+  ]);
+  assert.deepEqual(createTerminalReportScanner()(`${ESC}[I`, 0), [{ type: "focus-in" }]);
+  assert.deepEqual(createTerminalReportScanner()(`${ESC}[O`, 0), [{ type: "focus-out" }]);
+});
+
+test("terminal report scanner joins a split report only inside the 20 ms window Ink uses", () => {
+  const joined = createTerminalReportScanner();
+  assert.deepEqual(joined(`${ESC}[<0;34;`, 0), []);
+  assert.deepEqual(joined("4M", 1), [{ type: "mouse", input: "[<0;34;4M" }]);
+
+  const focus = createTerminalReportScanner();
+  assert.deepEqual(focus(ESC, 0), []);
+  assert.deepEqual(focus("[I", 5), [{ type: "focus-in" }]);
+
+  // After the window Ink has flushed the first part as text, so the rest is text too.
+  const late = createTerminalReportScanner();
+  assert.deepEqual(late(`${ESC}[<0;34;`, 0), []);
+  assert.deepEqual(late("4M", 21), []);
+  assert.deepEqual(late(`${ESC}[<0;34;4M`, 22), [{ type: "mouse", input: "[<0;34;4M" }]);
+});
+
+test("terminal report scanner reports nothing for keys, pastes and malformed reports", () => {
+  for (const input of ["", "q", `${ESC}[A`, `${ESC}[200~`, `${ESC}[<0;1M`, "[<0;1;1M", `${ESC}[<0;1;1X`, `${ESC}OI`]) {
+    assert.deepEqual(createTerminalReportScanner()(input, 0), [], JSON.stringify(input));
+  }
+  // A prefix longer than any report is not kept for the next read.
+  const overlong = createTerminalReportScanner();
+  assert.deepEqual(overlong(`${ESC}[<${"1".repeat(30)}`, 0), []);
+  assert.deepEqual(overlong(";1;1M", 1), []);
+});
+
+test("the terminal report tap returns the input unchanged and leaves everything else to the real stream", () => {
+  const stdin = new PassThrough();
+  stdin.setEncoding("utf8");
+  const reports = [];
+  const tapped = observeTerminalReports(stdin, (report) => {
+    reports.push(report);
+    if (reports.length === 1) throw new Error("report handler failed");
+  }, () => 0);
+
+  assert.equal(tapped.read(), null);
+  assert.deepEqual(reports, []);
+
+  // The first handler call throws: the chunk still returns and the next report arrives.
+  const input = `j${ESC}[<0;34;4M${ESC}[Iq`;
+  stdin.write(input);
+  assert.equal(tapped.read(), input);
+  assert.deepEqual(reports, [{ type: "mouse", input: "[<0;34;4M" }, { type: "focus-in" }]);
+  stdin.write(`${ESC}[O`);
+  assert.equal(tapped.read(), `${ESC}[O`);
+  assert.deepEqual(reports.at(-1), { type: "focus-out" });
+
+  const onReadable = () => {};
+  tapped.addListener("readable", onReadable);
+  assert.equal(stdin.listenerCount("readable"), 1);
+  tapped.removeListener("readable", onReadable);
+  assert.equal(stdin.listenerCount("readable"), 0);
+  tapped.pause();
+  assert.equal(stdin.isPaused(), true);
+
+  assert.equal("isTTY" in tapped, false);
+  assert.equal(tapped.isTTY, undefined);
+  stdin.isTTY = true;
+  assert.equal("isTTY" in tapped, true);
+  assert.equal(tapped.isTTY, true);
+});
+
+test("the terminal report tap reads reports from a stream without an encoding", () => {
+  const stdin = new PassThrough();
+  const reports = [];
+  const tapped = observeTerminalReports(stdin, (report) => reports.push(report), () => 0);
+  stdin.write(`${ESC}[<32;41;7M`);
+  const chunk = tapped.read();
+  assert.ok(Buffer.isBuffer(chunk));
+  assert.equal(chunk.toString("latin1"), `${ESC}[<32;41;7M`);
+  assert.deepEqual(reports, [{ type: "mouse", input: "[<32;41;7M" }]);
 });
 
 test("divider handles follow live header geometry and each adjustable gutter's ownership", () => {
