@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The terminal renderer is now Ink 8. Mouse column resizing and refresh on terminal focus work as before. A changed line is now sent to the terminal from its first changed column, not from its start.
+- A standalone invisible format character in a title, for example a left-to-right or right-to-left mark (U+200E, U+200F), is no longer sent to the terminal, because Ink 8 removes it. A title that needs such a mark for its display order can read differently on a terminal that reorders bidirectional text. Letters, emoji sequences and combining marks are unchanged.
+
 ## [0.22.1] - 2026-12-15
 
 ### Fixed

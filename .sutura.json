@@ -16,7 +16,7 @@
       "sourceInputs": [
         {
           "path": "package.json",
-          "sha256": "beb0c48a30d0047322a1f59c37eccc28643c757736a171bcb40dd1f3664e385e"
+          "sha256": "a5a888fd59d1194891068c5d1f112a07b881e46884fef4edacbd538f29d9affc"
         },
         {
           "path": "scripts/test-select.mjs",
@@ -28,7 +28,7 @@
         },
         {
           "path": "package-lock.json",
-          "sha256": "c851f145a289c0c087accbfe4e28be29da87a581e31aa21215d65879ac1d7642"
+          "sha256": "089ea950b321d0bc258b94c77099602911ab4b50e170f66e924799a3ff69aec5"
         }
       ],
       "nativeNodeVersion": "22.22.2",

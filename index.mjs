@@ -271,14 +271,16 @@ const ANIMATE = !process.env.GH_GLANCE_NO_ANIMATION;
 // open an issue or a fork PR and pick the title, and a commit subject (which is
 // what `displayTitle` is for push runs) has no byte restrictions at all.
 //
-// ink strips CSI sequences but -- verified against ink 7.1.1 -- deliberately
-// preserves OSC sequences, SGR, and bare C0 controls so callers can pass
-// chalk-styled strings through. So OSC 8 hyperlinks survive (an attacker-chosen
-// clickable URL with no visual tell), CR survives (rewinds the cursor and
-// overwrites the row above, which can forge or blank a neighbouring row --
-// including making a critical alert read as clean), BEL survives (rings once
-// per redraw, every 5s), and LF survives (one hostile title inflates to N lines
-// and evicts other rows out of a height-clamped frame entirely).
+// ink strips CSI sequences and -- verified against ink 8.0.0 -- control
+// characters other than tab and line feed, but deliberately preserves OSC
+// sequences and SGR so callers can pass chalk-styled strings through. So OSC 8
+// hyperlinks survive (an attacker-chosen clickable URL with no visual tell),
+// and LF survives (one hostile title inflates to N lines and evicts other rows
+// out of a height-clamped frame entirely). ink 7 also let CR through (rewinds
+// the cursor and overwrites the row above, which can forge or blank a
+// neighbouring row -- including making a critical alert read as clean) and BEL
+// (rings once per redraw, every 5s). ink 8 removes both, but what the renderer
+// lets through changed between two versions, so nothing below relies on it.
 //
 // So sanitize here, at the data boundary, inside the parse() closures -- never
 // on the composed output stream, which would strip ink's own SGR codes, the
@@ -301,14 +303,20 @@ const ANIMATE = !process.env.GH_GLANCE_NO_ANIMATION;
 // reordering, so the row displays something other than its data. Deliberately
 // NOT extended to U+200E/U+200F or to general category Cf: those are how
 // legitimate mixed-direction Arabic and Hebrew titles render correctly, and
-// preserving real RTL text is a stated property of this function.
+// preserving real RTL text is a stated property of this function. ink 8
+// removes a standalone invisible format character (U+200E, U+200F, U+061C,
+// U+200B and the rest of Default_Ignorable_Code_Point) when it draws a line, so
+// those marks stay in the data but no longer reach the terminal. The letters,
+// and a joiner inside a word or an emoji sequence, still do.
 // eslint-disable-next-line no-control-regex -- matching control characters is the entire purpose
 const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]+/g;
 const BIDI_OVERRIDES = /[‪-‮⁦-⁩]/g;
 
 // Titles are rendered at whatever length GitHub returns, and ink memoizes
-// wrapped text in a module-level cache it never evicts -- so unbounded remote
-// strings are unbounded retention in a process meant to run for hours. Clamp
+// wrapped and measured text in module-level caches. ink 7 never evicted them;
+// ink 8 keeps at most 4096 entries in each, with no limit on the length of an
+// entry -- so unbounded remote strings are still large retention in a process
+// meant to run for hours. Clamp
 // far above any realistic column width so ink's own ellipsis stays what the user
 // actually sees, and clamp by codepoint: slicing mid-surrogate produces a string
 // whose measured width disagrees with what the terminal draws, which
@@ -21037,15 +21045,17 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   useInput(
     (input, key) => {
       // Mouse and focus reports are handled where the input is read (see
-      // observeTerminalReports), never here. Ink 7 still delivers a complete
-      // unrecognised CSI token to this handler with its leading Escape
-      // removed, and Ink flushes the head of an incomplete one here as text.
-      // Consume the whole SGR namespace, including unsupported
-      // buttons/modifiers, so neither falls through to keyboard bindings.
+      // observeTerminalReports), never here. Ink 8 drops a complete report
+      // before this handler; Ink 7 delivered it with its leading Escape
+      // removed. A report that stalls for more than 20 ms part way still
+      // arrives here in pieces, as text. Consume the whole SGR namespace,
+      // including unsupported buttons/modifiers, so the head of a mouse
+      // report never falls through to keyboard bindings.
       if (input.startsWith("[<")) return;
-      // Terminal focus reports (mode 1004) arrive the same way, as "[I" and
-      // "[O", or with an Escape read in the same chunk kept in front. Consume
-      // them before every binding: a leaked Escape would quit.
+      // The rest of a stalled terminal focus report (mode 1004) arrives the
+      // same way, as "[I" or "[O". Ink 7 also delivered one with an Escape
+      // in front when another Escape came first in the same read. Consume
+      // every form before the bindings.
       // eslint-disable-next-line no-control-regex -- the optional Escape is the point
       if (/^\x1b?\[[IO]$/.test(input)) return;
       if(featureRef.current?.mode==='ci' && featureRef.current.ciRange && !(input==='c' && key.ctrl)){
@@ -24434,7 +24444,9 @@ if (IS_MAIN && !runtime.headlessMode) {
   // `isUnmounting && previousOutputHeight >= viewportRows` branch and is
   // preceded by \x1b[2J\x1b[3J. \x1b[3J erases the scrollback, so a `kill` threw
   // away the user's terminal history and left a dead dashboard behind it
-  // (measured: 2,728 bytes on an 80x24 pane).
+  // (measured: 2,728 bytes on an 80x24 pane). ink 8 clears with a cursor home
+  // and an erase down, which spares the scrollback but still erases the visible
+  // primary screen, so the order still matters.
   //
   // Unmounting first puts that final repaint inside the alternate screen, where
   // restoreScreen discards it -- which is the ordering the q/Esc path already

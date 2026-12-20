@@ -4,10 +4,11 @@
 // lost focus (ESC [ I / ESC [ O). It is unrelated to the Jev semantic Focus
 // feature covered by focus.test.mjs and jev-focus.test.mjs.
 //
-// Ink 7 delivers both reports to useInput as "[I" and "[O" with the leading
-// Escape removed. A bare Escape quits the dashboard, so the main safety
-// property is that neither report ever reaches a key binding, including when
-// the Escape and the rest of the report arrive in separate reads.
+// The app reads both reports from the input stream itself, because Ink 8
+// drops a complete report before useInput. A bare Escape quits the dashboard,
+// so the main safety property is that neither report ever reaches a key
+// binding, including when the Escape and the rest of the report arrive in
+// separate reads.
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -92,7 +93,7 @@ function assertFocusLifecycle(result, label) {
 test("TF-01/02/03 focus reports change nothing in any view, never quit, and are disabled on exit", (t) => {
   const box = fixture(t);
   const dimensions = { cols: 100, rows: 24 };
-  // Ink 7.1.1 holds an incomplete escape sequence for 20 ms
+  // Ink 8.0.0 holds an incomplete escape sequence for 20 ms
   // (node_modules/ink/build/components/App.js, pendingInputFlushDelayMilliseconds)
   // before flushing it as a bare Escape. The split below stays well inside it.
   const result = capture({

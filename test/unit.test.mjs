@@ -2700,7 +2700,7 @@ test("importing the app selects React's production build", async () => {
   // that actually loaded is the thing worth asserting.
   //
   // The discriminator is the size of React's client internals object: 4 keys in
-  // production, 12 in development (react 19.2.8). If a React upgrade changes the
+  // production, 12 in development (react 19.3.1). If a React upgrade changes the
   // production shape this fails loudly here rather than silently in a user's
   // terminal three hours in, which is the right place for that surprise.
   // Imported dynamically, and deliberately not at the top of this file: a static
