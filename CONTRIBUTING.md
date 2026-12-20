@@ -83,6 +83,8 @@ screen into a bounded terminal grid, so it can detect a transient duplicate
 status line even when a later repaint is clean. It found the scrollback bug
 fixed in `0.3.0`.
 
+A wait or an assertion on text displayed in a dashboard frame reads the replayed screen (`waitForScreen`, `everShown` or `finalFrame` in `test/pty/capture.mjs`), not the captured bytes. Ink 8 writes a changed line from its first changed column, so the bytes may never hold the displayed text whole. Linear screen-reader output is written whole and can be taller than the pane, so its tests read the bytes.
+
 It is a separate script from `npm test` on purpose. The unit run is fast; the
 pty run is slow and timing-sensitive. CI routes them by the change
 (`scripts/release-candidate.mjs` `planCi`): `develop` pushes (unless the release

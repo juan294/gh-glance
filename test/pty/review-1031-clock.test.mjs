@@ -7,11 +7,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { test } from "node:test";
 
 import { createCollectorService, normalizeCollectorConfig } from "../../index.mjs";
-import { captureAsync, waitForAwk } from "./capture.mjs";
+import { captureAsync, waitForScreen } from "./capture.mjs";
 
 const CONFIG = { version: 1,
   providers: { personal: { type: "gh", host: "github.com" } },
   targets: [{ host: "github.com", repo: "acme/widget", provider: "personal" }] };
+
+// The probe row with a TIME of 14s to 19s. The first frame shows at most 10s.
+const ADVANCED = /clock probe.*[^0-9m]1[4-9]s/;
 
 test("RT-04: a running collector Actions row keeps advancing its TIME while connected", async (t) => {
   const root = mkdtempSync("/tmp/ggc-clock-");
@@ -43,11 +46,10 @@ test("RT-04: a running collector Actions row keeps advancing its TIME while conn
   const result = await captureAsync({
     cols: 100, rows: 20, signal: "none", settle: 20, configHome: root,
     args: "--connect local --repo acme/widget --tab actions --background off",
-    stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "clock probe") { seen=1 } ' +
-      'seen && /(^|[^0-9m])1[4-9]s/ { ok=1 }', 150) + "printf q",
+    env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1" },
+    stdin: waitForScreen(ADVANCED) + "printf q",
   });
-  const frames = result.raw;
-  assert.match(frames, /clock probe/);
-  assert.match(frames, /(^|[^0-9m])1[4-9]s/,
+  assert.equal(result.everShown(/clock probe/), true, "the collector row was never displayed");
+  assert.equal(result.everShown(ADVANCED), true,
     `running TIME did not advance: ${result.finalFrame.lines.join("\n")}`);
 });

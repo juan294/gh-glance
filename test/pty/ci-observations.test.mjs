@@ -56,6 +56,7 @@ send('x');await until(()=>screen().includes('permission revoked'));assert.ok(!sc
 assert.equal(JSON.stringify(sourceCalls()),beforeSource);assert.equal(readFileSync(root+'/native','utf8'),beforeNative);
 `});
   assert.doesNotMatch(result.raw,/do not expose provider content/);
+  assert.equal(result.everShown(/do not expose provider content/),false,'the screen showed "do not expose provider content"');
   assert.equal(readFileSync(join(root,'calls'),'utf8').trim().split('\n').length,1);
 });
 
@@ -73,6 +74,7 @@ await openLog();send('J');await until(()=>screen().includes('TypeSafe preview'))
 writeFileSync(root+'/config.json',JSON.stringify({ciProbabilities:Object.fromEntries(['assertion_mismatch','dependency_download','permission_denied','execution_timeout','memory_exhaustion','static_check_failure'].map(k=>[k,.5]))}));
 send('J');await until(()=>screen().includes('TypeSafe preview'));assert.equal(jevCalls().length,1);send('\r');await until(()=>screen().includes('6 uncertain'));assert.ok(screen().includes('failure'));assert.ok(!screen().includes('No listed observation found'));
 `});assert.doesNotMatch(result.raw,/do not expose provider content/);
+assert.equal(result.everShown(/do not expose provider content/),false,'the screen showed "do not expose provider content"');
 });
 
 test('CI empty evidence has no model call and explicit log reload reaches usable preview',t=>scenario(t,{log:'\n\n',program:String.raw`

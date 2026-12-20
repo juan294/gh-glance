@@ -83,6 +83,8 @@ test("SSH-01/05/07: three plus four remote panes share one stream and restore ev
     assert.equal(result.altExit, 1);
     assert.equal(existsSync(clientCalls[index]) ? readFileSync(clientCalls[index], "utf8") : "", "");
     assert.doesNotMatch(result.raw, /ghp_client_|API budget paused|collector admission deferred/);
+    assert.equal(result.everShown(/ghp_client_|API budget paused|collector admission deferred/), false,
+      "the screen showed a client token, a budget pause or a deferred admission");
   }
   const actionsCalls = readFileSync(serverCalls, "utf8").split("\n")
     .filter((line) => line.includes("/actions/runs?"));

@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { capture, waitForAwk } from "./capture.mjs";
+import { capture, waitForAwk, waitForScreen } from "./capture.mjs";
 
 const RUNS = "repos/acme/widget/actions/runs?exclude_pull_requests=true&per_page=60";
 function fixture(t, overrides = {}) {
@@ -19,6 +19,7 @@ function fixture(t, overrides = {}) {
   return { root, statePath };
 }
 const waitFor = (message) => waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', `index($0, "${message}") { ok=1 }`, 180);
+const waitForShown = (pattern) => waitForScreen(pattern, 180);
 for (const [cols, rows] of [24, 45, 80, 120].flatMap((cols) => [10, 24].map((rows) => [cols, rows]))) {
   test(`CX-01/03/12/13: empty Actions is tableless at ${cols}x${rows}`, (t) => {
     const box = fixture(t, { delayByCommand: { actions: 500 },
@@ -50,10 +51,10 @@ test("CX-05/11: failed Actions load recovers to rows through explicit refresh", 
   const box = fixture(t, { apiEntities: {},
     failure: { selector: "actions", remaining: 1, message: "HTTP 403: Resource not accessible by integration" } });
   const result = capture({ cols: 80, rows: 24, signal: "none", settle: 30,
-    stdin: waitFor("Could not load Actions") + "printf R; " + waitFor("ci: pin actions") + "printf q",
+    stdin: waitForShown(/Could not load Actions/) + "printf R; " + waitForShown(/ci: pin actions/) + "printf q",
     args: "--repo acme/widget", configHome: box.root,
     env: { GH_GLANCE_FIXTURE_STATE: box.statePath, GH_GLANCE_CAPTURE_LIVE_FLUSH: "1" } });
-  assert.match(result.raw, /Could not load Actions/);
+  assert.equal(result.everShown(/Could not load Actions/), true, "the failed Actions state was never displayed");
   assert.match(result.finalFrame.lines.join("\n"), /ci: pin actions/);
   assert.doesNotMatch(result.finalFrame.lines.join("\n"), /Could not load|authorization failed/);
 });
@@ -182,7 +183,7 @@ test("CX-13/14: 24x10 failed load keeps the login remedy and quit/refresh", (t) 
   const box = fixture(t, { failure: { selector: "actions", remaining: 10,
     message: "HTTP 401: Bad credentials" } });
   const result = capture({ cols: 24, rows: 10, signal: "none", settle: 25,
-    stdin: waitFor("Could not load") + "sleep .2; printf q",
+    stdin: waitForShown(/Could not load/) + "sleep .2; printf q",
     args: "--repo acme/widget", configHome: box.root,
     env: { GH_GLANCE_FIXTURE_STATE: box.statePath, GH_GLANCE_CAPTURE_LIVE_FLUSH: "1", NO_COLOR: "1" } });
   const screen = result.finalFrame.lines.join("\n");

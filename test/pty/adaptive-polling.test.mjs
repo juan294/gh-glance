@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { capture, waitForAwk } from "./capture.mjs";
+import { capture, waitForAwk, waitForScreen } from "./capture.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RUNS_PATH = "repos/acme/widget/actions/runs?exclude_pull_requests=true&per_page=60";
@@ -287,13 +287,11 @@ test("PAGE-01 scrolling toward the end acquires one page, and only then", (t) =>
     // single input and "jjjj" matches no binding. A 60-second floor means no
     // automatic poll can land inside the run, so every request here was asked
     // for by the viewport.
-    stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"',
-      'index($0, "Issues (50+)") { ok=1 }', 200) +
+    stdin: waitForScreen(/Issues \(50\+\)/, 200) +
       "i=0; while [ $i -lt 45 ]; do printf j; i=$((i + 1)); sleep .08; done; " +
       waitForAwk('"$GH_GLANCE_CAPTURE_OUT.calls"',
         'index($0, "graphql issues.page") && index($0, "after=cursor:50") { ok=1 }', 200) +
-      waitForAwk('"$GH_GLANCE_CAPTURE_OUT"',
-        'index($0, "Issues (100+)") { ok=1 }', 100) + "printf q",
+      waitForScreen(/Issues \(100\+\)/, 100) + "printf q",
     args: "--repo acme/widget --refresh 60 --tab issues",
     configHome: box.root,
     env: {
@@ -343,6 +341,8 @@ test("a timed walk that misses page two keeps the scrolled rows until the next c
   const firstFull = result.raw.indexOf("Issues (100+)");
   assert.notEqual(firstFull, -1);
   assert.equal(result.raw.includes("Issues (50+)", firstFull), false, "the displayed list shrank after a partial refresh");
+  assert.equal(result.everShown([/Issues \(100\+\)/, /Issues \(50\+\)/]), false,
+    "the displayed list shrank after a partial refresh");
   const readIssues = name => Object.values(JSON.parse(readFileSync(join(box.root, name), "utf8")).queries)
     .find(record => record.query.resource === "issues");
   const full = readIssues("full.json");
