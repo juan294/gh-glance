@@ -444,6 +444,67 @@ Four read-only passes (reuse, simplification, efficiency, altitude) read the dif
 | S9 | Each `waitForScreen` call repeated the pane size, and a wrong size made the wait a fixed sleep | Applied (deviation P1-2) |
 | S10 | The byte fallback in `everShown` had no caller and hid a wrong size | Applied (deviation P1-1) |
 
+## Phase 2 implementation handoff
+
+Phase 2 of [the plan](2026-12-20-ink-8-migration.md), per [phase-2.md](2026-12-20-ink-8-migration-phases/phase-2.md). Written 20 December 2026.
+
+- **Result.** gh-glance runs on Ink 8.0.0 and React 19.3.1 on the work branch. The full gate passed on the merge commit. The terminal check for R1 found no row that differs from the Ink 7 control. Nothing is pushed, and PR #185 is open.
+- **Open decision for the owner.** Finding Q2 below: Ink 8 no longer sends a standalone invisible format character to the terminal. Recommendation: accept it as a known issue of severity S4.
+- **Approval and overlay.** As for Phase 1: the owner approved both phases on 2026-12-20, and no overlay exists.
+- **Identity.** Worktree `/Users/juan/code/gh-glance-ink8-p2`, branch `ink8-phase-2`, base local `develop` at `d7475d9` (Phase 1 with its handoff). Commits: `bd651f9` "test: count the ink 8 full repaint as a full clear" and the merge `5ce9aa4eae0d536b55ac9e887604f61355b4cab1`, whose parents are `bd651f9` and `421c49c15db10276fff40ac4f3501dbbd21560a1` (the head of PR #185).
+- **Runtime.** Node v24.23.0, `ink` 8.0.0, `react` 19.3.1, `react-reconciler` 0.34.0, darwin-arm64. The second unit run used Node v22.22.2.
+- **Local resources.** The worktree and the branch are removed after the fast-forward of local `develop`. The two Rex tabs of the terminal check are closed. The phase started no service, container or database. The logs named below are session scratch files and are temporary.
+- **Push.** Not done. Local `develop` is ahead of `origin/develop` (`37ef8a6`) by the plan commit, `1829ee7` from another session, the Phase 1 commits and the Phase 2 commits. The push security review runs on the final commit and goes to the owner with the request for push authorization, because this handoff commit changes the candidate.
+- **Next action.** The owner decides on the push and on Q2. After an authorized push, the checks in the phase file under "After an authorized push" apply.
+
+### Gate
+
+Commands as in the phase file, one after the other, on `5ce9aa4`. `node scripts/test-select.mjs plan --base origin/develop` printed the `broad` profile: `lint`, `syntax`, `package`, `fast`, `pty:smoke`, `recovery`, `efficiency`, `pty`. The run line also named `pty:smoke`, so that the selection the hosted push job runs was run as itself.
+
+| Check | Result |
+|---|---|
+| `npm run lint` | exit 0 |
+| `node --check index.mjs` | exit 0 |
+| `fast` on Node v24.23.0 | 1201 of 1201 |
+| `package` | 1 of 1 |
+| `recovery` | 1 of 1 |
+| `efficiency` | 19 of 19 |
+| `pty` | 314 tests: 313 passed, 0 failed, 1 skipped, 4226 s |
+| `pty:smoke` | 7 of 7 |
+| `fast` on Node v22.22.2 | 1201 of 1201 |
+| `node test/pty/readme-sample.mjs` | exit 0. The output is byte for byte the output of the Phase 1 build on Ink 7.1.1. The README has no sample block, so nothing changes |
+| Run time (UTC) | 19:44:50 to 21:01:53 |
+
+The unit count is the 1200 of Phase 1 plus the renderer test. The PTY count is the 311 of Phase 1 plus 3 harness tests.
+
+### Evidence by step
+
+| Step | Command | Result |
+|---|---|---|
+| 1 | `gh pr view 185`, `npm view ink versions`, `npm view ink@8 peerDependencies engines` | head `421c49c15db10276fff40ac4f3501dbbd21560a1`, OPEN, CONFLICTING; latest version 8.0.0; peer `react >=19.3.0`; engines `node >=22` |
+| 2 | `git merge --no-ff --no-commit` of the PR head | one conflict, in `package-lock.json`. `package.json` merged to `ink ^8.0.0`; `react` set to `^19.3.1`. The lockfile is `develop`'s lockfile after `npm install` |
+| 3 | `npm ci`, `npm ls ink react react-reconciler` | `ink@8.0.0`, `react@19.3.1`, `react-reconciler@0.34.0`; no `invalid`, no unmet peer. All 163 lockfile entries resolve on `registry.npmjs.org` |
+| 4 | `capture`, `mouse`, `terminal-focus`, `review-1031-clock`; CX-05/11; the compact chrome test | 35 of 35, 1 of 1 and 1 of 1 on Ink 8.0.0, inside 210 s with the install |
+| 4 | `onboarding`, `adaptive-polling`, `status` with the temporary wait log | 58 of 58, 550 s. The log holds one line, `status.test.mjs:649`, which also times out on Ink 7.1.1. No converted wait timed out. The harness file was restored |
+| Q1 red | three new harness tests on the old detectors | fail at their Ink 8 lines: `1 !== 4` full clears, `false !== true` for the erase after the restore, and two frames where one is expected. The Ink 7 forms in the same tests pass |
+| Q1 red | `test/renderer-full-repaint.test.mjs` against the old harness | fails: "the harness did not see the renderer repaint an overflowing frame". Passes on the corrected harness with Ink 8.0.0 (Node v24.23.0, v22.22.2, and with `CI=true`) and with Ink 7.1.1 |
+| Q1 proof | "the frame does not repaint by full clear in steady state" against a copy of the app whose frame is one row taller than the viewport (`GH_GLANCE_CAPTURE_ENTRY`), Ink 8.0.0 | old harness: passes. Corrected harness: fails with "7 full clears suggests an overflow repaint loop". Real app, corrected harness: passes |
+| 8 | terminal check for R1 in Rex, phase build against the Phase 1 build on Ink 7.1.1 | two reads, 25 s and 37 s after start: 24 rows each, 0 rows differ after the spinner and TIME cells are masked. Rows with an emoji, a variation selector, CJK text and a joined emoji match. Each raw output has one `ESC[2J` (the app's own alternate-screen entry) and no `ESC[J` or `ESC[1;1H`. Both tabs closed after `q` |
+
+### Review findings
+
+An independent reviewer read the Phase 2 diff against the phase file and compared the Ink 8.0.0 build with the Ink 7.1.1 build. Verdict: no blocker, two should-fix, five nits. The author repeated the reviewer's repaint, invisible-character and key-input probes on both versions and read the cited Ink lines.
+
+| ID | Severity | Finding | Disposition |
+|---|---|---|---|
+| Q1 | should-fix | Ink 8.0.0 repaints a frame that overflows the viewport with a cursor home and an erase down (`ESC[1;1H ESC[J`, `homeAndEraseDown`, `ink.js:41`, written at `ink.js:491` and `:497-509`). Ink 7.1.1 wrote `ESC[2J ESC[3J ESC[H` (`ink.js:768`). The harness counted only `ESC[2J`, so `fullClears` (`e2e.test.mjs:199`, `:203`, `mouse.test.mjs:126`, `:264`, `:304`, `status.test.mjs:1129`), `afterRestore.hasClear` (`cache.test.mjs:126`, `e2e.test.mjs:122`, `:238`, `keys.test.mjs:87`, `mouse.test.mjs:94`) and the byte fallback for the final frame could not see an Ink 8 repaint | Fixed test first (deviation P2-1). `test/pty/capture.mjs`: `FULL_CLEAR` counts both forms, `PRIMARY_ERASE` reports an erase after the restore, `FRAME_BOUNDARY` accepts `ESC[1;1H`. A unit test renders an overflowing frame through the installed Ink. On Ink 7.1.1 the counts do not change: that build writes an erase in display only at `ink.js:768` |
+| Q2 | should-fix | Ink 8.0.0 removes a standalone default-ignorable character when it draws a line (`output.js:38`). The probe shows U+200E, U+200F, U+061C, U+200B, U+00AD, U+2060 and U+FEFF removed; Ink 7.1.1 passed them. Widths are equal, so no cell moves. The app keeps U+200E and U+200F in titles on purpose, and they no longer reach the terminal. INFERRED, not shown on a terminal: a mixed-direction title that needs such a mark can display in another order where the terminal reorders bidirectional text | No app-side repair exists without a patched Ink, which D1 rejected. The code comment is corrected, the changelog has an entry and the plan has risk R5. Open: owner decision to accept it as a known issue (S4) |
+| Q3 | nit | During the uncommitted merge the index copy of `package.json` differed from the working tree | No defect in the commit: the staged `package.json` and `package-lock.json` digests equal `.sutura.json` (checked before the commit) |
+| Q4 | nit | Unchanged comments that the upgrade makes false: Ink's text caches are bounded at 4096 entries (`wrap-text.js:5`, `measure-text.js:3` in 8.0.0); the unmount repaint is no longer `ESC[2J ESC[3J`; `test/pty/capture.mjs:7` cited `log-update.js:20-57` | Fixed (deviation P2-2) |
+| Q5 | nit | The changelog sentence "sends only its changed part" is not exact: Ink 8 sends from the first changed column to the end of the line | Fixed (deviation P2-3) |
+| Q6 | nit | "No effect found" in the plan said more than the evidence. Differences on Ink 8.0.0, from a probe on both versions: Ctrl+C in the same read as other input exits (Ink 7 delivered it as text); terminal replies such as a cursor position report are dropped; `ESC O M` is Return; Ctrl+Space, Ctrl+], Ctrl+backslash and Ctrl+_ arrive as the printable key with `ctrl`; an Escape before `/`, Tab or Ctrl+Q sets `meta`; nested `Text` has no colors in screen-reader output; a tab is expanded to spaces | No code change. `index.mjs` binds none of `]`, backslash, `_`, space or backtick, and the `q` and `/` bindings read the same input. The plan paragraph is corrected |
+| Q7 | nit | Two line references in the plan no longer match the files | Rejected as a defect: the phase files cite lines of the base commit, and Phase 1 moved them |
+
 ## Deviations
 
 | ID | Plan | Discovery | Choice | Reason |
@@ -457,3 +518,10 @@ Four read-only passes (reuse, simplification, efficiency, altitude) read the dif
 | P1-7 | Seven unit expectations U1 to U7, five harness tests H1 to H3 | Several expectations share one setup | Five unit tests hold U1 to U7 (U7 has an added case for a stream without an encoding). Ten harness tests: the five planned and five for an open frame, a capture with no complete frame, an empty list with a global pattern, shell quoting and size delivery | The added tests cover the review repairs |
 | P1-8 | Commit after owner acceptance of Phase 1 | The owner approved both phases without a stop between them | Two local commits before the gate, so that the gate tested a commit | The gate identity is a commit, not a dirty tree |
 | P1-9 | One gate on one base | `1829ee7` arrived on local `develop` during the gate and changes `index.mjs` | Rebase and a second full gate | Evidence is valid only for the tested source |
+| P2-1 | Phase 2 does not touch the harness | Q1: on Ink 8 five repaint-loop assertions and five primary-buffer assertions could not fail | One more commit before the merge: `test/pty/capture.mjs`, `test/pty/capture.test.mjs` (3 tests), `test/renderer-full-repaint.test.mjs` (new, in the `fast` selection) and one comment in `test/pty/e2e.test.mjs` | The same kind of silent loss as D4, found after approval. The unit test fails if a later Ink changes the repaint bytes again |
+| P2-2 | Comments only at the listed lines | Q4 and Q2 | Three more comments corrected in `index.mjs` (invisible format characters, text caches, unmount repaint), one in `test/pty/capture.mjs` and one in `test/pty/e2e.test.mjs` | They described Ink 7 behavior as current |
+| P2-3 | One fixed changelog entry | Q5 and Q2 | The third sentence reads "from its first changed column, not from its start". A second entry describes the invisible format characters | Accuracy, and a difference a user can see |
+| P2-4 | Independent review after the commit | The second Phase 1 gate left about 75 minutes | The reviewer read the uncommitted merge. The reviewed files were saved, and the committed files have the same sha256 values, except for the repairs the review caused | No waiting time lost |
+| P2-5 | Simplify pass after the review | Outside the package files the phase changes four patterns and two expressions in the harness, plus tests and comments | No four-pass simplify run. The author checked the harness hunk for reuse, simplification, efficiency and altitude: one shared pattern fragment (`HOME`) and the renderer unit test came from it | Four review passes cost more than this diff justifies |
+| P2-6 | `pty:smoke` counts as part of `pty` | The hosted push job runs `pty:smoke` with its own filters and environment, and it is the first Linux run on Ink 8 | The gate ran `pty:smoke` as its own selection too | Low cost; same selection as the hosted job |
+| P2-7 | The gate ends with the push security review | The handoff commit changes the candidate commit | The review runs on the final commit, after this handoff, and is reported with the push request | The review must name the commit that is pushed |

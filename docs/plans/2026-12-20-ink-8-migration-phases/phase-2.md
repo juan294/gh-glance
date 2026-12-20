@@ -2,6 +2,8 @@
 
 Part of [Migrate the terminal renderer to Ink 8](../2026-12-20-ink-8-migration.md). Read the master plan first.
 
+**Executed on 20 December 2026.** The steps below are the approved text. The results, the review findings Q1 to Q7 and the seven deviations (P2-1 to P2-7) are in the [notes](../2026-12-20-ink-8-migration-notes.md#phase-2-implementation-handoff).
+
 **Outcome.** gh-glance runs on Ink 8.0.0 and React 19.3.1. Mouse column resizing and refresh on terminal focus work as on Ink 7. Changed lines send fewer bytes to the terminal.
 
 **Depends on.** Phase 1 accepted and present on local `develop`.
