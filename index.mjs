@@ -823,7 +823,7 @@ async function runGh(args, { signal, operation, input = null, execute = null,
   try {
     assertBoundCredential(bound);
     if (identityCoordinator && operation === "budget-core-observer") {
-      control = startIdentityControl(identityCoordinator, requestNow());
+      control = startIdentityControl(identityCoordinator, requestNow);
       if (!control.ok) throw new Error(identityCoordinationMessage(control.reason));
     }
     // Admission can precede this per-call transport slot by many seconds.
@@ -963,7 +963,7 @@ async function runGh(args, { signal, operation, input = null, execute = null,
     }
     if (control?.ok) {
       const settle = () => settleIdentityControl(identityCoordinator, control.value,
-        childClosed ? requestStdout ?? requestError?.stdout : null, requestNow(),
+        childClosed ? requestStdout ?? requestError?.stdout : null, requestNow,
         { neverStarted: !requestStarted && (!dispatchEvidence || knownNeverStarted) });
       const settled = await retryIdentityCompletion(settle, { timeoutMs: IDENTITY_RELEASE_WAIT_MS, shouldRetry: () => !identityCoordinator.isClosed() });
       if (!settled.ok) identityCoordinator.deferCompletion(`control:${control.value.id}`, settle);
@@ -3864,10 +3864,15 @@ function normalizeIdentityRegistry(raw, version = IDENTITY_VERSION) {
   return raw;
 }
 
-function withIdentityRegistry(root, operation, { now = Date.now(), kill = process.kill.bind(process) } = {}) {
+function withIdentityRegistry(root, operation, { now: clock = Date.now, kill = process.kill.bind(process) } = {}) {
   const path = join(root, "registry.json");
-  const scope = { path, hash: "identity-registry", host: "github.com", identityProvider: null, kill };
+  const scope = { path, hash: "identity-registry", host: "github.com", identityProvider: null, kill,
+    now: typeof clock === "function" ? clock : () => clock };
+  const requestedAt = scope.now();
   return withGovernorLock(scope, () => {
+    // Another pane can commit quota evidence while we wait for the registry.
+    // Retirement reads that ledger before the ordinary governor operation.
+    const now = governorEffectiveTime(scope, requestedAt);
     // Read and parse are separated for the same reason readGovernorState
     // separates them: EACCES, EIO or EMFILE mean "try again", while unparseable
     // bytes mean "stop and preserve the evidence". Collapsing the two reported a
@@ -4040,8 +4045,8 @@ function inspectLegacyMigration(root, state, now) {
   return { ok: true };
 }
 
-function claimIdentityBootstrap(root, { credentialKey, host, resource = "core", now = Date.now(), kill = process.kill.bind(process) } = {}) {
-  return withIdentityRegistry(root, (state) => {
+function claimIdentityBootstrap(root, { credentialKey, host, resource = "core", now: clock = Date.now, kill = process.kill.bind(process) } = {}) {
+  return withIdentityRegistry(root, (state, now) => {
     const migration = inspectLegacyMigration(root, state, now);
     if (!migration.ok) return migration;
     const transport = state.hosts[host] ??= emptyIdentityTransport();
@@ -4065,7 +4070,7 @@ function claimIdentityBootstrap(root, { credentialKey, host, resource = "core", 
     transport.permits.push({ pid: process.pid, nonce, startedAt: now, kind: "bootstrap", bootId: null });
     transport.lastStartedAt = now;
     return { ok: true, value: { id, nonce } };
-  }, { now, kill });
+  }, { now: clock, kill });
 }
 
 function readIdentityQuotaState(registry, scope, now, options = {}) {
@@ -4119,8 +4124,8 @@ function importIdentityDebts(root, state, credentialKey, identity, now) {
   });
 }
 
-function finishIdentityBootstrap(root, { credentialKey, id, nonce, response = null, now = Date.now(), isCurrent = () => true } = {}) {
-  return withIdentityRegistry(root, (state) => {
+function finishIdentityBootstrap(root, { credentialKey, id, nonce, response = null, now: clock = Date.now, isCurrent = () => true } = {}) {
+  return withIdentityRegistry(root, (state, now) => {
     const attempt = state.attempts[id];
     if (!attempt || attempt.nonce !== nonce || attempt.credentialKey !== credentialKey) return { ok: false, reason: "stale" };
     const transport = state.hosts[attempt.host];
@@ -4169,7 +4174,7 @@ function finishIdentityBootstrap(root, { credentialKey, id, nonce, response = nu
     if (!isCurrent()) return { ok: false, reason: "stale" };
     state.identities[credentialKey] = identity;
     return { ok: true, value: { ...identity, credentialKey } };
-  }, { now });
+  }, { now: clock });
 }
 
 function createSettlementContext(scope, coordinator) {
@@ -4233,12 +4238,12 @@ function createIdentityCoordinator({ host, pathOptions = {}, env = process.env, 
       if (!resolved.ok) { current = null; failure = resolved; return resolved; }
       revision = resolved.value.configurationRevision;
       const { credentialKey } = resolved.value;
-      const stored = withIdentityRegistry(root, (state) => {
-        const migration = inspectLegacyMigration(root, state, now());
+      const stored = withIdentityRegistry(root, (state, at) => {
+        const migration = inspectLegacyMigration(root, state, at);
         if (!migration.ok) return migration;
         const identity = state.identities[credentialKey];
         return { ok: true, value: identity ? { ...identity, credentialKey } : null };
-      }, { now: now(), kill });
+      }, { now, kill });
       // A retryable lock failure says nothing about the identity, and nulling
       // `current` for one makes ensureScope retire the lease and blank every
       // tab -- discarding the ETags that make the next round cheap.
@@ -4248,7 +4253,7 @@ function createIdentityCoordinator({ host, pathOptions = {}, env = process.env, 
         failure = { ok: false, reason: "identity-unavailable" };
         return failure;
       }
-      const claim = claimIdentityBootstrap(root, { credentialKey, host: selectedHost, now: now(), kill });
+      const claim = claimIdentityBootstrap(root, { credentialKey, host: selectedHost, now, kill });
       if (!claim.ok) { if (!retryableCoordination(claim.reason)) current = null; failure = claim; return claim; }
       const proofRevision = resolved.value.configurationRevision;
       // Check after claim lock waits as well as inside deferred completion:
@@ -4270,7 +4275,7 @@ function createIdentityCoordinator({ host, pathOptions = {}, env = process.env, 
             retryAfter: parsed.headers["retry-after"] ?? null, secondary: SECONDARY_LIMIT_PATTERN.test(String(body?.message ?? "")) };
         }))(selectedHost, { signal: bootstrapAbort.signal });
       } catch { /* raw authentication errors never leave the credential seam */ }
-      const finish = () => finishIdentityBootstrap(root, { credentialKey, ...claim.value, response, now: now(), isCurrent });
+      const finish = () => finishIdentityBootstrap(root, { credentialKey, ...claim.value, response, now, isCurrent });
       const settled = await retryIdentityCompletion(finish, { shouldRetry: () => !closed });
       if (!settled.ok && ["busy", "unwritable"].includes(settled.reason)) deferCompletion(`bootstrap:${claim.value.id}`, finish);
       if (!isCurrent()) { current = null; return { ok: false, reason: "stale" }; }
@@ -4296,10 +4301,10 @@ async function retryIdentityCompletion(operation, { timeoutMs = GH_TIMEOUT_MS, s
   }
 }
 
-function startIdentityControl(coordinator, now = Date.now()) {
+function startIdentityControl(coordinator, clock = Date.now) {
   const identity = coordinator.current();
   if (!identity) return { ok: false, reason: "identity-unavailable" };
-  return withIdentityRegistry(coordinator.root, (registry) => {
+  return withIdentityRegistry(coordinator.root, (registry, now) => {
     const scope = { ...createQuotaScope(identity, { root: coordinator.root, now: () => now }), rootLocked: true };
     return withGovernorLock(scope, () => {
       const loaded = readIdentityQuotaState(registry, scope, now);
@@ -4344,12 +4349,12 @@ function startIdentityControl(coordinator, now = Date.now()) {
           generation: state.controlReceipts.core.receipt.generation,
           deadline: state.controlReceipts.core.receipt.deadline } } } : written;
     });
-  }, { now });
+  }, { now: clock });
 }
 
-function settleIdentityControl(coordinator, control, stdout, now = Date.now(),
+function settleIdentityControl(coordinator, control, stdout, clock = Date.now,
   { neverStarted = false } = {}) {
-  return withIdentityRegistry(coordinator.root, (registry) => {
+  return withIdentityRegistry(coordinator.root, (registry, now) => {
     const attempt = registry.attempts[control.id];
     if (!attempt) return { ok: false, reason: "stale" };
     const parsed = parseGhApiResponse(stdout ?? "");
@@ -4383,7 +4388,7 @@ function settleIdentityControl(coordinator, control, stdout, now = Date.now(),
       }
       return writeGovernorQuotaState(scope.path, loaded.value, now, loaded.migration);
     });
-  }, { now });
+  }, { now: clock });
 }
 
 const HTTP_PERMIT_FAILURE_HOLDS = Object.freeze({
@@ -4455,7 +4460,7 @@ async function acquireIdentityHttpPermit(coordinator, {
         transport.permits.push({ pid: process.pid, nonce, startedAt: permitAt, kind: "request", bootId: null });
         transport.lastStartedAt = permitAt;
         return { ok: true, value: { nonce, host: identity.host } };
-      }, { now: now() });
+      }, { now });
       if (result.ok) { acquired = true; return result.value; }
       // A contended registry lock is the same class of wait as a held permit:
       // both mean "not yet", not "no identity". Only transport-busy carries a
@@ -4471,7 +4476,7 @@ async function acquireIdentityHttpPermit(coordinator, {
         const transport = state.hosts[identity.host];
         if (transport) transport.waiters = transport.waiters.filter((waiter) => waiter.nonce !== nonce);
         return { ok: true };
-      }, { now: now() });
+      }, { now });
       const cleaned = cleanup();
       if (!cleaned.ok) coordinator.deferCompletion?.(`waiter:${nonce}`, cleanup);
     }
@@ -4640,8 +4645,7 @@ function releaseIdentityHttpPermit(coordinator, permit, error = null, now = Date
 // pause. A reset recovers only a pause whose last throttle predates that reset,
 // so one primary window elects at most one recovery.
 function retryThrottledTransport(root, host, { now = Date.now, resetAt = null } = {}) {
-  const at = now();
-  return withIdentityRegistry(root, (state) => {
+  return withIdentityRegistry(root, (state, at) => {
     const transport = state.hosts[host];
     if (!transport?.throttle?.paused) return { ok: true, value: { resumed: false } };
     if (resetAt !== null &&
@@ -4650,7 +4654,7 @@ function retryThrottledTransport(root, host, { now = Date.now, resetAt = null } 
     }
     transport.throttle = emptyTransportThrottle();
     return { ok: true, value: { resumed: true, cooldownUntil: transport.cooldownUntil } };
-  }, { now: at });
+  }, { now });
 }
 
 function retryPausedTransport(coordinator, options = {}) {
@@ -4666,7 +4670,7 @@ function retryTransportAfterReset(coordinator, scope, now = Date.now) {
   const snapshot = inspectGovernor({ ...scope, identityProvider: null }, at);
   const resetAt = snapshot.ok ? snapshot.value.budgets.core?.resetMs : null;
   if (!Number.isFinite(resetAt) || at < resetAt) return { ok: true, value: { resumed: false } };
-  return retryPausedTransport(coordinator, { now: () => at, resetAt });
+  return retryPausedTransport(coordinator, { now, resetAt });
 }
 
 function identityCoordinationMessage(reason) {
@@ -5744,6 +5748,9 @@ function readGovernorState(path, nowMs, { persistMigration = true } = {}) {
       ? { ok: true, value: emptyGovernorState(), missing: true }
       : { ok: false, reason: "unwritable" };
   }
+  // The read-only doctor takes no lock. Sample its clock after reading the
+  // bytes so a concurrent commit cannot appear to come from the future.
+  if (nowMs === undefined) nowMs = Date.now();
   try {
     if (Buffer.byteLength(raw) > GOVERNOR_MAX_LEDGER_BYTES) return { ok: false, reason: "capacity" };
     const parsed = JSON.parse(raw);
@@ -6125,7 +6132,7 @@ function withGovernorLock(scope, operation, {
         try { statSync(scope.path); } catch { return { ok: false, reason: "corrupt" }; }
       }
       return withGovernorLock({ ...scope, rootLocked: true }, operation, { pid, nonce, waitMs, kill, observeArtifact });
-    }, { now: scopeNow(scope), kill });
+    }, { now: scope.now, kill });
   }
   const current = currentGovernorScope(scope);
   if (!current.ok) return current;
@@ -7351,7 +7358,7 @@ function governorHealth(result, nowMs = Date.now()) {
 // path may retire old registry attempts and persist the resulting registry.
 // A cached identity is useful only when it identifies one quota account for
 // the requested host. Multiple accounts cannot be resolved without probing.
-function doctorCachedQuotaScope(host, { root = identityRegistryRoot(), nowMs = Date.now() } = {}) {
+function doctorCachedQuotaScope(host, { root = identityRegistryRoot(), nowMs } = {}) {
   const registryPath = join(root, "registry.json");
   let registry;
   try {
@@ -8663,8 +8670,8 @@ function normalizeGitHubAppTokenResponse(response, provider, nowMs) {
   return { token: body.token, expiresAt };
 }
 
-function persistGitHubAppIdentity(root, identity, now = Date.now()) {
-  return withIdentityRegistry(root, (state) => {
+function persistGitHubAppIdentity(root, identity, clock = Date.now) {
+  return withIdentityRegistry(root, (state, now) => {
     const scope = { ...createQuotaScope(identity, { root, now: () => now }), rootLocked: true };
     const initialized = withGovernorLock(scope, () => {
       const loaded = readIdentityQuotaState(state, scope, now);
@@ -8676,7 +8683,7 @@ function persistGitHubAppIdentity(root, identity, now = Date.now()) {
       id: identity.id, login: identity.login, quotaKey: identity.quotaKey,
       accessKey: identity.accessKey, generation: identity.generation, observedAt: now };
     return { ok: true, value: identity };
-  }, { now });
+  }, { now: clock });
 }
 
 const GITHUB_APP_ATTEMPT_WINDOW_MS = 60 * 60_000;
@@ -10625,7 +10632,7 @@ function createCollectorAcquisitionRuntime({
       credentialEnvironment = resolved.environment;
       capabilities = resolved.capabilities;
       if (context.identity?.accessKey !== identity.accessKey) {
-        const persisted = persistGitHubAppIdentity(context.coordinator.root, identity, now());
+        const persisted = persistGitHubAppIdentity(context.coordinator.root, identity, now);
         if (!persisted.ok) throw new Error("collector provider unavailable");
       }
     } else {
