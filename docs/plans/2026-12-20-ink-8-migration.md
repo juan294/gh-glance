@@ -2,7 +2,7 @@
 
 **Approved by the owner, 20 December 2026** ("approved, go ahead with both phases"). gh-glance can move from Ink 7.1.1 to Ink 8.0.0 with no change in behavior. Two things must change first: the app must read mouse and focus reports itself, and terminal tests that search the byte stream for displayed text must read the replayed screen. Both are proven on a disposable build: with them the full terminal suite passes on Ink 8.0.0 (301 tests, 300 passed, 1 skipped), and the same code passes its control tests on Ink 7.1.1 (104 of 104). The work is two phases. Phase 1 lands on Ink 7 and changes no dependency. Phase 2 is the upgrade.
 
-**Status, 20 December 2026.** Both phases are implemented and gated on local `develop`. The push of `develop` waits for the owner's authorization. Results, review findings and deviations: [notes](2026-12-20-ink-8-migration-notes.md#phase-1-implementation-handoff).
+**Status, 20 December 2026.** Both phases are implemented and gated on local `develop`. The owner authorized the push of `develop` on 21 December 2026. Results, review findings and deviations: [notes](2026-12-20-ink-8-migration-notes.md#phase-1-implementation-handoff).
 
 Owner request, 20 December 2026: "let's migrate now" (Dependabot PR #185, `ink` 7.1.1 to 8.0.0). The approval covers both phases back to back in local worktrees and the local commits. It grants no push, merge or release authority.
 
@@ -237,7 +237,7 @@ grep -a -c "waitForAwk(" test/pty/*.mjs
 - **R2, platform coverage.** The full PTY suite runs on macOS and Node 24 locally. Hosted runs on `develop` cover lint, units on Node 22 and 24, and the terminal smoke on Linux. Phase 2 adds the unit selection on Node 22.22.2 locally.
 - **R3, latent byte-stream readers.** Whether Ink 8 splits a text depends on what the line showed before, so a reader excluded in the sweep can start to miss after a copy change or a timing change. A positive assertion then fails loudly. A wait then times out silently. Rule from Phase 1 onward, recorded in `CONTRIBUTING.md`: a new wait or assertion on displayed text reads the screen. The temporary wait log in the notes finds silent timeouts when a test turns slow.
 - **R4, release age.** 8.0.0 was published on 2026-10-03 and has no patch release. Phase 2 rechecks the latest 8.x version and its notes before the install.
-- **R5, invisible format characters.** Found by the Phase 2 review. Ink 8 does not send a standalone left-to-right or right-to-left mark (U+200E, U+200F) or another default-ignorable character to the terminal. INFERRED, not shown on a terminal: a mixed-direction title that needs such a mark can display in another order where the terminal reorders bidirectional text. The app cannot restore the marks without a patched Ink, which D1 rejected. Severity S4. Open for the owner: accept as a known issue, or stay on Ink 7.
+- **R5, invisible format characters.** Found by the Phase 2 review. Ink 8 does not send a standalone left-to-right or right-to-left mark (U+200E, U+200F) or another default-ignorable character to the terminal. INFERRED, not shown on a terminal: a mixed-direction title that needs such a mark can display in another order where the terminal reorders bidirectional text. The app cannot restore the marks without a patched Ink, which D1 rejected. Severity S4. Accepted by the owner as a known issue on 21 December 2026.
 
 ## Verification and acceptance
 
