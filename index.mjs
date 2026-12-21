@@ -271,14 +271,16 @@ const ANIMATE = !process.env.GH_GLANCE_NO_ANIMATION;
 // open an issue or a fork PR and pick the title, and a commit subject (which is
 // what `displayTitle` is for push runs) has no byte restrictions at all.
 //
-// ink strips CSI sequences but -- verified against ink 7.1.1 -- deliberately
-// preserves OSC sequences, SGR, and bare C0 controls so callers can pass
-// chalk-styled strings through. So OSC 8 hyperlinks survive (an attacker-chosen
-// clickable URL with no visual tell), CR survives (rewinds the cursor and
-// overwrites the row above, which can forge or blank a neighbouring row --
-// including making a critical alert read as clean), BEL survives (rings once
-// per redraw, every 5s), and LF survives (one hostile title inflates to N lines
-// and evicts other rows out of a height-clamped frame entirely).
+// ink strips CSI sequences and -- verified against ink 8.0.0 -- control
+// characters other than tab and line feed, but deliberately preserves OSC
+// sequences and SGR so callers can pass chalk-styled strings through. So OSC 8
+// hyperlinks survive (an attacker-chosen clickable URL with no visual tell),
+// and LF survives (one hostile title inflates to N lines and evicts other rows
+// out of a height-clamped frame entirely). ink 7 also let CR through (rewinds
+// the cursor and overwrites the row above, which can forge or blank a
+// neighbouring row -- including making a critical alert read as clean) and BEL
+// (rings once per redraw, every 5s). ink 8 removes both, but what the renderer
+// lets through changed between two versions, so nothing below relies on it.
 //
 // So sanitize here, at the data boundary, inside the parse() closures -- never
 // on the composed output stream, which would strip ink's own SGR codes, the
@@ -301,14 +303,20 @@ const ANIMATE = !process.env.GH_GLANCE_NO_ANIMATION;
 // reordering, so the row displays something other than its data. Deliberately
 // NOT extended to U+200E/U+200F or to general category Cf: those are how
 // legitimate mixed-direction Arabic and Hebrew titles render correctly, and
-// preserving real RTL text is a stated property of this function.
+// preserving real RTL text is a stated property of this function. ink 8
+// removes a standalone invisible format character (U+200E, U+200F, U+061C,
+// U+200B and the rest of Default_Ignorable_Code_Point) when it draws a line, so
+// those marks stay in the data but no longer reach the terminal. The letters,
+// and a joiner inside a word or an emoji sequence, still do.
 // eslint-disable-next-line no-control-regex -- matching control characters is the entire purpose
 const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]+/g;
 const BIDI_OVERRIDES = /[‪-‮⁦-⁩]/g;
 
 // Titles are rendered at whatever length GitHub returns, and ink memoizes
-// wrapped text in a module-level cache it never evicts -- so unbounded remote
-// strings are unbounded retention in a process meant to run for hours. Clamp
+// wrapped and measured text in module-level caches. ink 7 never evicted them;
+// ink 8 keeps at most 4096 entries in each, with no limit on the length of an
+// entry -- so unbounded remote strings are still large retention in a process
+// meant to run for hours. Clamp
 // far above any realistic column width so ink's own ellipsis stays what the user
 // actually sees, and clamp by codepoint: slicing mid-surrogate produces a string
 // whose measured width disagrees with what the terminal draws, which
@@ -823,7 +831,7 @@ async function runGh(args, { signal, operation, input = null, execute = null,
   try {
     assertBoundCredential(bound);
     if (identityCoordinator && operation === "budget-core-observer") {
-      control = startIdentityControl(identityCoordinator, requestNow());
+      control = startIdentityControl(identityCoordinator, requestNow);
       if (!control.ok) throw new Error(identityCoordinationMessage(control.reason));
     }
     // Admission can precede this per-call transport slot by many seconds.
@@ -963,7 +971,7 @@ async function runGh(args, { signal, operation, input = null, execute = null,
     }
     if (control?.ok) {
       const settle = () => settleIdentityControl(identityCoordinator, control.value,
-        childClosed ? requestStdout ?? requestError?.stdout : null, requestNow(),
+        childClosed ? requestStdout ?? requestError?.stdout : null, requestNow,
         { neverStarted: !requestStarted && (!dispatchEvidence || knownNeverStarted) });
       const settled = await retryIdentityCompletion(settle, { timeoutMs: IDENTITY_RELEASE_WAIT_MS, shouldRetry: () => !identityCoordinator.isClosed() });
       if (!settled.ok) identityCoordinator.deferCompletion(`control:${control.value.id}`, settle);
@@ -3864,10 +3872,15 @@ function normalizeIdentityRegistry(raw, version = IDENTITY_VERSION) {
   return raw;
 }
 
-function withIdentityRegistry(root, operation, { now = Date.now(), kill = process.kill.bind(process) } = {}) {
+function withIdentityRegistry(root, operation, { now: clock = Date.now, kill = process.kill.bind(process) } = {}) {
   const path = join(root, "registry.json");
-  const scope = { path, hash: "identity-registry", host: "github.com", identityProvider: null, kill };
+  const scope = { path, hash: "identity-registry", host: "github.com", identityProvider: null, kill,
+    now: typeof clock === "function" ? clock : () => clock };
+  const requestedAt = scope.now();
   return withGovernorLock(scope, () => {
+    // Another pane can commit quota evidence while we wait for the registry.
+    // Retirement reads that ledger before the ordinary governor operation.
+    const now = governorEffectiveTime(scope, requestedAt);
     // Read and parse are separated for the same reason readGovernorState
     // separates them: EACCES, EIO or EMFILE mean "try again", while unparseable
     // bytes mean "stop and preserve the evidence". Collapsing the two reported a
@@ -4040,8 +4053,8 @@ function inspectLegacyMigration(root, state, now) {
   return { ok: true };
 }
 
-function claimIdentityBootstrap(root, { credentialKey, host, resource = "core", now = Date.now(), kill = process.kill.bind(process) } = {}) {
-  return withIdentityRegistry(root, (state) => {
+function claimIdentityBootstrap(root, { credentialKey, host, resource = "core", now: clock = Date.now, kill = process.kill.bind(process) } = {}) {
+  return withIdentityRegistry(root, (state, now) => {
     const migration = inspectLegacyMigration(root, state, now);
     if (!migration.ok) return migration;
     const transport = state.hosts[host] ??= emptyIdentityTransport();
@@ -4065,7 +4078,7 @@ function claimIdentityBootstrap(root, { credentialKey, host, resource = "core", 
     transport.permits.push({ pid: process.pid, nonce, startedAt: now, kind: "bootstrap", bootId: null });
     transport.lastStartedAt = now;
     return { ok: true, value: { id, nonce } };
-  }, { now, kill });
+  }, { now: clock, kill });
 }
 
 function readIdentityQuotaState(registry, scope, now, options = {}) {
@@ -4119,8 +4132,8 @@ function importIdentityDebts(root, state, credentialKey, identity, now) {
   });
 }
 
-function finishIdentityBootstrap(root, { credentialKey, id, nonce, response = null, now = Date.now(), isCurrent = () => true } = {}) {
-  return withIdentityRegistry(root, (state) => {
+function finishIdentityBootstrap(root, { credentialKey, id, nonce, response = null, now: clock = Date.now, isCurrent = () => true } = {}) {
+  return withIdentityRegistry(root, (state, now) => {
     const attempt = state.attempts[id];
     if (!attempt || attempt.nonce !== nonce || attempt.credentialKey !== credentialKey) return { ok: false, reason: "stale" };
     const transport = state.hosts[attempt.host];
@@ -4169,7 +4182,7 @@ function finishIdentityBootstrap(root, { credentialKey, id, nonce, response = nu
     if (!isCurrent()) return { ok: false, reason: "stale" };
     state.identities[credentialKey] = identity;
     return { ok: true, value: { ...identity, credentialKey } };
-  }, { now });
+  }, { now: clock });
 }
 
 function createSettlementContext(scope, coordinator) {
@@ -4233,12 +4246,12 @@ function createIdentityCoordinator({ host, pathOptions = {}, env = process.env, 
       if (!resolved.ok) { current = null; failure = resolved; return resolved; }
       revision = resolved.value.configurationRevision;
       const { credentialKey } = resolved.value;
-      const stored = withIdentityRegistry(root, (state) => {
-        const migration = inspectLegacyMigration(root, state, now());
+      const stored = withIdentityRegistry(root, (state, at) => {
+        const migration = inspectLegacyMigration(root, state, at);
         if (!migration.ok) return migration;
         const identity = state.identities[credentialKey];
         return { ok: true, value: identity ? { ...identity, credentialKey } : null };
-      }, { now: now(), kill });
+      }, { now, kill });
       // A retryable lock failure says nothing about the identity, and nulling
       // `current` for one makes ensureScope retire the lease and blank every
       // tab -- discarding the ETags that make the next round cheap.
@@ -4248,7 +4261,7 @@ function createIdentityCoordinator({ host, pathOptions = {}, env = process.env, 
         failure = { ok: false, reason: "identity-unavailable" };
         return failure;
       }
-      const claim = claimIdentityBootstrap(root, { credentialKey, host: selectedHost, now: now(), kill });
+      const claim = claimIdentityBootstrap(root, { credentialKey, host: selectedHost, now, kill });
       if (!claim.ok) { if (!retryableCoordination(claim.reason)) current = null; failure = claim; return claim; }
       const proofRevision = resolved.value.configurationRevision;
       // Check after claim lock waits as well as inside deferred completion:
@@ -4270,7 +4283,7 @@ function createIdentityCoordinator({ host, pathOptions = {}, env = process.env, 
             retryAfter: parsed.headers["retry-after"] ?? null, secondary: SECONDARY_LIMIT_PATTERN.test(String(body?.message ?? "")) };
         }))(selectedHost, { signal: bootstrapAbort.signal });
       } catch { /* raw authentication errors never leave the credential seam */ }
-      const finish = () => finishIdentityBootstrap(root, { credentialKey, ...claim.value, response, now: now(), isCurrent });
+      const finish = () => finishIdentityBootstrap(root, { credentialKey, ...claim.value, response, now, isCurrent });
       const settled = await retryIdentityCompletion(finish, { shouldRetry: () => !closed });
       if (!settled.ok && ["busy", "unwritable"].includes(settled.reason)) deferCompletion(`bootstrap:${claim.value.id}`, finish);
       if (!isCurrent()) { current = null; return { ok: false, reason: "stale" }; }
@@ -4296,10 +4309,10 @@ async function retryIdentityCompletion(operation, { timeoutMs = GH_TIMEOUT_MS, s
   }
 }
 
-function startIdentityControl(coordinator, now = Date.now()) {
+function startIdentityControl(coordinator, clock = Date.now) {
   const identity = coordinator.current();
   if (!identity) return { ok: false, reason: "identity-unavailable" };
-  return withIdentityRegistry(coordinator.root, (registry) => {
+  return withIdentityRegistry(coordinator.root, (registry, now) => {
     const scope = { ...createQuotaScope(identity, { root: coordinator.root, now: () => now }), rootLocked: true };
     return withGovernorLock(scope, () => {
       const loaded = readIdentityQuotaState(registry, scope, now);
@@ -4344,12 +4357,12 @@ function startIdentityControl(coordinator, now = Date.now()) {
           generation: state.controlReceipts.core.receipt.generation,
           deadline: state.controlReceipts.core.receipt.deadline } } } : written;
     });
-  }, { now });
+  }, { now: clock });
 }
 
-function settleIdentityControl(coordinator, control, stdout, now = Date.now(),
+function settleIdentityControl(coordinator, control, stdout, clock = Date.now,
   { neverStarted = false } = {}) {
-  return withIdentityRegistry(coordinator.root, (registry) => {
+  return withIdentityRegistry(coordinator.root, (registry, now) => {
     const attempt = registry.attempts[control.id];
     if (!attempt) return { ok: false, reason: "stale" };
     const parsed = parseGhApiResponse(stdout ?? "");
@@ -4383,7 +4396,7 @@ function settleIdentityControl(coordinator, control, stdout, now = Date.now(),
       }
       return writeGovernorQuotaState(scope.path, loaded.value, now, loaded.migration);
     });
-  }, { now });
+  }, { now: clock });
 }
 
 const HTTP_PERMIT_FAILURE_HOLDS = Object.freeze({
@@ -4455,7 +4468,7 @@ async function acquireIdentityHttpPermit(coordinator, {
         transport.permits.push({ pid: process.pid, nonce, startedAt: permitAt, kind: "request", bootId: null });
         transport.lastStartedAt = permitAt;
         return { ok: true, value: { nonce, host: identity.host } };
-      }, { now: now() });
+      }, { now });
       if (result.ok) { acquired = true; return result.value; }
       // A contended registry lock is the same class of wait as a held permit:
       // both mean "not yet", not "no identity". Only transport-busy carries a
@@ -4471,7 +4484,7 @@ async function acquireIdentityHttpPermit(coordinator, {
         const transport = state.hosts[identity.host];
         if (transport) transport.waiters = transport.waiters.filter((waiter) => waiter.nonce !== nonce);
         return { ok: true };
-      }, { now: now() });
+      }, { now });
       const cleaned = cleanup();
       if (!cleaned.ok) coordinator.deferCompletion?.(`waiter:${nonce}`, cleanup);
     }
@@ -4640,8 +4653,7 @@ function releaseIdentityHttpPermit(coordinator, permit, error = null, now = Date
 // pause. A reset recovers only a pause whose last throttle predates that reset,
 // so one primary window elects at most one recovery.
 function retryThrottledTransport(root, host, { now = Date.now, resetAt = null } = {}) {
-  const at = now();
-  return withIdentityRegistry(root, (state) => {
+  return withIdentityRegistry(root, (state, at) => {
     const transport = state.hosts[host];
     if (!transport?.throttle?.paused) return { ok: true, value: { resumed: false } };
     if (resetAt !== null &&
@@ -4650,7 +4662,7 @@ function retryThrottledTransport(root, host, { now = Date.now, resetAt = null } 
     }
     transport.throttle = emptyTransportThrottle();
     return { ok: true, value: { resumed: true, cooldownUntil: transport.cooldownUntil } };
-  }, { now: at });
+  }, { now });
 }
 
 function retryPausedTransport(coordinator, options = {}) {
@@ -4666,7 +4678,7 @@ function retryTransportAfterReset(coordinator, scope, now = Date.now) {
   const snapshot = inspectGovernor({ ...scope, identityProvider: null }, at);
   const resetAt = snapshot.ok ? snapshot.value.budgets.core?.resetMs : null;
   if (!Number.isFinite(resetAt) || at < resetAt) return { ok: true, value: { resumed: false } };
-  return retryPausedTransport(coordinator, { now: () => at, resetAt });
+  return retryPausedTransport(coordinator, { now, resetAt });
 }
 
 function identityCoordinationMessage(reason) {
@@ -5744,6 +5756,9 @@ function readGovernorState(path, nowMs, { persistMigration = true } = {}) {
       ? { ok: true, value: emptyGovernorState(), missing: true }
       : { ok: false, reason: "unwritable" };
   }
+  // The read-only doctor takes no lock. Sample its clock after reading the
+  // bytes so a concurrent commit cannot appear to come from the future.
+  if (nowMs === undefined) nowMs = Date.now();
   try {
     if (Buffer.byteLength(raw) > GOVERNOR_MAX_LEDGER_BYTES) return { ok: false, reason: "capacity" };
     const parsed = JSON.parse(raw);
@@ -6125,7 +6140,7 @@ function withGovernorLock(scope, operation, {
         try { statSync(scope.path); } catch { return { ok: false, reason: "corrupt" }; }
       }
       return withGovernorLock({ ...scope, rootLocked: true }, operation, { pid, nonce, waitMs, kill, observeArtifact });
-    }, { now: scopeNow(scope), kill });
+    }, { now: scope.now, kill });
   }
   const current = currentGovernorScope(scope);
   if (!current.ok) return current;
@@ -7351,7 +7366,7 @@ function governorHealth(result, nowMs = Date.now()) {
 // path may retire old registry attempts and persist the resulting registry.
 // A cached identity is useful only when it identifies one quota account for
 // the requested host. Multiple accounts cannot be resolved without probing.
-function doctorCachedQuotaScope(host, { root = identityRegistryRoot(), nowMs = Date.now() } = {}) {
+function doctorCachedQuotaScope(host, { root = identityRegistryRoot(), nowMs } = {}) {
   const registryPath = join(root, "registry.json");
   let registry;
   try {
@@ -8663,8 +8678,8 @@ function normalizeGitHubAppTokenResponse(response, provider, nowMs) {
   return { token: body.token, expiresAt };
 }
 
-function persistGitHubAppIdentity(root, identity, now = Date.now()) {
-  return withIdentityRegistry(root, (state) => {
+function persistGitHubAppIdentity(root, identity, clock = Date.now) {
+  return withIdentityRegistry(root, (state, now) => {
     const scope = { ...createQuotaScope(identity, { root, now: () => now }), rootLocked: true };
     const initialized = withGovernorLock(scope, () => {
       const loaded = readIdentityQuotaState(state, scope, now);
@@ -8676,7 +8691,7 @@ function persistGitHubAppIdentity(root, identity, now = Date.now()) {
       id: identity.id, login: identity.login, quotaKey: identity.quotaKey,
       accessKey: identity.accessKey, generation: identity.generation, observedAt: now };
     return { ok: true, value: identity };
-  }, { now });
+  }, { now: clock });
 }
 
 const GITHUB_APP_ATTEMPT_WINDOW_MS = 60 * 60_000;
@@ -10625,7 +10640,7 @@ function createCollectorAcquisitionRuntime({
       credentialEnvironment = resolved.environment;
       capabilities = resolved.capabilities;
       if (context.identity?.accessKey !== identity.accessKey) {
-        const persisted = persistGitHubAppIdentity(context.coordinator.root, identity, now());
+        const persisted = persistGitHubAppIdentity(context.coordinator.root, identity, now);
         if (!persisted.ok) throw new Error("collector provider unavailable");
       }
     } else {
@@ -13321,6 +13336,67 @@ function parseSgrMouse(input) {
     y: encodedY - 1,
     action: match[4] === "m" ? "release" : code === 32 ? "drag" : "press",
   };
+}
+
+// Mouse (SGR, mode 1006) and focus (mode 1004) reports are read by the app
+// itself. Ink 7 passes a complete unrecognised CSI sequence to useInput; Ink 8
+// drops it first, so useInput cannot be the source.
+const TERMINAL_REPORT_PENDING_MS = 20;
+// eslint-disable-next-line no-control-regex -- every report begins with Escape
+const TERMINAL_REPORT = /\x1b\[(?:(<\d+;\d+;\d+[Mm])|([IO]))/g;
+// A report that the read cut short: Escape, "[", "<" and then at most 24 digits
+// or semicolons, which is longer than any report a terminal sends.
+// eslint-disable-next-line no-control-regex -- every report begins with Escape
+const TERMINAL_REPORT_PREFIX = /\x1b(?:\[(?:<[\d;]{0,24})?)?$/;
+
+// Returns scan(chunk, nowMs) -> reports for one input stream. A mouse report
+// carries the form parseSgrMouse accepts. A report split across two reads is
+// joined only within 20 ms, the window after which Ink flushes an incomplete
+// escape sequence as text. The caller passes the time, so there is no timer.
+function createTerminalReportScanner() {
+  let pending = "";
+  let pendingAt = 0;
+  return (chunk, nowMs) => {
+    const text = (nowMs - pendingAt <= TERMINAL_REPORT_PENDING_MS ? pending : "") + chunk;
+    // No report terminator is a prefix character, so a prefix at the end of
+    // the text always lies after the last complete report.
+    pending = TERMINAL_REPORT_PREFIX.exec(text)?.[0] ?? "";
+    pendingAt = nowMs;
+    return Array.from(text.matchAll(TERMINAL_REPORT), (match) => match[1]
+      ? { type: "mouse", input: `[${match[1]}` }
+      : { type: match[2] === "I" ? "focus-in" : "focus-out" });
+  };
+}
+
+// The input stream to hand to Ink's render(). Ink takes input only through
+// read() inside its "readable" listener, so this read() sees each chunk Ink
+// sees and returns it unchanged. Every other property resolves on the real
+// stream: listeners, raw mode, encoding and ref counts never rest on the
+// Proxy. The tap adds no listener and holds no byte, so when Ink stops reading
+// (terminal handoff, exit) it sees nothing and a child process loses nothing.
+function observeTerminalReports(stdin, onReport, now = () => performance.now()) {
+  const scan = createTerminalReportScanner();
+  const read = (...args) => {
+    const chunk = stdin.read(...args);
+    if (chunk !== null) {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("latin1");
+      for (const report of scan(text, now())) {
+        try {
+          onReport(report);
+        } catch {
+          // A failed report handler must not break Ink's read loop.
+        }
+      }
+    }
+    return chunk;
+  };
+  return new Proxy(stdin, {
+    get(target, property) {
+      if (property === "read") return read;
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 function dividerHandles({ header, metrics }) {
@@ -19873,7 +19949,7 @@ function jevErrorMessage(code, stats={}) {
 
 // ---------- App ----------
 
-function App({ onCreateRemote = () => {} } = {}) {
+function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const screenReader = process.env.INK_SCREEN_READER === "true";
   const { stdout } = useStdout();
   const { isRawModeSupported } = useStdin();
@@ -20949,24 +21025,39 @@ function App({ onCreateRemote = () => {} } = {}) {
       });
   }
 
+  // Reports arrive from the tap on the input stream, outside useInput. The ref
+  // gives the one listener the handlers of the current render.
+  const terminalReportRef = useRef(null);
+  terminalReportRef.current = (report) => {
+    if (report.type === "mouse") {
+      const mouse = parseSgrMouse(report.input);
+      if (mouse) handleSgrMouse(mouse);
+    } else if (report.type === "focus-in") {
+      handleTerminalFocusIn();
+    }
+  };
+  useEffect(() => {
+    const onReport = (report) => terminalReportRef.current(report);
+    terminalReports.on("report", onReport);
+    return () => terminalReports.off("report", onReport);
+  }, [terminalReports]);
+
   useInput(
     (input, key) => {
-      // Ink delivers a complete unrecognised CSI token with its leading Escape
-      // removed. Consume the whole SGR namespace here, including unsupported
-      // buttons/modifiers, so no report can fall through to keyboard bindings.
-      if (input.startsWith("[<")) {
-        const mouse = parseSgrMouse(input);
-        if (mouse) handleSgrMouse(mouse);
-        return;
-      }
-      // Terminal focus reports (mode 1004) arrive the same way, as "[I" and
-      // "[O", or with an Escape read in the same chunk kept in front. Consume
-      // them before every binding: a leaked Escape would quit.
+      // Mouse and focus reports are handled where the input is read (see
+      // observeTerminalReports), never here. Ink 8 drops a complete report
+      // before this handler; Ink 7 delivered it with its leading Escape
+      // removed. A report that stalls for more than 20 ms part way still
+      // arrives here in pieces, as text. Consume the whole SGR namespace,
+      // including unsupported buttons/modifiers, so the head of a mouse
+      // report never falls through to keyboard bindings.
+      if (input.startsWith("[<")) return;
+      // The rest of a stalled terminal focus report (mode 1004) arrives the
+      // same way, as "[I" or "[O". Ink 7 also delivered one with an Escape
+      // in front when another Escape came first in the same read. Consume
+      // every form before the bindings.
       // eslint-disable-next-line no-control-regex -- the optional Escape is the point
-      if (/^\x1b?\[[IO]$/.test(input)) {
-        if (input.endsWith("I")) handleTerminalFocusIn();
-        return;
-      }
+      if (/^\x1b?\[[IO]$/.test(input)) return;
       if(featureRef.current?.mode==='ci' && featureRef.current.ciRange && !(input==='c' && key.ctrl)){
         const current=featureRef.current;
         if(key.escape)setFeature({...current,ciRange:null});
@@ -24331,7 +24422,11 @@ if (IS_MAIN && !runtime.headlessMode) {
         process.exitCode = 1;
       });
   };
-  app = render(e(App, { onCreateRemote: createRemote }), { incrementalRendering: true });
+  const terminalReports = new EventEmitter();
+  app = render(e(App, { onCreateRemote: createRemote, terminalReports }), {
+    incrementalRendering: true,
+    stdin: observeTerminalReports(process.stdin, (report) => terminalReports.emit("report", report)),
+  });
   // Ink's q/Esc/Ctrl+C exit unmounts directly rather than calling unmountApp.
   // Only close the identity coordinator after that actual application exit,
   // not when a polling effect reruns. Rejections reach the crash handler above.
@@ -24349,7 +24444,9 @@ if (IS_MAIN && !runtime.headlessMode) {
   // `isUnmounting && previousOutputHeight >= viewportRows` branch and is
   // preceded by \x1b[2J\x1b[3J. \x1b[3J erases the scrollback, so a `kill` threw
   // away the user's terminal history and left a dead dashboard behind it
-  // (measured: 2,728 bytes on an 80x24 pane).
+  // (measured: 2,728 bytes on an 80x24 pane). ink 8 clears with a cursor home
+  // and an erase down, which spares the scrollback but still erases the visible
+  // primary screen, so the order still matters.
   //
   // Unmounting first puts that final repaint inside the alternate screen, where
   // restoreScreen discards it -- which is the ordering the q/Esc path already
@@ -24880,6 +24977,8 @@ export {
   headerGutterKey,
   HeaderCells,
   parseSgrMouse,
+  createTerminalReportScanner,
+  observeTerminalReports,
   dividerHandles,
   hitDivider,
   beginDividerDrag,

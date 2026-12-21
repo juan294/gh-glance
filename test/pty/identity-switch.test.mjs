@@ -76,6 +76,7 @@ function assertTerminal(result) {
   assert.equal(result.afterRestore.visible, "");
   for (const token of TOKENS) {
     assert.equal(result.raw.includes(token), false);
+    assert.equal(result.everShown(new RegExp(token)), false, "the screen showed an account token");
     assert.equal(result.fixtureCalls.join("\n").includes(token), false);
   }
 }
@@ -139,6 +140,7 @@ test("ID-02/03/06: switched accounts fence delayed rows, settle the old ledger, 
   const result = await running;
   assertTerminal(result);
   assert.equal(result.raw.includes("OLD_PRIVATE_ROW"), false, "delayed old-account rows reached the terminal");
+  assert.equal(result.everShown(/OLD_PRIVATE_ROW/), false, "delayed old-account rows reached the terminal");
   assert.match(result.finalFrame.lines.join("\n"), /NEW_PRIVATE_ROW/);
   const oldAfter = readLedger(oldIdentity).reservations[oldReservation[0]];
   assert.ok(oldAfter, "old request's charge disappeared on account switch");
@@ -166,6 +168,7 @@ test("ID-02/03/06: switched accounts fence delayed rows, settle the old ledger, 
   const restricted = capture({ ...options, settle: 10, stdin: "sleep 4; printf q" });
   assertTerminal(restricted);
   assert.equal(restricted.raw.includes("NEW_PRIVATE_ROW"), false, "another token hydrated private rows by account ID");
+  assert.equal(restricted.everShown(/NEW_PRIVATE_ROW/), false, "another token hydrated private rows by account ID");
   const sameUser = Object.values(readRegistry().identities).filter((identity) => identity.id === 2);
   assert.equal(sameUser.length, 2);
   assert.equal(new Set(sameUser.map((identity) => identity.quotaKey)).size, 1);

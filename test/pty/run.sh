@@ -10,7 +10,7 @@
 #
 # If `signal` is the literal string "none", the app is run in the FOREGROUND and
 # is expected to quit itself -- that is the only way stdin stays an interactive
-# tty, which the key handlers require (ink/build/components/App.js:121). With any
+# tty, which the key handlers require (ink/build/components/App.js:126-127). With any
 # other value the app is backgrounded and killed with that signal, which detaches
 # stdin and leaves the app non-interactive. Both modes are wanted; they test
 # different things.

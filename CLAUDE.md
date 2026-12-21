@@ -9,7 +9,7 @@ providers remain explicit opt-in modes.
 
 ## Stack
 
-Node.js (ESM, `>=22`), Ink v7 + React v19 for the terminal UI. No
+Node.js (ESM, `>=22`), Ink v8 + React v19 for the terminal UI. No
 TypeScript, no build step, no bundler -- the entire app is `index.mjs`, run
 directly by Node. This is intentional; see CONTRIBUTING.md before adding
 build tooling.

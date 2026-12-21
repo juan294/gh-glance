@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-21
+
+### Changed
+
+- The terminal renderer is now Ink 8. Mouse column resizing and refresh on terminal focus work as before. A changed line is now sent to the terminal from its first changed column, not from its start.
+- A standalone invisible format character in a title, for example a left-to-right or right-to-left mark (U+200E, U+200F), is no longer sent to the terminal, because Ink 8 removes it. A title that needs such a mark for its display order can read differently on a terminal that reorders bidirectional text. Letters, emoji sequences and combining marks are unchanged.
+
+### Fixed
+
+- With several panes open, a pane that waited for the shared registry lock while another pane recorded quota use could reject that record as written in the future. It then showed "Coordination state unavailable; evidence preserved". `gh-glance --doctor` could report the same state as corrupt when it read the ledger during such a write. Both now check the record against the time after the lock or the read. A record that is really dated in the future is still rejected.
+
 ## [0.22.1] - 2026-12-15
 
 ### Fixed
@@ -1531,7 +1542,8 @@ engineering, security, QA and UX. What follows is what changed as a result.
 - The `main` field from `package.json`. It advertised the file as importable,
   but importing it took over the terminal or exited the host process.
 
-[Unreleased]: https://github.com/juan294/gh-glance/compare/v0.22.1...HEAD
+[Unreleased]: https://github.com/juan294/gh-glance/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/juan294/gh-glance/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/juan294/gh-glance/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/juan294/gh-glance/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/juan294/gh-glance/compare/v0.20.0...v0.21.0

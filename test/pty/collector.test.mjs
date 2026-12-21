@@ -104,6 +104,7 @@ test("COL-03: a real local dashboard renders shared collector data without GitHu
     assert.ok(result.liveScreen.statusHistory.some((line) => /Shared/.test(line)));
     assert.ok(result.liveScreen.statusHistory.every((line) => !/Watching.*(?:stale|Disconnected)/i.test(line)));
     assert.doesNotMatch(result.raw, /API budget paused|budget-reset/);
+    assert.equal(result.everShown(/API budget paused|budget-reset/), false, "the screen showed a budget pause");
     assert.deepEqual(subscriptions.map(({ resource }) => resource).sort(), ["actions", "issues", "prs", "security"]);
     for (const { resource, demand } of subscriptions) {
       assert.equal(demand.background, background);
@@ -125,6 +126,7 @@ test("COL-03: a cold local connection renders Disconnected before any snapshot",
   });
   assert.ok(result.liveScreen.statusHistory.some((line) => /Disconnected/.test(line)));
   assert.doesNotMatch(result.raw, /Watching.*Disconnected/);
+  assert.equal(result.everShown(/Watching.*Disconnected/), false, "the screen showed Watching beside Disconnected");
 });
 
 test("COL-01/06: foreground collector performs governor-backed acquisition while the client makes zero gh calls", async (t) => {

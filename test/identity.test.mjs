@@ -10,7 +10,7 @@ import {
   writeGovernorQuotaState,
   resolveEffectiveCredential, createIdentityCoordinator, inspectIdentityRegistry,
   identityRegistryRoot, claimIdentityBootstrap, finishIdentityBootstrap, createQuotaScope,
-  inspectGovernor, acquireIdentityHttpPermit, releaseIdentityHttpPermit,
+  inspectGovernor, doctorCachedQuotaScope, acquireIdentityHttpPermit, releaseIdentityHttpPermit,
   runAdmittedOperation, runGh, pauseOperation,
   recoveryCause, presentRecovery,
   GOVERNOR_PROBE_LEASE_MS,
@@ -588,6 +588,68 @@ test("permit acquisition waits through registry contention instead of failing th
   const permit = await acquireIdentityHttpPermit(coordinator, { now: () => at });
   assert.ok(permit.nonce);
   assert.equal(releaseIdentityHttpPermit(coordinator, permit).ok, true);
+});
+
+test("registry cleanup checks a concurrent pane's quota write at locked time", async (t) => {
+  const { pathOptions } = box(t);
+  const root = identityRegistryRoot(pathOptions);
+  let at = NOW;
+  let lockWait = 0;
+  const now = () => existsSync(join(root, "registry.json.lock")) ? at + lockWait : at;
+  const coordinator = createIdentityCoordinator({ host: "github.com", pathOptions,
+    env: { GH_TOKEN: "synthetic-concurrent" }, now, requestIdentity: async () => proof() });
+  t.after(() => coordinator.close());
+  assert.equal((await coordinator.refresh()).ok, true);
+  const scope = createQuotaScope(coordinator.current(), { root, now });
+
+  // An uncertain observer older than 15 minutes still needs its quota window
+  // checked on each registry transaction until a later reset is proven.
+  const control = startIdentityControl(coordinator, NOW + 250);
+  assert.equal(control.ok, true);
+  assert.equal(settleIdentityControl(coordinator, control.value, "", NOW + 500).ok, true);
+  at += 16 * 60_000;
+  const id = randomUUID();
+  assert.equal(registerLease(scope, { id, expiresAt: at + 60_000, floorMs: 5_000,
+    activeTab: "actions", phaseSeed: { seed: id, registeredAt: at }, demand: { core: 1, graphql: 0 } }).ok, true);
+  const before = readFileSync(scope.path, "utf8");
+
+  // Another pane committed the lease 1 ms after this reader started waiting.
+  at -= 1;
+  assert.equal(inspectGovernor(scope, at).reason, "corrupt", "a genuinely future lease is invalid");
+  lockWait = 1;
+  const inspected = inspectGovernor(scope, at);
+  assert.equal(inspected.ok, true, inspected.reason);
+  assert.equal(inspected.value.leases[id].phaseSeed.registeredAt, at + 1);
+  assert.equal((await coordinator.refresh()).ok, true);
+  assert.equal(readFileSync(scope.path, "utf8"), before);
+  const registry = inspectIdentityRegistry(root, { now: at + 1 }).value;
+  assert.equal(registry.attempts[control.value.id].status, "uncertain");
+  const permit = await acquireIdentityHttpPermit(coordinator, { now });
+  assert.equal(releaseIdentityHttpPermit(coordinator, permit, null, at + 1).ok, true);
+});
+
+test("the read-only doctor validates the snapshot it read before a concurrent write", async (t) => {
+  const { pathOptions } = box(t);
+  const coordinator = createIdentityCoordinator({ host: "github.com", pathOptions,
+    env: { GH_TOKEN: "synthetic-doctor" }, now: () => NOW, requestIdentity: async () => proof() });
+  t.after(() => coordinator.close());
+  assert.equal((await coordinator.refresh()).ok, true);
+  const root = coordinator.root;
+  const { path } = createQuotaScope(coordinator.current(), { root });
+  const ledger = JSON.parse(readFileSync(path, "utf8"));
+  ledger.observers.core.at = NOW + 1;
+  const newer = JSON.stringify(ledger);
+  // Publish a newer, valid snapshot immediately after sampling the clock.
+  t.mock.method(Date, "now", () => {
+    writeFileSync(path, newer);
+    return NOW;
+  }, { times: 1 });
+  const snapshot = doctorCachedQuotaScope("github.com", { root });
+  assert.equal(snapshot.ok, true, snapshot.reason);
+  assert.equal(snapshot.result.value.observers.core.at, NOW);
+  assert.equal(readFileSync(path, "utf8"), newer);
+  assert.equal(doctorCachedQuotaScope("github.com", { root, nowMs: NOW }).reason, "corrupt");
+  assert.equal(doctorCachedQuotaScope("github.com", { root, nowMs: NOW + 1 }).ok, true);
 });
 
 test("an unreadable registry is retryable rather than reported as corruption", async (t) => {

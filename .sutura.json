@@ -16,7 +16,7 @@
       "sourceInputs": [
         {
           "path": "package.json",
-          "sha256": "f4d054ec6ce62e3f56d35036ef46193d54d0bdfe6efb46fcf3e25203483fc5bd"
+          "sha256": "e19fd2629b7c45f6319de9b181134155135d1ec6e2022c69d73a845c34540e88"
         },
         {
           "path": "scripts/test-select.mjs",
@@ -24,11 +24,11 @@
         },
         {
           "path": ".github/workflows/ci.yml",
-          "sha256": "b785c54a2ed91212896f7b9c20726f092b3b2797d4c1bd3e4ed0921c074d152f"
+          "sha256": "bd28efc3a208eb1c8e60b3d417ca19161991886143a1f707eeae4b1691be8146"
         },
         {
           "path": "package-lock.json",
-          "sha256": "7e21ed6e6db4cbd30de66a0ac46ebe5a89549a9688ecbc85609bf302f529c6c5"
+          "sha256": "b9896e44b1b03087f4782e9c0ab9b88614255d2edbdc0ecec88cb1b0d064d59a"
         }
       ],
       "nativeNodeVersion": "22.22.2",

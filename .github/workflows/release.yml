@@ -72,7 +72,7 @@ jobs:
           sparse-checkout: scripts
       # The line comes from protected main's .nvmrc (a sparse checkout keeps the
       # root files), never from the tag under verification.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: protected-main/.nvmrc
       - name: Tag is a protected release merge
@@ -111,7 +111,7 @@ jobs:
       EXPECTED_SHA256: ${{ needs.verify.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           registry-url: https://registry.npmjs.org
@@ -158,11 +158,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # The fresh install runs on the line (.nvmrc) and on the engines floor (a
       # floating 22). Each runtime's resolved version lands in install.json.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
       - run: echo "NODE24=$(command -v node)" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
       - run: echo "NODE22=$(command -v node)" >> "$GITHUB_ENV"

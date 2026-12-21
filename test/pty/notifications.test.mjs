@@ -68,6 +68,7 @@ test("a wait cause leaves the table in place, colours the badge yellow and is li
   assert.match(held.finalFrame.lines.find(isStatusLine) ?? "", /^‖ Paused/);
   assert.match(held.raw, new RegExp(`${ESC}\\[93m 5:Events \\(\\d+\\) `));
   assert.doesNotMatch(held.raw, /Coordinating with your other panes/);
+  assert.equal(held.everShown(/Coordinating with your other panes/), false, "the screen showed the coordination notice");
   assert.deepEqual(rowsAboveHeader(held.finalFrame.lines), []);
   assert.ok(held.finalFrame.widest <= 80);
 

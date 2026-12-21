@@ -329,6 +329,7 @@ test("empty list output stays silent and retries on the next tick", () => {
   assert.ok(issueCalls.length >= 2, `expected an immediate retry, saw ${issueCalls.length} issue calls`);
   assert.match(result.finalFrame.lines.join("\n"), /#41 SIGTERM/);
   assert.doesNotMatch(result.raw, /JSON input/);
+  assert.equal(result.everShown(/JSON input/), false, 'the screen showed "JSON input"');
 });
 
 test("empty Security source output preserves rows and retries without an internal note", () => {
@@ -368,6 +369,7 @@ test("empty Security source output preserves rows and retries without an interna
     assert.match(result.raw, /cached dependency alert/);
     assert.match(result.finalFrame.lines.join("\n"), /cached dependency alert/);
     assert.doesNotMatch(result.raw, /JSON input/);
+    assert.equal(result.everShown(/JSON input/), false, 'the screen showed "JSON input"');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

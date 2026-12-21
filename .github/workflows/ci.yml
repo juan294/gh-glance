@@ -81,7 +81,7 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
       - id: plan
@@ -119,7 +119,7 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -162,7 +162,7 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -223,7 +223,7 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
@@ -275,7 +275,7 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: ${{ matrix.node-version }}
       - if: needs.pack.result == 'success'
@@ -328,7 +328,7 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -386,7 +386,7 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -428,7 +428,7 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -476,7 +476,7 @@ jobs:
       # Exact on purpose: .sutura.json profile pilot-terminal-rest requires the
       # observed native runtime to equal its nativeNodeVersion (Sutura reproduction
       # plan). Moving this job to .nvmrc is a Sutura-coordinated change.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22.22.2
           cache: npm
@@ -528,7 +528,7 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
       - env:
@@ -570,7 +570,7 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
       - env:
@@ -608,7 +608,7 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
       - env:
@@ -640,7 +640,7 @@ jobs:
           persist-credentials: false
       # Exact on purpose: this job checks out only Sutura's receipt engine (no
       # .nvmrc of this repository in the workspace) and runs it as reviewed.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22.22.2
       - name: Read immutable pre-test checkout records

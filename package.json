@@ -1,6 +1,6 @@
 {
   "name": "gh-glance",
-  "version": "0.22.1",
+  "version": "0.23.0",
   "description": "A live-refreshing GitHub dashboard for your terminal: Actions, Issues, Pull Requests, and Security alerts in one narrow pane",
   "type": "module",
   "bin": {
@@ -54,8 +54,8 @@
   },
   "dependencies": {
     "@typesafe-ai/sdk": "0.7.0",
-    "ink": "^7.1.1",
-    "react": "^19.2.8"
+    "ink": "^8.0.0",
+    "react": "^19.3.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

@@ -19,7 +19,7 @@ import {
   tabRequestCost,
   COORDINATION_NOTICE_AFTER_MS,
 } from "../../index.mjs";
-import { capture, captureAsync, isStatusLine, waitForAwk } from "./capture.mjs";
+import { capture, captureAsync, isStatusLine, waitForAwk, waitForScreen } from "./capture.mjs";
 import { holdCiAdmission } from "./ci-admission.mjs";
 import { seedKnownHeldIdentity } from "./fixtures/known-identity.mjs";
 
@@ -98,12 +98,8 @@ test("footer layout keeps semantic status and essential actions from 80 to 24 co
       rows: 20,
       signal: "none",
       settle: 15,
-      stdin: waitForAwk(
-        '"$GH_GLANCE_CAPTURE_OUT"',
-        cols >= 45
-          ? 'index($0, "Paused") && index($0, "reset") { ok=1 }'
-          : 'index($0, "Paused") { ok=1 }',
-      ) +
+      // At 45 columns and wider the reset time must be on the same screen line.
+      stdin: waitForScreen(cols >= 45 ? /Paused.*reset|reset.*Paused/ : /Paused/) +
         "sleep .3; printf q",
       configHome: box.root,
       env: {
@@ -331,6 +327,8 @@ test("cached rows with no connected identity say Disconnected, never Watching", 
     disconnected.liveScreen.statusHistory.join(" -> "),
   );
   assert.doesNotMatch(disconnected.raw, /Watching.*(?:stale|Disconnected)/);
+  assert.equal(disconnected.everShown(/Watching.*(?:stale|Disconnected)/), false,
+    "the screen showed Watching beside a stale or disconnected state");
   assert.match(disconnected.finalFrame.lines.join("\n"), /ci: pin actions to commit/);
 });
 
@@ -383,6 +381,7 @@ test("raw internal budget reasons never render in a PTY frame", (t) => {
   });
   assert.match(result.raw, /GitHub checks are paused until the shared API budget allows them/);
   assert.doesNotMatch(result.raw, /API budget paused \(budget-reset\)/);
+  assert.equal(result.everShown(/API budget paused \(budget-reset\)/), false, 'the screen showed "API budget paused (budget-reset)"');
 });
 
 test("D6: a provider rate limit keeps its request-limit cause and action", (t) => {
@@ -403,6 +402,7 @@ test("D6: a provider rate limit keeps its request-limit cause and action", (t) =
   assert.match(result.raw, /GitHub request limit/);
   assert.match(result.raw, /Retry automatically after the shared hold/);
   assert.doesNotMatch(result.raw, /Local coordination unavailable/);
+  assert.equal(result.everShown(/Local coordination unavailable/), false, 'the screen showed "Local coordination unavailable"');
 });
 
 test("Setup and NO_COLOR footers keep explicit semantic labels", (t) => {
@@ -919,9 +919,7 @@ test("stale cached rows retain an acquisition cause through budget observation a
         ? waitForAwk('"$GH_GLANCE_CAPTURE_OUT"',
           'index($0, "lock busy") { busy=1 } index($0, "Events (") { badge=1 } busy && badge { ok=1 }', 120)
         : waitForAwk('"$GH_GLANCE_RECOVERY_JOURNAL"', 'index($0, "acquisition-busy") { ok=1 }', 120) +
-          waitForAwk('"$GH_GLANCE_CAPTURE_OUT"',
-            'index($0, "[1(") { badge=index($0, "5("); if (badge) seen=1; else if (seen) cleared=1; ok=badge && cleared }',
-            120)) +
+          waitForScreen([/\[1\(.*5\(/, /\[1\((?!.*5\()/, /\[1\(.*5\(/], 120)) +
         (cols === 80 ? "printf 5; " + waitForAwk('"$GH_GLANCE_CAPTURE_OUT"',
           'index($0, "Acquisition store is busy") { ok=1 }', 120) : "") + "sleep .4; printf q",
       configHome: box.root,
@@ -944,6 +942,7 @@ test("stale cached rows retain an acquisition cause through budget observation a
       assert.doesNotMatch(blocked.finalFrame.lines.join("\n"), /Store lock/);
     }
     assert.doesNotMatch(blocked.raw, /Stale stale/);
+    assert.equal(blocked.everShown(/Stale stale/), false, 'the screen showed "Stale stale"');
     const staleLine = blocked.finalFrame.lines.find((line) => /^\? Stale/.test(line));
     assert.ok(staleLine || blockedStatuses.some((line) => /^\? Stale/.test(line)),
       blocked.finalFrame.lines.join("\n"));
@@ -1116,11 +1115,14 @@ test("a sustained coordination notice can appear and clear without overflowing t
 
   assert.match(result.raw, /5:Events \(\d+\)/);
   assert.doesNotMatch(result.raw, /Coordinating with your other panes/);
+  assert.equal(result.everShown(/Coordinating with your other panes/), false, "the screen showed the coordination notice");
   const [recognizedAt, renderedAt] = readFileSync(noticeTimer, "utf8").trim().split("\n").map(Number);
   t.diagnostic(`notification badge latency ${renderedAt - recognizedAt}ms from visible Paused`);
   assert.ok(renderedAt - recognizedAt <= 2_000,
     `badge appeared ${renderedAt - recognizedAt}ms after the sustained Paused fault`);
   assert.doesNotMatch(result.raw, /Acquisition store is busy; checking the shared lock/);
+  assert.equal(result.everShown(/Acquisition store is busy; checking the shared lock/), false,
+    "the screen showed the shared-lock check text");
   assert.doesNotMatch(result.finalFrame.lines.join("\n"), /Coordinating with your other panes/);
   assert.ok(result.liveScreen.statusHistory.some((line) => /^‖ Paused/.test(line)));
   assert.match(statusLine(result) ?? "", /^· Watching/);

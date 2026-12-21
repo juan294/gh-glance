@@ -3,10 +3,11 @@
 //
 // Two details are easy to get wrong and were both learned by getting them wrong:
 //
-//   1. Ink repaints without a separating newline. It emits an erase/cursor-up
-//      run and then rewrites the whole frame (ink/build/log-update.js:20-57), so
-//      measuring line widths over the raw capture measures several concatenated
-//      frames at once and reports roughly 3x the real width.
+//   1. Ink repaints without a separating newline. It moves the cursor up and
+//      rewrites the frame, or with incremental rendering only its changed
+//      lines (createStandard and createIncremental in ink/build/log-update.js),
+//      so measuring line widths over the raw capture measures several
+//      concatenated frames at once and reports roughly 3x the real width.
 //   2. GNU script(1) writes "Script started on ..." and "Script done on ..."
 //      into the capture file even under -q. Those lines are longer than a narrow
 //      terminal, so a width check that does not skip them fails on Linux only.
@@ -23,6 +24,7 @@ export { lazyCapture } from "./evidence.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RUN = join(HERE, "run.sh");
+const WAIT_SCREEN = join(HERE, "wait-screen.mjs");
 
 const ESC = String.fromCharCode(27);
 const ALT_ENTER = `${ESC}[?1049h`;
@@ -38,9 +40,20 @@ const OSC = new RegExp(`${ESC}\\][^\\x07${ESC}]*(?:\\x07|${ESC}\\\\)`, "g");
 const SGR_MOUSE = new RegExp(`${ESC}\\[<[0-9]+;[0-9]+;[0-9]+[Mm]`, "g");
 const CSI = new RegExp(`${ESC}\\[[0-9;?]*[A-Za-z]`, "g");
 const CHARSET = new RegExp(`${ESC}[()][A-Za-z0-9]`, "g");
+// The cursor home as Ink writes it: ESC[H in Ink 7, ESC[1;1H in Ink 8.
+const HOME = `${ESC}\\[(?:1;1)?H`;
 // Any of these can begin a repaint, so the last one marks the start of the
 // final frame.
-const FRAME_BOUNDARY = new RegExp(`${ESC}\\[[0-9]*A|${ESC}\\[2J|${ESC}\\[H`, "g");
+const FRAME_BOUNDARY = new RegExp(`${ESC}\\[[0-9]*A|${ESC}\\[2J|${HOME}`, "g");
+// A repaint of the whole screen. Ink 7 erases the display (ESC[2J, with
+// ESC[3J). Ink 8 homes the cursor and erases down (homeAndEraseDown in
+// ink/build/ink.js), and a healthy Ink 8 run never writes an erase down.
+// test/renderer-full-repaint.test.mjs checks this against the installed Ink.
+const FULL_CLEAR = new RegExp(`${ESC}\\[2J|${HOME}${ESC}\\[0?J`, "g");
+// After the alternate screen is left, an erase down, up or of the whole
+// display removes part of the user's primary buffer. ESC[3J, the scrollback,
+// is reported on its own.
+const PRIMARY_ERASE = new RegExp(`${ESC}\\[[0-2]?J`);
 const SCRIPT_BANNER = /^Script (started|done) on /;
 // Named tabs read "1:Actions" (or a truncated "1:Act"); a narrow pane drops the
 // names and keeps the five digits with their counts, e.g. "[1(4)] 2(3) ... 5".
@@ -57,6 +70,18 @@ export function isStatusLine(line) {
 export function waitForAwk(path, program, attempts = 150) {
   return `i=0; while ! awk '${program} END { exit ok ? 0 : 1 }' ${path} 2>/dev/null ` +
     `&& [ $i -lt ${attempts} ]; do i=$((i + 1)); sleep .1; done; `;
+}
+
+// Wait, from a capture's stdin script, until the screen has shown the patterns
+// (see everShown). Use this and not waitForAwk for displayed text: Ink 8 writes
+// a changed line from its first changed column, so the byte stream may never
+// hold the text whole. Like waitForAwk, a timeout lets the script continue.
+// The capture supplies its own path and size through the environment.
+export function waitForScreen(patterns, attempts = 150) {
+  const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+  const args = [patterns].flat().map((pattern) => `${quote(pattern.source)} ${quote(pattern.flags)}`).join(" ");
+  return `node ${quote(WAIT_SCREEN)} "$GH_GLANCE_CAPTURE_OUT" "$GH_GLANCE_CAPTURE_COLS" "$GH_GLANCE_CAPTURE_ROWS" ` +
+    `${attempts} ${args}; `;
 }
 
 function readCaptureResult(out, dimensions) {
@@ -127,7 +152,11 @@ function visibleLines(text) {
 // and terminal cursor/scroll state. Only standard controls present in Ink's
 // output are implemented; unknown CSI/OSC controls are consumed without
 // changing the grid.
-function replayTerminal(raw, cols, rows) {
+//
+// onFrame receives the screen lines of each complete frame: at the end of a
+// synchronized update and at the alternate-screen exit. A capture that ends
+// inside an update holds a half-written frame, which nobody saw.
+function replayTerminal(raw, cols, rows, onFrame = null) {
   const blankRow = () => Array(cols).fill(" ");
   let screen = Array.from({ length: rows }, blankRow);
   let row = 0;
@@ -156,9 +185,10 @@ function replayTerminal(raw, cols, rows) {
     }
   }
 
-  function snapshotDashboard() {
+  function snapshotDashboard(complete = false) {
     if (!inAlternateScreen) return;
     const plain = screen.map((line) => line.join("").trimEnd());
+    if (complete) onFrame?.(plain);
     let hasTabBar = false;
     const visibleStatuses = [];
     for (const line of plain) {
@@ -215,12 +245,12 @@ function replayTerminal(raw, cols, rows) {
       return;
     }
     if (privateMode && values[0] === 1049 && final === "l") {
-      snapshotDashboard();
+      snapshotDashboard(true);
       inAlternateScreen = false;
       return;
     }
     if (privateMode && values[0] === 2026 && final === "l") {
-      snapshotDashboard();
+      snapshotDashboard(true);
       return;
     }
     if (!inAlternateScreen) return;
@@ -352,6 +382,7 @@ function replayTerminal(raw, cols, rows) {
     lines: lastDashboardScreen ?? screen.map((line) => line.join("").trimEnd()),
     maxStatusLines,
     statusHistory,
+    sawTabBar: lastDashboardScreen !== null,
   };
 }
 
@@ -434,7 +465,7 @@ export function parseCapture(raw, dimensions = null) {
     altEnter: countOf(raw, ALT_ENTER),
     altExit: altExitPositions.length,
     cursorShows: countOf(raw, `${ESC}[?25h`),
-    fullClears: countOf(raw, `${ESC}[2J`),
+    fullClears: raw.match(FULL_CLEAR)?.length ?? 0,
     mouse1002Enter: mouse1002EnterPositions.length,
     mouse1002Exit: mouse1002ExitPositions.length,
     mouse1006Enter: mouse1006EnterPositions.length,
@@ -465,19 +496,43 @@ export function parseCapture(raw, dimensions = null) {
     afterRestore: {
       bytes: tail.length,
       visible: afterRestoreVisible,
-      hasClear: tail.includes(`${ESC}[2J`),
+      hasClear: PRIMARY_ERASE.test(tail),
       hasScrollbackErase: tail.includes(`${ESC}[3J`),
       mouseReportingEnabled,
     },
     // Chrome presence only. Cell contents are deliberately never asserted: a
     // copy change would red the build for no defect.
     hasPanelFrame: /[╭╰╮╯]/.test(visibleRaw),
-    hasTabBar: TAB_BAR.test(visibleRaw),
+    hasTabBar: replayed ? replayed.sawTabBar : TAB_BAR.test(visibleRaw),
     hasFullKeyHints: /Move:/.test(visibleRaw),
+    // Whether a complete frame showed the text at some time. A list needs each
+    // pattern on a frame after the one that matched the pattern before it. An
+    // unchanged redraw is a later frame too, so a list proves a change only
+    // when its patterns cannot match the same screen. This frame-by-frame
+    // replay runs only when called, so callers that poll parseCapture do not
+    // pay for it. The grid has the pane's height: text that scrolled off its
+    // top, as linear screen-reader output does, is not seen here and is read
+    // from `raw`. A capture with no complete frame has no answer and throws.
+    everShown(patterns) {
+      const list = [patterns].flat();
+      if (list.length === 0) throw new TypeError("everShown needs at least one pattern");
+      let frames = 0;
+      let matched = 0;
+      if (replayed) {
+        replayTerminal(replayRaw, dimensions.cols, dimensions.rows, (lines) => {
+          frames += 1;
+          if (matched === list.length) return;
+          list[matched].lastIndex = 0;
+          if (list[matched].test(lines.join("\n"))) matched += 1;
+        });
+      }
+      if (frames === 0) throw new TypeError("everShown needs a complete replayed frame; the capture has none");
+      return matched === list.length;
+    },
   };
 }
 
-function captureEnvironment(env, configHome, animation, icons) {
+function captureEnvironment(env, configHome, animation, icons, dimensions) {
   return {
     // Only runtime instrumentation/locale are inherited. Real gh credentials,
     // host selection and config never enter an offline dashboard capture.
@@ -496,6 +551,9 @@ function captureEnvironment(env, configHome, animation, icons) {
     GH_GLANCE_GITHUB_STATUS: env.GH_GLANCE_GITHUB_STATUS ?? "off",
     GH_GLANCE_CAPTURE_ANIMATION: animation ? "1" : "0",
     GH_GLANCE_CAPTURE_ICONS: icons,
+    // The size the result is parsed at, for waitForScreen in the stdin script.
+    GH_GLANCE_CAPTURE_COLS: String(dimensions.cols),
+    GH_GLANCE_CAPTURE_ROWS: String(dimensions.rows),
     XDG_CONFIG_HOME: configHome,
   };
 }
@@ -548,6 +606,7 @@ export function capture({
     ? mkdtempSync(join(tmpdir(), "gh-glance-pty-config-"))
     : configHome;
   const timeoutMs = (settle + 25) * 1000;
+  const dimensions = resize ? { cols: resize.cols, rows: resize.rows } : { cols, rows };
   try {
     return withEvidence({ kind: "capture", cols, rows, signal, settle, args, timeoutMs, envKeys: Object.keys(env) }, env,
       (bundle) => {
@@ -560,10 +619,10 @@ export function capture({
             // Isolation wins over caller-supplied environment overrides: every PTY
             // run must be unable to observe the developer's real preferences. A
             // caller that needs restart persistence supplies configHome explicitly.
-            env: captureEnvironment({ ...env, ...resizeEnv }, effectiveConfigHome, animation, icons),
+            env: captureEnvironment({ ...env, ...resizeEnv }, effectiveConfigHome, animation, icons, dimensions),
           },
         );
-        return readCaptureResult(bundle.out, resize ? { cols: resize.cols, rows: resize.rows } : { cols, rows });
+        return readCaptureResult(bundle.out, dimensions);
       });
   } finally {
     if (ownsConfigHome) rmSync(effectiveConfigHome, { recursive: true, force: true });
@@ -595,7 +654,7 @@ export async function captureAsync(options) {
           [RUN, String(cols), String(rows), bundle.out, signal, String(settle), stdin, args],
           {
             timeout: timeoutMs,
-            env: captureEnvironment(env, configHome, animation, icons),
+            env: captureEnvironment(env, configHome, animation, icons, { cols, rows }),
           },
           (error) => error ? reject(error) : resolve(),
         );

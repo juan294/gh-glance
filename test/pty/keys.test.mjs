@@ -233,6 +233,7 @@ test("compact width-mode input is a persistence no-op", () => {
     assert.match(compact.finalFrame.lines.join("\n"), /ci: pin actions/,
       "compact width no-op must be exercised with populated data");
     assert.doesNotMatch(compact.raw, /Width: WORKFLOW/);
+    assert.equal(compact.everShown(/Width: WORKFLOW/), false, 'the screen showed "Width: WORKFLOW"');
     assertCleanInteractiveCapture(compact, { cols: 45, rows: 20, label: "compact" });
     assert.equal(
       existsSync(preferencePath),
