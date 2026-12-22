@@ -27,7 +27,20 @@ const RECOVERY_FILES = ["test/sustained-recovery.test.mjs"];
 const PACKAGE_FILES = ["test/package-boundary.test.mjs"];
 const EFFICIENCY_FILES = ["test/efficiency.test.mjs"];
 const PTY_GOVERNOR = "test/pty/governor.test.mjs";
+// The other explicit CI shards. Balanced on measured time (2026-12-22, about 57
+// minutes outside the governor file, the same on a hosted runner): about 22
+// minutes for the hidden-list files, 17 for the pane files and 17 for the rest.
+const PTY_LISTS = ["hidden-lists", "hidden-lists-default", "hidden-lists-recovery"]
+  .map((name) => `test/pty/${name}.test.mjs`);
+const PTY_PANES = ["identity-switch", "keys", "mouse", "notifications", "onboarding", "pacing-credit",
+  "runtime-remediation", "shared-acquisition", "status", "terminal-focus", "throttle"]
+  .map((name) => `test/pty/${name}.test.mjs`);
+const PTY_CLAIMED = new Set([PTY_GOVERNOR, ...PTY_LISTS, ...PTY_PANES]);
 const PTY_ARGS = ["--test-concurrency=1", "--test-timeout=900000"];
+
+// The CI shards of the full terminal suite, one job each. Together they must
+// hold every terminal file exactly once.
+export const PTY_SHARDS = ["pty:governor", "pty:lists", "pty:panes", "pty:rest"];
 
 // Terminal smoke: startup with real Actions rows, tab navigation, clean quit,
 // signal teardown, the cached secondary age and Paused -> Watching recovery. Each
@@ -96,16 +109,26 @@ export function selections(found = discoverTests()) {
       files: found.pty,
       args: PTY_ARGS,
     },
-    // The two CI shards of the full suite, on separate runners: the governor
-    // file alone takes most of a shard.
+    // The CI shards of the full suite, on separate runners. pty:rest owns every
+    // file that no other shard claims, so a new file always runs in CI.
     "pty:governor": {
       description: "full terminal suite shard: the governor file",
       files: found.pty.filter((file) => file === PTY_GOVERNOR),
       args: PTY_ARGS,
     },
+    "pty:lists": {
+      description: "full terminal suite shard: the hidden-list files",
+      files: PTY_LISTS,
+      args: PTY_ARGS,
+    },
+    "pty:panes": {
+      description: "full terminal suite shard: pane, input and shared-state files",
+      files: PTY_PANES,
+      args: PTY_ARGS,
+    },
     "pty:rest": {
       description: "full terminal suite shard: every other terminal file",
-      files: found.pty.filter((file) => file !== PTY_GOVERNOR),
+      files: found.pty.filter((file) => !PTY_CLAIMED.has(file)),
       args: PTY_ARGS,
     },
     "pty:smoke": {
@@ -144,7 +167,7 @@ export function validateSelections(found = discoverTests(), all = selections(fou
   for (const file of all["pty:smoke"].files) {
     if (!all.pty.files.includes(file)) problems.push(`smoke file outside full PTY: ${file}`);
   }
-  const shards = [...all["pty:governor"].files, ...all["pty:rest"].files].sort();
+  const shards = PTY_SHARDS.flatMap((name) => all[name].files).sort();
   if (JSON.stringify(shards) !== JSON.stringify([...all.pty.files].sort())) {
     problems.push("the PTY shards do not partition the full PTY selection");
   }

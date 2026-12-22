@@ -17,7 +17,7 @@ const repair = {
 };
 const quick = ['lint', 'smoke', 'test', 'terminal-smoke', 'candidate'];
 const prQuick = ['lint', 'smoke', 'test', 'terminal-smoke', 'pty', 'candidate'];
-const broad = ['lint', 'smoke', 'test', 'terminal-smoke', 'sustained', 'pty-governor', 'pty-rest', 'pty', 'candidate'];
+const broad = ['lint', 'smoke', 'test', 'terminal-smoke', 'sustained', 'pty-governor', 'pty-lists', 'pty-panes', 'pty-rest', 'pty', 'candidate'];
 const integration = (mergedPullRequest = repair, extra = {}) => planCi({
   event: 'push', repository, baseRef: 'develop', commit, mergedPullRequest, ...extra,
 });

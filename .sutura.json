@@ -20,11 +20,11 @@
         },
         {
           "path": "scripts/test-select.mjs",
-          "sha256": "a954e9232ad1a60ce976ebc93ce4791ab97400850a1c1b7779da47c2481f8cd3"
+          "sha256": "d82342913e6e1671e67c5e544cb429bc435a6a9ea8d0bbd995937de8aab15003"
         },
         {
           "path": ".github/workflows/ci.yml",
-          "sha256": "bd28efc3a208eb1c8e60b3d417ca19161991886143a1f707eeae4b1691be8146"
+          "sha256": "0b1b094df3c684fcc36ae6edbfb89df3afc2b83aedeab10859f5e804b79b8be4"
         },
         {
           "path": "package-lock.json",

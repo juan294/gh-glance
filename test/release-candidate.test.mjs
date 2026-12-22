@@ -32,7 +32,7 @@ test("RC-01 CI roles: one candidate selection, quick develop pushes, identity-on
   for (const job of ["lint", "pack", "terminal-smoke", "test", "smoke", "pty", "candidate"]) {
     assert.ok(candidate.jobs.includes(job), job);
   }
-  assert.ok(!candidate.jobs.some(job => ["sustained", "pty-governor", "pty-rest"].includes(job)));
+  assert.ok(!candidate.jobs.some(job => ["sustained", "pty-governor", "pty-lists", "pty-panes", "pty-rest"].includes(job)));
   assert.deepEqual(terminalRunners(candidate), ["ubuntu-latest", "macos-latest"]);
 
   // While main requires the legacy contexts, a docs release PR still runs real
@@ -43,7 +43,7 @@ test("RC-01 CI roles: one candidate selection, quick develop pushes, identity-on
 
   const develop = planCi({ event: "push", repository: REPO, baseRef: "develop" });
   assert.equal(develop.role, "integration");
-  assert.ok(!develop.jobs.some((job) => ["pack", "sustained", "pty-governor", "pty-rest", "pty"].includes(job)));
+  assert.ok(!develop.jobs.some((job) => ["pack", "sustained", "pty-governor", "pty-lists", "pty-panes", "pty-rest", "pty"].includes(job)));
   assert.deepEqual(terminalRunners(develop), ["ubuntu-latest"]);
   const covered = planCi({ event: "push", repository: REPO, baseRef: "develop", releasePrOpen: true });
   assert.equal(covered.role, "covered");
@@ -81,6 +81,7 @@ test("RC-02 the aggregate rejects skipped, missing, failed or unexpected work", 
     [{ "terminal-smoke": undefined }, /terminal-smoke: selected but missing/],
     [{ smoke: { result: "cancelled" } }, /smoke: selected but cancelled/],
     [{ "pty-rest": { result: "success" } }, /pty-rest: not selected but success/],
+    [{ "pty-lists": { result: "success" } }, /pty-lists: not selected but success/],
     [{ promotion: { result: "success" } }, /promotion: not selected but success/],
     [{ plan: { result: "failure" } }, /plan: failure/],
     [{ pack: { result: "success", outputs: {} } }, /no tarball digest output/],
@@ -95,7 +96,7 @@ test("RC-02 the aggregate rejects skipped, missing, failed or unexpected work", 
     headRepository: REPO, changedPaths: ["README.md"] });
   assert.match(aggregate({ plan: fork, needs: needsFor(fork) }).problems.join("\n"), /only release pull requests/);
   // The PTY context checks only the terminal jobs this run selected.
-  const only = ["terminal-smoke", "pty-governor", "pty-rest"];
+  const only = ["terminal-smoke", "pty-governor", "pty-lists", "pty-panes", "pty-rest"];
   assert.equal(aggregate({ plan, needs: needsFor(plan, { lint: { result: "failure" } }), only }).ok, true);
   assert.match(aggregate({ plan, needs: needsFor(plan, { "terminal-smoke": { result: "failure" } }), only }).problems.join("\n"),
     /terminal-smoke: selected but failure/);

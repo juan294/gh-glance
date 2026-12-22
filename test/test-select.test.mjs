@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import {
-  PROFILE_SELECTIONS, PTY_SMOKE, ROOT, classifyChanges, discoverTests, selections, validateSelections,
+  PROFILE_SELECTIONS, PTY_SHARDS, PTY_SMOKE, ROOT, classifyChanges, discoverTests, selections, validateSelections,
 } from "../scripts/test-select.mjs";
 
 const SCRIPT = join(ROOT, "scripts/test-select.mjs");
@@ -18,8 +18,8 @@ test("SELECT-01 every discovered test file has an owner and no selection is empt
   const unitUnion = new Set([...all.fast.files, ...all.recovery.files, ...all.package.files]);
   assert.deepEqual([...unitUnion].sort(), found.unit, "fast + recovery + package must equal the npm test file set");
   assert.deepEqual(all.pty.files, found.pty);
-  assert.deepEqual([...all["pty:governor"].files, ...all["pty:rest"].files].sort(), found.pty,
-    "the two CI shards together are exactly the full terminal selection");
+  assert.deepEqual(PTY_SHARDS.flatMap((name) => all[name].files).sort(), found.pty,
+    "the CI shards together are exactly the full terminal selection, with no file in two shards");
   assert.deepEqual(all["pty:governor"].files, ["test/pty/governor.test.mjs"]);
   assert.ok(!all.fast.files.includes("test/sustained-recovery.test.mjs"));
   assert.ok(!all.fast.files.includes("test/package-boundary.test.mjs"));
@@ -37,6 +37,19 @@ test("SELECT-02 an unowned test file or an empty selection is rejected", () => {
   const strayPty = { ...found, pty: [...found.pty, "test/pty/new.test.mjs"] };
   assert.ok(validateSelections(strayPty, selections(found))
     .some((problem) => problem.includes("unowned terminal test test/pty/new.test.mjs")));
+});
+
+test("SELECT-09 a new terminal file lands in pty:rest; a renamed or doubly claimed shard file is rejected", () => {
+  const found = discoverTests();
+  const added = { ...found, pty: [...found.pty, "test/pty/new.test.mjs"] };
+  assert.ok(selections(added)["pty:rest"].files.includes("test/pty/new.test.mjs"));
+  assert.deepEqual(validateSelections(added), []);
+  const removed = { ...found, pty: found.pty.filter((file) => file !== "test/pty/status.test.mjs") };
+  assert.ok(validateSelections(removed).some((problem) => problem === "pty:panes: unknown file test/pty/status.test.mjs"));
+  const all = selections(found);
+  const twice = { ...all, "pty:rest": { ...all["pty:rest"], files: [...all["pty:rest"].files, ...all["pty:lists"].files] } };
+  assert.ok(validateSelections(found, twice)
+    .some((problem) => problem === "the PTY shards do not partition the full PTY selection"));
 });
 
 test("SELECT-03 the npm test script still covers exactly the unit selections", () => {
@@ -109,6 +122,10 @@ function scratchProject(t) {
   writeFileSync(join(root, "test/unit.test.mjs"), body("unit", true));
   for (const entry of PTY_SMOKE) writeFileSync(join(root, entry.file), body(entry.file, true));
   writeFileSync(join(root, "test/pty/governor.test.mjs"), body("governor", true));
+  const all = selections();
+  const named = new Set([...all["pty:lists"].files, ...all["pty:panes"].files]);
+  for (const entry of PTY_SMOKE) named.delete(entry.file);
+  for (const file of named) writeFileSync(join(root, file), body(file, true));
   return { root, marker };
 }
 

@@ -366,6 +366,10 @@ Two consequences worth knowing before adding PTY coverage:
 - A file approaching the ceiling should be split rather than have the ceiling
   raised again. Files are serialized, so splitting costs no wall time and
   halves the blast radius of one slow case.
+- CI runs the suite as four jobs, one for each `PTY_SHARDS` entry in
+  `scripts/test-select.mjs`, each on its own runner. A new file runs in
+  `pty:rest`. Each of the three jobs outside the governor has a 40-minute limit.
+  When one approaches it, move files between the shard lists.
 
 ## Security
 

@@ -49,6 +49,14 @@
           },
           {
             "workflowId": 325516279,
+            "jobKey": "PTY hidden lists"
+          },
+          {
+            "workflowId": 325516279,
+            "jobKey": "PTY panes and input"
+          },
+          {
+            "workflowId": 325516279,
             "jobKey": "PTY other files"
           },
           {
@@ -103,6 +111,14 @@
           },
           {
             "workflowId": 325516279,
+            "jobKey": "PTY hidden lists"
+          },
+          {
+            "workflowId": 325516279,
+            "jobKey": "PTY panes and input"
+          },
+          {
+            "workflowId": 325516279,
             "jobKey": "PTY other files"
           },
           {
@@ -122,7 +138,7 @@
       "kind": "native",
       "workflowId": 325516279,
       "path": ".github/workflows/ci.yml",
-      "blobSha": "d8793b677ecb5a5e8130268c874bd2920fcb100d"
+      "blobSha": "7287ec0447cb3af615b4846ecf1833f943ddd89d"
     },
     {
       "kind": "publication",
