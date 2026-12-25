@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 
 import { parseNodeTestCoverage } from '../scripts/extract-coverage-metrics.mjs';
+import { PTY_SHARDS } from '../scripts/test-select.mjs';
 
 const SAMPLE = `
 ℹ tests 87
@@ -68,7 +69,6 @@ test('coverage workflow is exact-SHA, scheduled, manual, and fail-closed', () =>
   assert.doesNotMatch(workflow.slice(0, workflow.indexOf('permissions:')), /push:/);
   assert.match(workflow, /schedule:\s*\n\s+- cron:/);
   assert.match(workflow, /workflow_dispatch:/);
-  assert.match(workflow, /timeout-minutes: 60/);
   assert.match(workflow, /npm run test:coverage/);
   assert.match(workflow, /COVERAGE_SECRET: \$\{\{ secrets\.COVERAGE_SECRET \}\}/);
   assert.match(workflow, /SOURCE_COMMIT_SHA: \$\{\{ github\.sha \}\}/);
@@ -83,9 +83,13 @@ test('coverage workflow reports PTY runtime visibility without a threshold gate'
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
 
   assert.equal(pkg.scripts['test:coverage:runtime'], 'node test/runtime-coverage.mjs');
-  // Every coverage run is scheduled or manual, so the runtime step always runs.
-  assert.match(workflow, /- name: Measure PTY child-process coverage\n\s+shell: bash/);
-  assert.match(workflow, /npm run test:coverage:runtime/);
+  // Every coverage run is scheduled or manual, so the runtime jobs always run.
+  // One job for each terminal shard, and only a complete set is merged.
+  const matrix = JSON.parse(workflow.match(/^\s+selection: (\[.*\])$/m)[1]);
+  assert.deepEqual(matrix, PTY_SHARDS);
+  assert.match(workflow, /node test\/runtime-coverage\.mjs shard "\$SELECTION" "\$OUTPUT"/);
+  assert.match(workflow, /needs: runtime-shard\n/);
+  assert.match(workflow, /node test\/runtime-coverage\.mjs merge runtime-coverage\n/);
   assert.match(workflow, /RUNTIME_COVERAGE_SUMMARY=runtime-coverage\.md/);
   assert.match(workflow, /GITHUB_STEP_SUMMARY/);
   assert.doesNotMatch(workflow, /test-coverage-(?:lines|branches|functions)=/);

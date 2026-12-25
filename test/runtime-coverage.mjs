@@ -1,4 +1,11 @@
+// PTY child-process function coverage of index.mjs.
+//
+//   node test/runtime-coverage.mjs                            full suite, one summary
+//   node test/runtime-coverage.mjs shard <selection> <file>   one PTY shard, partial result
+//   node test/runtime-coverage.mjs merge <directory>          every shard's partial, one summary
+
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   mkdtempSync,
   readFileSync,
@@ -10,6 +17,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { PTY_SHARDS } from "../scripts/test-select.mjs";
+
 function functionKey(fn) {
   const range = fn.ranges?.[0];
   return range == null
@@ -17,7 +26,7 @@ function functionKey(fn) {
     : `${fn.functionName}\0${range.startOffset}\0${range.endOffset}`;
 }
 
-export function summarizeRuntimeCoverage(reports, indexUrl) {
+export function collectRuntimeCoverage(reports, indexUrl) {
   const functions = new Map();
   let reportCount = 0;
 
@@ -35,6 +44,33 @@ export function summarizeRuntimeCoverage(reports, indexUrl) {
     }
   }
 
+  return { functions, reportCount };
+}
+
+// A function counts as observed when any shard observed it, which is the same
+// rule that joins the child processes of one run. The shards must therefore be
+// complete, and must come from the same index.mjs.
+export function mergeRuntimeCoverage(partials, shards = PTY_SHARDS) {
+  const names = partials.map(({ selection }) => selection).sort();
+  if (JSON.stringify(names) !== JSON.stringify([...shards].sort())) {
+    throw new Error(`expected one partial for each of ${shards.join(", ")}; received ${names.join(", ") || "none"}`);
+  }
+  if (new Set(partials.map(({ indexSha256 }) => indexSha256)).size !== 1) {
+    throw new Error("the partial results come from different index.mjs contents");
+  }
+  const functions = new Map();
+  let reportCount = 0;
+  for (const partial of partials) {
+    if (!(partial.functions?.length > 0)) throw new Error(`${partial.selection} holds no V8 coverage for index.mjs`);
+    reportCount += partial.reportCount;
+    for (const [key, observed] of partial.functions) {
+      functions.set(key, (functions.get(key) ?? false) || observed);
+    }
+  }
+  return { functions, reportCount };
+}
+
+export function summarizeRuntimeCoverage({ functions, reportCount }) {
   const totalFunctions = functions.size;
   const observedFunctions = [...functions.values()].filter(Boolean).length;
   return {
@@ -71,35 +107,64 @@ function* readReports(directory) {
   }
 }
 
-function run() {
+function measure(selection) {
   const coverageDirectory = mkdtempSync(join(tmpdir(), "gh-glance-runtime-coverage-"));
   try {
     const result = spawnSync(
-      "npm",
-      ["run", "test:pty"],
+      process.execPath,
+      ["scripts/test-select.mjs", "run", selection],
       {
         env: { ...process.env, NODE_V8_COVERAGE: coverageDirectory },
         stdio: "inherit",
       },
     );
     if (result.error) throw result.error;
-    if (result.status !== 0) return result.status ?? 1;
+    if (result.status !== 0) return { status: result.status ?? 1 };
 
-    const indexUrl = pathToFileURL(resolve("index.mjs")).href;
-    const summary = summarizeRuntimeCoverage(readReports(coverageDirectory), indexUrl);
-    if (summary.totalFunctions === 0) {
+    const coverage = collectRuntimeCoverage(
+      readReports(coverageDirectory),
+      pathToFileURL(resolve("index.mjs")).href,
+    );
+    if (coverage.functions.size === 0) {
       throw new Error("PTY tests produced no V8 coverage for index.mjs");
     }
-
-    const markdown = formatRuntimeCoverage(summary);
-    process.stdout.write(markdown);
-    if (process.env.RUNTIME_COVERAGE_SUMMARY) {
-      writeFileSync(process.env.RUNTIME_COVERAGE_SUMMARY, markdown);
-    }
-    return 0;
+    return { status: 0, coverage };
   } finally {
     rmSync(coverageDirectory, { recursive: true, force: true });
   }
+}
+
+function publish(coverage) {
+  const markdown = formatRuntimeCoverage(summarizeRuntimeCoverage(coverage));
+  process.stdout.write(markdown);
+  if (process.env.RUNTIME_COVERAGE_SUMMARY) {
+    writeFileSync(process.env.RUNTIME_COVERAGE_SUMMARY, markdown);
+  }
+}
+
+function run([command, ...args]) {
+  if (command === undefined) {
+    const { status, coverage } = measure("pty");
+    if (status === 0) publish(coverage);
+    return status;
+  }
+  if (command === "shard" && args.length === 2 && PTY_SHARDS.includes(args[0])) {
+    const [selection, output] = args;
+    const { status, coverage } = measure(selection);
+    if (status !== 0) return status;
+    writeFileSync(output, `${JSON.stringify({
+      selection,
+      indexSha256: createHash("sha256").update(readFileSync("index.mjs")).digest("hex"),
+      reportCount: coverage.reportCount,
+      functions: [...coverage.functions],
+    })}\n`);
+    return 0;
+  }
+  if (command === "merge" && args.length === 1) {
+    publish(mergeRuntimeCoverage([...readReports(args[0])]));
+    return 0;
+  }
+  throw new Error(`usage: runtime-coverage.mjs [shard <${PTY_SHARDS.join("|")}> <file> | merge <directory>]`);
 }
 
 const isMain = process.argv[1] != null
@@ -107,7 +172,7 @@ const isMain = process.argv[1] != null
 
 if (isMain) {
   try {
-    process.exitCode = run();
+    process.exitCode = run(process.argv.slice(2));
   } catch (error) {
     console.error(`runtime coverage failed: ${error.message}`);
     process.exitCode = 1;

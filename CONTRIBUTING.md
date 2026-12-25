@@ -108,7 +108,8 @@ when a live check is justified and its limits.
 `npm run test:coverage:runtime` repeats the PTY suite under V8 coverage and
 summarizes observed `index.mjs` functions. It is an informational scheduled or
 manual signal, not a threshold or release gate. The coverage workflow runs on a
-schedule or by hand, never on push, and no release waits for it.
+schedule or by hand, never on push, and no release waits for it. It measures each
+`PTY_SHARDS` entry in its own job and merges the results only when all are present.
 
 `npm run test:efficiency` advances an injected clock through the versioned
 60-minute workload while exercising the production acquisition and governor
