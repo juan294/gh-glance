@@ -81,17 +81,98 @@ Candidate `index.mjs` SHA-256 `d07eae94c0ec2982334fc0deeb1d19d2abe0ac6cfd16dd4c5
 
 The skipped test needs an installed 0.15.2 and is skipped on the baseline too. The failed test was "aged v6 packed CLI renders queued, running, and completed Actions values". It installs the packed product with `--prefer-offline`, and the npm cache of this computer has old metadata without `cacheable@^2.6.0`. The unchanged baseline fails in the same way. With a private npm cache the baseline passes, and all 13 tests of `test/pty/governor.test.mjs` pass on the candidate. The user's cache was not changed. The gates of the later phases use a private cache.
 
+## Phase 2. Share a daily check and offer the update once
+
+### Decisions that explain the code
+
+- **Claim before the request.** `claimUpdateCheck` writes the day's attempt under the lock, then releases the lock, and only then asks npm. A pane that loses the claim follows the record of the winner. No lock is held during HTTP.
+- **One wake.** The next automatic look is at the next local midnight or after one hour, whichever comes first. The existing `createWakeScheduler` runs it. A follower reads the record again while a check of another pane is pending.
+- **Own writer.** The record has a writer of its own that removes a temporary file only when its inode is the one it created. The acquisition writer stays as it was.
+- **Two signals for readiness.** A tab counts only after a response in this session: a successful publication, a fresh snapshot of another pane, or a collector snapshot while connected. Rows from an earlier session do not count.
+- **The footer spends only free space.** `statusBarLayout` computes the status and the keys first. The notice then takes the longest text that fits. Without an update the result is identical to the one before.
+
+### Consumer sweep
+
+The three searches return 145, 358 and 139 lines. Every new line in `index.mjs` belongs to the shared record, the reminder rules, the notice or the early activity check. No unexpected reader was found.
+
+### Review findings
+
+One fresh independent reviewer for this phase. It approved the third pass, and then the last small change on the final code: the spacing of the notice for screen readers, and a race in two terminal tests that waited for rows which the menu can cover.
+
+| ID | Finding | Disposition |
+| --- | --- | --- |
+| P2-1 | High. The terminal tests of the automatic menu were random. The fixture chose pane IDs for a budget epoch that was `null`, so the IDs did not start early. | Fixed. The epoch now includes the observation time, and the fixture asserts that it exists. |
+| P2-2 | Medium. Without a chosen ID, a new pane is too late for the three-second window in about half of the starts. | Left open for the owner, see Deviations. The code follows the approved contract, and the manual states the share. |
+| P2-3 | Medium. An open panel that learned of another release kept the earlier choice, so `Enter` could skip a version that the user had not chosen to skip. | Fixed. The panel drops the choice and says that the published version changed. |
+| P2-4 | Low. The manual did not say that a later `Esc` replaces a skip. | Fixed. |
+| P2-5 | Low. A reply that arrived while the target was refused left the panel on "Checking". | Fixed. |
+| P2-6 | Low. `Enter` on Copy exactly at midnight could raise a `TypeError`. | Fixed. The test moves midnight behind each of 60 clock reads. |
+| P2-7 | Low. A record with mode 0400 was replaced. | Fixed. It counts as not writable and stays as it is. |
+| P2-8 | Low. Two terminal tests leave little time on a loaded computer. | Accepted by the reviewer as a timing risk of the tests, not a product fault. |
+| P2-9 | Low. A login that changed after the last render did not stop the automatic menu. The author had claimed that a pane notices this only at its next fetch. That claim was wrong. | Fixed. The login is looked up again before the menu is claimed and before it opens. Test: "a login that changed after the rows arrived keeps the menu closed". |
+| P2-10 | Low. The test of an unchanged response passed without a request. | Fixed. It now requires the conditional request. |
+| P2-11 | Low. The resize test contained the running version. | Fixed. The limit follows the length of the version. |
+| P2-12 | Low. The message about a changed release could get lost after an early `Enter`, a finished helper or a failed save. | Fixed. |
+| P2-13 | Medium, found by the first run of the gates. "the same rows as before are an answer when GitHub sent them now" failed on Node 22. The start slot of a pane depends on the reset time of the shared budget, and the test gave each pane another one. The menu opened in 4 of 8 measured runs. | Fixed in the tests: one reset time for the whole file. The menu then opened in 12 of 12 runs, within 205 ms. The tests that expect no menu became stricter by the same change, and their wrong edits were repeated. |
+
+Tests added for gaps that the reviewer listed: clock rollback through the controller, a paste, help and a slow repository lookup during the window, an unchanged response in a new session, rows kept from an earlier SSH connection, and a live resize across each limit of the notice.
+
+Simplify pass, four read-only reviewers. **Applied:** the existing wake scheduler and `unlinkMatchingInode` replace own versions, a busy pane reads the record before it retries the lock, a follower renders only after a change, one function decides about the reminder, the first `sync()` opens the window, one follower function, a shorter directory check, fewer guards in `open()`, the notice as text plus version, one helper for connected test panes. **Skipped:** a shared `fitMandatory` (it touches the hint loop, which stays unchanged on purpose), `retire()` in place of `collectorLostRef` (no gain), an explicit `reminders` flag (the offered actions already say it), one fake clock for both unit files (outside this feature).
+
+### Wrong edits that must fail
+
+| Wrong edit | Test that fails |
+| --- | --- |
+| No claim before the request (required by the plan) | "one request and one menu a day, for any number of panes, accounts and versions" and "two new panes share one request and one menu, and both keep the notice" |
+| No minimum gap between checks | "a claim respects a live attempt and the shared minimum gap" |
+| The lock name is not checked | "a live lock is reported as busy, and the lock of a dead process is recovered" and three more |
+| An earlier key does not count | "a fault or a key during startup ends the chance for good" and two more |
+| A changed login is not looked up again | "a login that changed after the rows arrived keeps the menu closed" |
+| No three-second limit | "the menu waits for a confirmed tab, but not longer than three seconds" and one more |
+| A superseded check publishes | "only the attempt that is still live can publish, and nothing else changes" and one more |
+| A pane that lost the claim takes the lock again | "a pane that lost the claim while the lock was busy follows without taking the lock" |
+| Rows from an earlier session count as an answer | "rows from an earlier session are not an answer" and "rows kept from an earlier SSH connection wait until the same rows arrive" |
+| The choice survives a change of release | "an open panel that learns of another release asks for a new choice" |
+| A read-only record is replaced | "a record or folder that is read-only stays as it is and says so" |
+| Copy assumes a release at midnight | "Copy when the day has just changed copies nothing and asks again" |
+| The request runs under the lock | "one request and one menu a day...", assertion "a request ran under the pane's own lock" |
+| The notice ignores the essential keys | "the update notice replaces the version and never costs a status or an essential key" |
+| The version is shown beside the notice | the same test, assertion "the version is shown once" |
+
+The first failing case ran against the phase 1 executable: two new panes sent 0 automatic requests, and the test requires 1. On phase 2 the same panes send exactly one.
+
+### Gates
+
+Candidate `index.mjs` SHA-256 `f508b9f10b4b432a4cb963377c36b4c8390dcec34b6a4c8b848054d6ca1d6afb`. All gates ran one after another on 26 December 2026 between 12:56 and 14:35, on an unchanged worktree.
+
+| Gate | Result |
+| --- | --- |
+| `npm run lint`, `node --check index.mjs` | exit 0 |
+| `npm test` | 1,311 passed, 0 failed |
+| `npm run test:efficiency` | 19 passed, 0 failed |
+| Update tests, Node 24.23.0 | 102 fast and 39 terminal tests passed |
+| Update tests, Node 22.22.2 | 102 fast and 39 terminal tests passed |
+| Packed product | 39 passed, 0 failed |
+| First paint against the baseline, five pairs | median 135 ms for the baseline, 138 ms for the candidate, within the allowance |
+| Ordinary screens against the baseline | 20 of 20 identical |
+| `npm run test:pty`, private npm cache | 353 passed, 0 failed, 1 skipped |
+
+The skipped test is the same one as in phase 1. A first run of the gates on the same `index.mjs` stopped at the terminal tests on Node 22 with 38 passed and 1 failed (finding P2-13). Only the tests changed after that, and every gate was repeated from the start.
+
 ## Deviations
 
 | Plan | Discovery | Choice and reason |
 | --- | --- | --- |
+| Phase 2: the menu may open only in the first three seconds. The master plan expects that an untouched new pane shows it. | gh-glance spreads the first GitHub request of each pane over up to five seconds. A single new pane therefore misses the window in about half of the starts and shows only the footer notice. The reviewer measured 4 of 8 starts without a menu. | The limit stays at three seconds, because the approved contract states it. The day's chance stays open for the next new pane, and the manual states the share. A longer window is an owner decision. |
 | Phase 1: owned test files. | Bracketed paste is on in every ordinary view, so two existing readers needed proof: the line-range editor of CI details, and the handoff to repository setup. | One test was added to `test/pty/ci-details.test.mjs` and one assertion to `test/pty/mouse.test.mjs`. No existing assertion changed. |
+| Phase 2: owned test files. | A terminal test has to know the budget epoch in advance to choose a pane ID that starts early. | `test/pty/fixtures/gh` accepts a fixed reset time from the test. The default is unchanged. |
 
 ## Limits that remain
 
 - A paste starts with an `ESC` byte. If a terminal sends that byte alone and the rest more than 20 ms later, Ink reports an `Esc` key.
 - A paste that never ends makes Ink hold all later input, including `Ctrl+C`. Only a terminal that breaks the paste protocol can cause this.
 - The held-key rule covers repeats that follow each other within one second.
+- An unfinished first check of a day that dies with its pane uses the day's automatic slot. `U` or `r` asks again after one minute, and other panes at the next midnight.
 
 ## Incidents during the work
 

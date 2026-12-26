@@ -1,5 +1,7 @@
 # Phase 2. Share a daily check and show the notice
 
+**Implemented, 26 December 2026.** Evidence, review findings and deviations: [implementation notes](../2026-12-26-update-notifications-notes.md).
+
 [Master plan](../2026-12-26-update-notifications.md) · Depends on accepted [phase 1](phase-1.md). Reuse its eligibility, parsing, network boundary, installation evidence, actions and keyboard panel. This phase delivers the complete default experience.
 
 **Owned files.** Edit `index.mjs`, `test/updates.test.mjs`, `test/pty/updates.test.mjs`, `test/pty/fixtures/update-io.mjs`, `test/unit.test.mjs`, `README.md`, `docs/user-manual.md`, `SECURITY.md` and `CHANGELOG.md`. Add `test/fixtures/update-worker.mjs` for independent process contention. No edits to existing stores, collector protocols, data scheduling or package scripts.

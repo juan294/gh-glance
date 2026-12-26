@@ -12970,8 +12970,11 @@ Environment:
   GH_GLANCE_GITHUB_STATUS=off
                             Turn off the githubstatus.com check in
                             Events (an http(s) URL replaces the endpoint)
-  GH_GLANCE_UPDATES=off     Never ask npm for the latest version; otherwise
-                            only the U key asks
+  GH_GLANCE_UPDATES=prompt  Check npm once a day for a newer gh-glance, show a
+                            notice and offer it once in a new pane (default)
+  GH_GLANCE_UPDATES=notify  Check once a day, but show only the notice
+  GH_GLANCE_UPDATES=manual  Check only when you press U
+  GH_GLANCE_UPDATES=off     Never ask npm for the latest version
   GH_GLANCE_ICONS=unicode   Unicode status glyphs and text row substitutes
   GH_GLANCE_ICONS=ascii     ASCII-only status and row icons
   GH_GLANCE_NO_ANIMATION=1  Stop motion; semantic status words remain
@@ -13415,12 +13418,16 @@ function createTerminalReportScanner() {
 // stream: listeners, raw mode, encoding and ref counts never rest on the
 // Proxy. The tap adds no listener and holds no byte, so when Ink stops reading
 // (terminal handoff, exit) it sees nothing and a child process loses nothing.
-function observeTerminalReports(stdin, onReport, now = () => performance.now()) {
+//
+// `onActivity` hears of every chunk that holds more than focus reports for this
+// pane gaining focus, and hears of it before anything handles that chunk.
+function observeTerminalReports(stdin, onReport, now = () => performance.now(), onActivity = () => {}) {
   const scan = createTerminalReportScanner();
   const read = (...args) => {
     const chunk = stdin.read(...args);
     if (chunk !== null) {
       const text = typeof chunk === "string" ? chunk : chunk.toString("latin1");
+      if (text.replaceAll("\x1b[I", "") !== "") onActivity();
       const reports = scan(text, now());
       if (scan.pasted) reports.unshift({ type: "paste", open: scan.pasteOpen });
       for (const report of reports) {
@@ -18314,6 +18321,9 @@ const UPDATE_ACTIONS = {
   guide: { key: "I", label: "Installation guide", hint: "Guide", url: UPDATE_GUIDE_URL },
   retry: { key: "r", label: "Retry", hint: "Retry" },
   copy: { label: "Copy command" },
+  "copy-only": { label: "Copy only" },
+  later: { label: "Remind me tomorrow" },
+  skip: { label: "Skip this version" },
 };
 
 // [major, minor, patch] of a published version, or null. npm's `latest` tag can
@@ -18507,7 +18517,8 @@ function clipboardCommand({ platform = process.platform, env = process.env } = {
 // What the panel says and offers for one state, before it is fitted to a pane.
 // `choices` are the actions Enter can run; `actions` are all enabled ones.
 function updatePanelContent({ state, running = version, latest = null, checkedAt = null, reason = null,
-  notice = null, installation = null, retryAt = null } = {}) {
+  notice = null, installation = null, retryAt = null, fault = null, path = "", reminders = false, unsaved = null,
+  automatic = false } = {}) {
   const pad = (value) => String(value).padStart(2, "0");
   const clock = (at) => {
     const date = new Date(at);
@@ -18515,9 +18526,24 @@ function updatePanelContent({ state, running = version, latest = null, checkedAt
   };
   const text = (value, tone = null, indent = 0) => ({ text: value, tone, indent });
   // A line that names an action also enables it.
-  const action = (id) => ({ ...text(`${UPDATE_ACTIONS[id].key} ${UPDATE_ACTIONS[id].label}`), id });
-  const retry = retryAt === null ? ["retry"] : [];
-  const said = notice ? [text(notice.text, "attention"), ...(notice.url ? [text(notice.url)] : [])] : [];
+  const action = (id, label = UPDATE_ACTIONS[id].label) => ({ ...text(`${UPDATE_ACTIONS[id].key} ${label}`), id });
+  const again = fault ? "Check from this pane only" : UPDATE_ACTIONS.retry.label;
+  const retry = retryAt === null ? action("retry", again)
+    : text(`r ${again} after ${clock(Math.ceil(retryAt / 1000) * 1000)}`);
+  const said = [
+    ...(notice ? [text(notice.text, "attention"), ...(notice.url ? [text(notice.url)] : [])] : []),
+    ...(unsaved ? [text("Reminder not saved. Retry or Esc to close.", "attention")] : []),
+    ...(unsaved === "copy" ? [text("Copy only leaves the reminder unchanged.")] : []),
+  ];
+  // Without the shared file there is no automatic check, and no reminder.
+  const broken = !fault ? [] : [
+    ...(fault === "damaged" ? [text("The shared update file is damaged:", "attention"), text(path),
+      text("Close panes and move the update file aside, then restart.")]
+      : fault === "newer" ? [text("The shared update file was written by a newer gh-glance:", "attention"), text(path)]
+        : [text("The shared update file is not private or cannot be written:", "attention"), text(path),
+          text("Use a private writable config directory and restart.")]),
+    retry,
+  ];
   const versions = `Published: v${latest}. You have v${running}.`;
   const result = (title, tone, details, { choices = [], actions = [] } = {}) =>
     ({ title, latest, command: installation?.command ?? null,
@@ -18530,14 +18556,17 @@ function updatePanelContent({ state, running = version, latest = null, checkedAt
       text(`You have ${safe(running) || "an unknown version"}.`), action("notes")]);
     case "checking": return result("Checking for updates", "title", [
       text(`You have v${running}.`), text("Asking registry.npmjs.org for the latest version.")]);
+    case "following": return result("Checking in another pane", "title", [
+      text(`You have v${running}.`), text("This pane shows the answer when it arrives.")]);
     case "copied": return result("Command copied", "ok", [text(installation.command, "command", 2)]);
-    case "failed": return result("Update check unavailable", "attention", [text(reason),
-      retryAt === null ? action("retry") : text(`r Retry after ${clock(Math.ceil(retryAt / 1000) * 1000)}`)]);
+    case "failed": return result("Update check unavailable", "attention", [
+      ...(reason ? [text(reason)] : []), ...(fault ? broken : [retry])]);
     default: break;
   }
   const stale = reason ? [text(`Checked at ${clock(checkedAt)}. The last check failed: ${reason}`, "attention")] : [];
+  const actions = retryAt === null ? ["retry"] : [];
   if (state === "current") {
-    return result("Up to date", "ok", [text(versions), ...stale, action("notes")], { actions: retry });
+    return result("Up to date", "ok", [text(versions), ...stale, action("notes"), ...broken], { actions });
   }
   const { kind, command, prefix } = installation;
   const manager = kind === "homebrew" ? [
@@ -18556,7 +18585,13 @@ function updatePanelContent({ state, running = version, latest = null, checkedAt
     text(versions), ...stale, action("notes"), text(""),
     ...manager,
     text("After upgrading, restart your panes and check gh-glance --version."),
-  ], { choices: [kind === "unknown" ? "guide" : "copy"], actions: retry });
+    ...(automatic && reminders ? [text("To see only the footer notice, set GH_GLANCE_UPDATES=notify.")] : []),
+    ...broken,
+  ], { actions, choices: [
+    ...(kind !== "unknown" ? ["copy"] : reminders ? [] : ["guide"]),
+    ...(unsaved === "copy" ? ["copy-only"] : []),
+    ...(reminders ? ["later", "skip"] : []),
+  ] });
 }
 
 // Names what else exists beside the visible lines: pages of text and choices.
@@ -18607,88 +18642,432 @@ function updatePanelLayout(content, { width, height, page = 0, selected = null }
   return layout(shown, current, pages);
 }
 
-// Owns the Updates panel of one pane: the lookup, the selected action and the
-// helper processes. It holds its state outside React so that a key pressed
-// before the next render already belongs to the panel, and so that a late reply
-// can be matched against what is open now.
-function createUpdateController({ target, onChange = () => {}, running = version, env = process.env,
-  platform = process.platform, fetchImpl = (...args) => globalThis.fetch(...args),
-  detect = () => detectInstallation({ running, env }), runHelper = runDesktopHelper,
-  monotonic = () => performance.now(), now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+const UPDATE_STATE_VERSION = 1;
+const UPDATE_STATE_MAX_BYTES = 4 * 1024;
+const UPDATE_ATTEMPT_LIVE_MS = 10_000;
+
+// Beside preferences.json: one record for this user's configuration root,
+// whatever repository, account or gh-glance version a pane uses.
+function updateStatePath(options) {
+  return join(dirname(widthPreferencesPath(options)), "updates", "state.json");
+}
+
+function emptyUpdateState() {
+  return { version: UPDATE_STATE_VERSION, attempt: null, latest: null, prompted: null, skippedVersion: null,
+    remindAfter: null };
+}
+
+function validUpdateState(doc) {
+  const time = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
+  const release = (value) => parsePublishedVersion(value) !== null;
+  const nullOr = (value, check) => value === null || check(value);
+  return exactKeys(doc, Object.keys(emptyUpdateState())) && doc.version === UPDATE_STATE_VERSION &&
+    nullOr(doc.attempt, (attempt) => exactKeys(attempt, ["uuid", "start", "state"]) &&
+      validGovernorId(attempt.uuid) && time(attempt.start) && ["pending", "ok", "failed"].includes(attempt.state)) &&
+    nullOr(doc.latest, (latest) => exactKeys(latest, ["version", "checkedAt"]) &&
+      release(latest.version) && time(latest.checkedAt)) &&
+    nullOr(doc.prompted, time) && nullOr(doc.skippedVersion, release) && nullOr(doc.remindAfter, time);
+}
+
+// The shared update record. Every pane of this user reads and writes it, so a
+// file it cannot trust is reported and left exactly as it was found: "unsafe"
+// (not a private file or directory of this user), "damaged", "newer" (written
+// by a later schema) or "unwritable".
+function createUpdateStore({ path = updateStatePath(), uuid = randomUUID, observe = null } = {}) {
+  const directory = dirname(path);
+  const owned = (stat) => typeof process.getuid !== "function" || stat.uid === process.getuid();
+
+  // lstat, so a link is refused rather than followed.
+  function directoryFault(target, forbidden) {
+    const stat = lstatSync(target, { throwIfNoEntry: false });
+    if (!stat) return "missing";
+    return stat.isDirectory() && owned(stat) && (stat.mode & forbidden) === 0 ? null : "unsafe";
+  }
+
+  // The configuration directory can be readable by others, as it is until
+  // another writer tightens it. Nobody else may be able to replace what is in it.
+  const locationFault = () => directoryFault(dirname(directory), 0o022) ?? directoryFault(directory, 0o077);
+
+  function read() {
+    const empty = { fault: null, record: emptyUpdateState() };
+    let descriptor;
+    try {
+      const fault = locationFault();
+      if (fault) return fault === "missing" ? empty : { fault, record: null };
+      descriptor = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+      const stat = fstatSync(descriptor);
+      if (!stat.isFile() || !owned(stat) || (stat.mode & 0o077) !== 0) return { fault: "unsafe", record: null };
+      if (stat.size > UPDATE_STATE_MAX_BYTES) return { fault: "damaged", record: null };
+      let doc = null;
+      try { doc = JSON.parse(readFileSync(descriptor, "utf8")); } catch { /* reported as damaged */ }
+      if (validUpdateState(doc)) return { fault: null, record: doc };
+      return { fault: Number.isSafeInteger(doc?.version) && doc.version > UPDATE_STATE_VERSION ? "newer" : "damaged",
+        record: null };
+    } catch (error) {
+      return error?.code === "ENOENT" ? empty : { fault: "unsafe", record: null };
+    } finally {
+      if (descriptor !== undefined) closeSync(descriptor);
+    }
+  }
+
+  // withFileLock reads and removes its own files by name, so everything under
+  // those names must be a small private file of this user before it starts.
+  function lockFault() {
+    const prefix = `${basename(path)}.lock`;
+    return readdirSync(directory).filter((name) => name.startsWith(prefix)).some((name) => {
+      const stat = lstatSync(join(directory, name), { throwIfNoEntry: false });
+      return stat && !(stat.isFile() && owned(stat) && (stat.mode & 0o077) === 0 && stat.size <= UPDATE_STATE_MAX_BYTES);
+    }) ? "unsafe" : null;
+  }
+
+  // Replaces the record in one step. Only the file this call created is ever
+  // removed or renamed: an entry already using the temporary name, or one that
+  // took its place, belongs to somebody else.
+  function write(record) {
+    const temporary = `${path}.${uuid()}.tmp`;
+    let descriptor = openSync(temporary, "wx", 0o600);
+    let created = null;
+    try {
+      created = fstatSync(descriptor);
+      writeFileSync(descriptor, `${JSON.stringify(record)}\n`, "utf8");
+      closeSync(descriptor);
+      descriptor = undefined;
+      observe?.(temporary);
+      const stat = lstatSync(temporary);
+      if (stat.ino !== created.ino || stat.dev !== created.dev) throw new Error("the temporary file was replaced");
+      renameSync(temporary, path);
+    } catch (error) {
+      if (descriptor !== undefined) closeSync(descriptor);
+      unlinkMatchingInode(temporary, created);
+      throw error;
+    }
+  }
+
+  // Runs `decide` on the current record under the lock, and saves the record it
+  // returns as `next`. Nothing slow may run in it. Returns status "saved",
+  // "unchanged", "busy" or "fault", with what `decide` returned.
+  function update(decide) {
+    try {
+      if (locationFault() === "missing") mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const fault = locationFault() ?? lockFault();
+      if (fault) return { status: "fault", fault };
+      // withFileLock would make a read-only directory writable again, and a
+      // rename replaces a read-only file.
+      const allows = (target, bits) => ((lstatSync(target, { throwIfNoEntry: false })?.mode ?? bits) & bits) === bits;
+      if (!allows(directory, 0o700) || !allows(path, 0o600)) return { status: "fault", fault: "unwritable" };
+    } catch {
+      return { status: "fault", fault: "unwritable" };
+    }
+    const outcome = withFileLock(`${path}.lock`, () => {
+      const { fault, record } = read();
+      if (fault) return { ok: true, status: "fault", fault };
+      const decision = decide(structuredClone(record));
+      if (decision?.next) write(decision.next);
+      return { ok: true, ...decision, status: decision?.next ? "saved" : "unchanged", record: decision?.next ?? record };
+    }, { waitMs: 0 });
+    return outcome.ok ? outcome
+      : outcome.reason === "busy" ? { status: "busy" } : { status: "fault", fault: "unwritable" };
+  }
+
+  return { path, read, update };
+}
+
+// ---------- Update record rules ----------
+//
+// Decisions on one record at one moment. Dates are the user's local calendar
+// days, worked out again each time, so a day of 23 or 25 hours needs no case of
+// its own. A clock that moved back leaves records from the future: they never
+// count as fresh, and never hold a request back.
+
+const UPDATE_WAKE_MS = 60 * 60_000;
+const UPDATE_MENU_MS = 3_000;
+
+const sameLocalDay = (left, right) => new Date(left).toDateString() === new Date(right).toDateString();
+
+function nextLocalMidnight(at) {
+  const date = new Date(at);
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
+}
+
+function releaseToday(release, at) {
+  return release && release.checkedAt <= at && sameLocalDay(release.checkedAt, at) ? release : null;
+}
+
+function updateGapLeft(record, at) {
+  const age = record?.attempt ? at - record.attempt.start : Infinity;
+  return age >= 0 && age < UPDATE_GAP_MS ? UPDATE_GAP_MS - age : 0;
+}
+
+function liveUpdateAttempt(record, at) {
+  const { attempt } = record;
+  const age = attempt ? at - attempt.start : -1;
+  return attempt?.state === "pending" && age >= 0 && age < UPDATE_ATTEMPT_LIVE_MS ? attempt : null;
+}
+
+// The automatic check has one slot for each local day, and starting it uses the
+// slot: a pane that crashes, or a day offline, does not make the next pane ask.
+function updateCheckDue(record, at) {
+  return !releaseToday(record.latest, at) && !(record.attempt && sameLocalDay(record.attempt.start, at));
+}
+
+function claimUpdateCheck(record, { asked, uuid, at }) {
+  if (updateGapLeft(record, at) > 0 || (!asked && !updateCheckDue(record, at))) return {};
+  return { next: { ...record, attempt: { uuid, start: at, state: "pending" } } };
+}
+
+function finishUpdateCheck(record, { uuid, reply, at }) {
+  if (liveUpdateAttempt(record, at)?.uuid !== uuid) return { superseded: true };
+  return { next: { ...record, attempt: { ...record.attempt, state: reply.ok ? "ok" : "failed" },
+    latest: reply.ok ? { version: reply.version, checkedAt: at } : record.latest } };
+}
+
+// A pane that wants to show the menu by itself claims it: once a day for all
+// panes, and only for a release that today's last check found.
+function claimUpdateReminder(record, { running, at }) {
+  const release = releaseToday(record.latest, at);
+  const deferred = record.remindAfter !== null && record.remindAfter > at && record.remindAfter <= nextLocalMidnight(at);
+  const due = release !== null && record.attempt?.state === "ok" && comparePublishedVersions(release.version, running) > 0 &&
+    record.skippedVersion !== release.version && !deferred &&
+    !(record.prompted !== null && sameLocalDay(record.prompted, at));
+  return due ? { next: { ...record, prompted: at } } : {};
+}
+
+function answerUpdateReminder(record, { action, version, at }) {
+  if (releaseToday(record.latest, at)?.version !== version) return { changed: true };
+  return { next: { ...record, skippedVersion: action === "skip" ? version : null,
+    remindAfter: action === "skip" ? null : nextLocalMidnight(at) } };
+}
+
+// ---------- Updates in one pane ----------
+
+// Owns the update checks and the Updates panel of one pane. It holds its state
+// outside React so that a key pressed before the next render already belongs to
+// the panel, and so that a late reply can be matched against what is open now.
+//
+// With `prompt` and `notify` a check is claimed and published in the shared
+// record. With `manual`, and while that record cannot be used, a result stays in
+// this pane and never offers a reminder choice.
+function createUpdateController({ target, status = () => ({ ready: false, fault: false }), touched = () => false,
+  onChange = () => {}, running = version, env = process.env, platform = process.platform,
+  fetchImpl = (...args) => globalThis.fetch(...args), detect = () => detectInstallation({ running, env }),
+  runHelper = runDesktopHelper, store = null, monotonic = () => performance.now(), now = Date.now,
+  setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  const { policy } = updatePolicy(env);
   const comparable = parsePublishedVersion(running) !== null;
+  const files = policy === "prompt" || policy === "notify" ? store : null;
+  let shared = { fault: null, record: emptyUpdateState() }; // the shared record as this pane last read it
+  let session = null; // a release that only this pane knows
+  let lookup = null; // { controller, asked: by the panel, uuid }
+  let claimed = null; // the last claim of this pane in the shared record
+  let failure = null; // { uuid, reason } of this pane's last own check
+  let startedAt = -Infinity;
+  let installation = null; // detected when a newer version is shown
   let panel = null;
   let drawn = null; // the view of the last render
   let painted = null; // the view that the terminal shows
   let held = null; // the last key that the panel took, while it can still repeat
-  let lookup = null;
-  let startedAt = -Infinity;
-  let result = null;
-  let failure = null;
-  let installation = null; // detected when a newer version is shown
-  let retryTimer = null;
+  let menuUntil = null; // when the startup window closes, once it opened
+  let menuPossible = policy === "prompt";
   let disposed = false;
 
+  // One timer for each purpose. None of them keeps the process alive.
+  const timers = createWakeScheduler({ now, clear: clearTimer, set(run, delay) {
+    const timer = setTimer(run, Math.max(1, delay));
+    timer?.unref?.();
+    return timer;
+  } });
+  function arm(name, delay, run) {
+    timers.clear(name); // the scheduler alone would keep an earlier time
+    timers.arm(name, now() + delay, run);
+  }
+  const armed = (name) => timers.at(name) !== Infinity;
+
   const refusal = () => updateRefusal({ env, platform, ...target() });
-  const gapLeft = () => Math.max(0, UPDATE_GAP_MS - (monotonic() - startedAt));
+  const gapLeft = () => Math.max(0, UPDATE_GAP_MS - (monotonic() - startedAt), updateGapLeft(shared.record, now()));
+  // The attempt of another pane that is asking npm at this moment.
+  const elsewhere = () => {
+    const live = shared.record && liveUpdateAttempt(shared.record, now());
+    return live && live.uuid !== claimed ? live : null;
+  };
+
+  // The newest result of today. One that could not be shared says so.
+  function release() {
+    const common = releaseToday(shared.record?.latest, now());
+    const own = releaseToday(session, now());
+    if (own && !(common?.checkedAt >= own.checkedAt)) return { ...own, saved: false };
+    return common ? { ...common, saved: true } : null;
+  }
+  const newer = (found) => found !== null && comparePublishedVersions(found.version, running) > 0;
+
+  // The panel offers another release than before. A choice that was made for the
+  // earlier one must not wait under Enter for this one.
+  function reconsider() {
+    if (!release() || panel.copied) return;
+    Object.assign(panel, { choice: null, page: 0, unsaved: null,
+      notice: { text: `The published version changed.${newer(release()) ? " Read this again, then choose." : ""}` } });
+  }
 
   function changed() {
     if (disposed) return;
-    // One render when a retry becomes possible, so the stated time is kept.
-    if (panel && retryTimer === null && gapLeft() > 0) {
-      retryTimer = setTimer(() => { retryTimer = null; changed(); }, gapLeft());
-      retryTimer?.unref?.();
+    const offers = panel && release()?.version;
+    if (offers) {
+      if (panel.offers && panel.offers !== offers) reconsider();
+      panel.offers = offers;
     }
+    // One render when a retry becomes possible, so the stated time is kept.
+    if (panel && gapLeft() > 0 && !armed("retry")) arm("retry", gapLeft(), changed);
     onChange();
   }
 
-  function content() {
-    const nowMs = now();
-    const today = result && new Date(result.checkedAt).toDateString() === new Date(nowMs).toDateString();
-    const refused = refusal();
-    const state = refused ? "refused" : !comparable ? "unknown-build" : panel.copied ? "copied"
-      : lookup ? "checking" : today ? comparePublishedVersions(result.version, running) > 0 ? "newer" : "current"
-        : "failed";
-    if (state === "newer") installation ??= detect();
-    return updatePanelContent({ state, running, latest: result?.version ?? null,
-      checkedAt: result?.checkedAt ?? null, notice: panel.notice, installation: panel.copied ?? installation,
-      reason: refused ?? failure ?? (state === "failed" ? "Nothing was checked today." : null),
-      retryAt: gapLeft() > 0 ? nowMs + gapLeft() : null });
+  function load() {
+    shared = files.read();
+    // A record that works again replaces what this pane could not save.
+    if (releaseToday(shared.record?.latest, now())) session = null;
+    if (failure?.uuid === null) failure = null;
+  }
+
+  // One locked change to the shared record. A busy lock is retried outside the
+  // critical section, and `decide` runs again on what is stored by then. A pane
+  // that sees that it lost leaves the lock to the pane that still has to write.
+  async function transact(decide, wanted) {
+    const turn = Symbol("lock");
+    for (const delay of [0, 25, 100, 250]) {
+      if (delay > 0) await new Promise((resolve) => { arm(turn, delay, resolve); });
+      if (!wanted()) return { status: "stopped" };
+      const { record } = delay > 0 ? files.read() : {};
+      const lost = record ? decide(record) : null;
+      const outcome = lost && !lost.next ? { ...lost, status: "unchanged", record } : files.update(decide);
+      if (outcome.status === "busy") continue;
+      if (outcome.record) shared = { fault: null, record: outcome.record };
+      return outcome;
+    }
+    return { status: "busy" };
   }
 
   function cancelLookup() {
     if (!lookup) return;
-    lookup.abort();
+    lookup.controller.abort();
+    if (!release()) failure = { uuid: lookup.uuid, reason: "The last check was stopped." };
     lookup = null;
-    if (!result) failure = "The last check was stopped.";
   }
 
-  function check() {
-    if (lookup || gapLeft() > 0 || refusal() || !comparable) return;
-    const controller = new AbortController();
-    lookup = controller;
-    startedAt = monotonic();
-    panel.page = 0;
-    void fetchPublishedVersion({ signal: controller.signal, fetchImpl }).then((reply) => {
-      // A closed panel, a later request or an unmounted pane owns nothing here.
-      if (lookup !== controller) return;
-      lookup = null;
-      if (reply.ok) {
-        result = { version: reply.version, checkedAt: now() };
-        failure = null;
-        installation = null;
-      } else failure = reply.reason;
-      panel.page = 0;
-      changed();
+  // Reads the answer of another pane instead of asking npm again. Returns false
+  // when no other pane is asking.
+  function follow(asked = false) {
+    const live = elsewhere();
+    if (!live) return false;
+    if (panel && asked) panel.waiting = true;
+    const next = [250, 1_000, 5_000, UPDATE_ATTEMPT_LIVE_MS].map((offset) => live.start + offset - now())
+      .find((left) => left > 0);
+    if (next !== undefined) arm("follow", next, () => {
+      if (refusal()) return;
+      load();
+      const waits = follow();
+      if (panel && !waits) panel.waiting = false;
+      if (panel || !waits) changed();
+      void remind();
     });
+    return true;
+  }
+
+  // `asked` is a key press in the panel. Without it the check runs only while
+  // today's automatic slot is free.
+  async function check({ asked }) {
+    if (lookup || refusal() || !comparable) return;
+    const local = !files || shared.fault !== null;
+    if (!local && follow(asked)) return;
+    if (gapLeft() > 0 || (!asked && (local || !updateCheckDue(shared.record, now())))) return;
+    const own = { controller: new AbortController(), asked, uuid: randomUUID() };
+    const { uuid } = own;
+    // A closed panel, a later request or an unmounted pane owns nothing here.
+    const wanted = () => lookup === own && refusal() === null;
+    lookup = own;
+    if (!local) {
+      const claim = await transact((record) => claimUpdateCheck(record, { asked, uuid, at: now() }), wanted);
+      if (lookup !== own) return;
+      if (claim.status !== "saved") {
+        lookup = null;
+        if (claim.status === "fault") shared = { fault: claim.fault, record: null };
+        else load();
+        if (claim.status === "busy") failure = { uuid: null, reason: "Another pane is using the update file." };
+        follow(asked);
+        changed();
+        return;
+      }
+      claimed = uuid;
+    }
+    startedAt = monotonic();
+    failure = null;
+    if (panel) panel.page = 0;
+    changed();
+    const reply = await fetchPublishedVersion({ signal: own.controller.signal, fetchImpl });
+    if (lookup !== own) return;
+    if (refusal() !== null) {
+      cancelLookup();
+      changed();
+      return;
+    }
+    const checkedAt = now();
+    const published = local ? null
+      : await transact((record) => finishUpdateCheck(record, { uuid, reply, at: now() }), wanted);
+    if (lookup !== own) return;
+    lookup = null;
+    if (published?.status === "fault") shared = { fault: published.fault, record: null };
+    if (!published?.superseded) {
+      failure = reply.ok ? null : { uuid, reason: reply.reason };
+      if (reply.ok) session = published?.status === "saved" ? null : { version: reply.version, checkedAt };
+    }
+    installation = null;
+    if (panel) panel.page = 0;
+    follow(asked);
+    changed();
+    void remind();
+  }
+
+  // The daily check, and what other panes found since. It runs at the start and
+  // then at the earlier of the next local midnight or one hour, whatever
+  // happened to the last one.
+  function automatic() {
+    if (!files || refusal() || !comparable) return;
+    load();
+    const at = now();
+    const gap = shared.record && updateCheckDue(shared.record, at) ? gapLeft() : 0;
+    arm("wake", Math.min(nextLocalMidnight(at) - at, UPDATE_WAKE_MS, gap || Infinity), automatic);
+    void check({ asked: false });
+    changed();
+    void remind();
+  }
+
+  // The one automatic menu of a pane: only within three seconds of the first
+  // frame, before any input, and on a tab that already showed a confirmed answer.
+  async function remind() {
+    if (!menuPossible) return;
+    const quiet = () => !touched() && !status().fault && !panel && !disposed && monotonic() <= menuUntil;
+    if (!quiet()) menuPossible = false;
+    const suitable = () => quiet() && status().ready && refusal() === null;
+    const claim = (record) => suitable() ? claimUpdateReminder(record, { running, at: now() }) : {};
+    if (!shared.record || !claim(shared.record).next) return;
+    menuPossible = false;
+    const { status: claimed } = await transact(claim, suitable);
+    // The claim stays spent when a key arrived meanwhile. That key was for the
+    // tab, so the menu leaves it there and the footer tells the rest.
+    if (claimed === "saved" && suitable()) show({ automatic: true });
+  }
+
+  function show({ automatic: unasked = false } = {}) {
+    panel = { automatic: unasked, offers: null, choice: null, page: 0, notice: null, busy: false, saving: false, waiting: false,
+      unsaved: null, answered: null, copied: null, controller: new AbortController() };
+    held = null;
+    installation = null;
+    changed();
   }
 
   function close() {
     if (!panel) return;
     panel.controller.abort();
-    clearTimer(panel.timer);
-    clearTimer(retryTimer);
-    retryTimer = null;
-    cancelLookup();
+    timers.clear("copied");
+    timers.clear("retry");
+    if (lookup?.asked) cancelLookup();
     panel = null;
     drawn = null;
     painted = null;
@@ -18699,6 +19078,51 @@ function createUpdateController({ target, onChange = () => {}, running = version
     panel.notice = notice;
     panel.page = 0;
     changed();
+  }
+
+  function content() {
+    const refused = refusal();
+    const found = release();
+    const asking = lookup !== null && (lookup.asked || found === null);
+    const following = !asking && elsewhere() !== null && (panel.waiting || found === null);
+    const state = refused ? "refused" : !comparable ? "unknown-build" : panel.copied ? "copied"
+      : asking ? "checking" : following ? "following" : found ? newer(found) ? "newer" : "current" : "failed";
+    if (state === "newer") installation ??= detect();
+    const attempt = shared.record?.attempt;
+    const today = attempt && sameLocalDay(attempt.start, now()) ? attempt.state : null;
+    const reason = failure && (!attempt || [attempt.uuid, null].includes(failure.uuid)) ? failure.reason
+      : today === "failed" ? "npm gave no usable answer."
+        : found || shared.fault ? null
+          : today === "pending" ? "The last check did not finish." : "Nothing was checked today.";
+    return updatePanelContent({ state, running, latest: found?.version ?? null, checkedAt: found?.checkedAt ?? null,
+      reason: refused ?? reason, fault: shared.fault, path: files?.path, notice: panel.notice,
+      installation: panel.copied ?? installation,
+      reminders: policy === "prompt" && found?.saved === true, unsaved: panel.unsaved, automatic: panel.automatic,
+      retryAt: gapLeft() > 0 ? now() + gapLeft() : null });
+  }
+
+  // Saves the answer to the reminder for the version that was on the screen.
+  // Returns true when it is saved.
+  async function answer(action, shown) {
+    const owner = panel;
+    owner.saving = true;
+    owner.notice = null;
+    const outcome = await transact((record) => answerUpdateReminder(record, { action, version: shown, at: now() }),
+      () => panel === owner && refusal() === null);
+    if (panel !== owner) return false;
+    owner.saving = false;
+    const saved = outcome.status === "saved";
+    owner.unsaved = saved || outcome.changed ? null : action;
+    if (saved) owner.answered = shown;
+    else if (outcome.changed) {
+      reconsider();
+      changed();
+    }
+    else {
+      owner.choice = action;
+      say(null);
+    }
+    return saved;
   }
 
   // Runs one helper at a time for the open panel. A panel that closed meanwhile
@@ -18716,16 +19140,27 @@ function createUpdateController({ target, onChange = () => {}, running = version
     if (panel !== owner) return;
     owner.busy = false;
     if (!notice) done();
-    say(notice);
+    // A change of release can have replaced the progress text meanwhile.
+    say(notice ?? (owner.copied || owner.notice?.text === doing ? null : owner.notice));
   }
 
-  function copy() {
+  // Copying the command also answers the reminder: come back to it tomorrow.
+  // That is saved first, and a clipboard that fails does not undo it.
+  async function copy({ answers }) {
+    const shown = painted.latest;
+    // After a failed save the record is known to be out of reach.
+    if (files && !shared.fault && !panel.unsaved) load();
     const found = detect();
     if (found.command !== installation.command) {
       installation = found;
       say({ text: "The installation changed. Read this again, then choose." });
       return;
     }
+    if (release()?.version !== shown) {
+      changed();
+      return;
+    }
+    if (answers && panel.answered !== shown && !await answer("copy", shown)) return;
     void runFor("Copying the command", (signal) => {
       const helper = clipboardCommand({ platform, env });
       if (!helper) throw new Error("no clipboard");
@@ -18734,7 +19169,7 @@ function createUpdateController({ target, onChange = () => {}, running = version
       done: () => {
         // Kept apart, because a check can replace the installation meanwhile.
         panel.copied = { command: found.command };
-        panel.timer = setTimer(close, UPDATE_COPIED_MS);
+        arm("copied", UPDATE_COPIED_MS, close);
       } });
   }
 
@@ -18746,29 +19181,47 @@ function createUpdateController({ target, onChange = () => {}, running = version
 
   // An action needs to be enabled now and to be on the screen: a key that was
   // pressed before the frame arrived must not run what the user has not seen.
+  const offered = (id, current = content()) => Boolean(painted?.actions.includes(id) && current.actions.includes(id));
+
+  function respond(id) {
+    void answer(id, painted.latest).then((saved) => { if (saved) close(); });
+  }
+
   function act(id) {
     const current = content();
-    if (!painted.actions.includes(id) || !current.actions.includes(id) ||
-        painted.latest !== current.latest || painted.command !== current.command) return;
-    if (id === "retry") {
+    if (!offered(id, current)) return;
+    if (id === "later" || id === "skip") respond(id);
+    else if (painted.latest !== current.latest || painted.command !== current.command) return;
+    else if (id === "retry") {
       panel.notice = null;
-      check();
+      if (files && !shared.fault) load();
+      void check({ asked: true });
       changed();
     } else if (panel.busy) return;
-    else if (id === "copy") copy();
+    else if (id === "copy" || id === "copy-only") void copy({ answers: id === "copy" && offered("later", current) });
     else browse(UPDATE_ACTIONS[id]);
+  }
+
+  // Esc on an unanswered reminder means tomorrow. Everywhere else, and after an
+  // answer or a failed save, it only closes.
+  function leave() {
+    if (offered("later") && !panel.unsaved && panel.answered !== painted.latest) respond("later");
+    else close();
   }
 
   return {
     isOpen: () => panel !== null,
+    // The newer version that the footer tells of, or null.
+    notice() {
+      const found = release();
+      return newer(found) && !refusal() ? found.version : null;
+    },
     open() {
       if (panel || disposed) return;
-      panel = { choice: null, page: 0, notice: null, busy: false, copied: null, timer: null,
-        controller: new AbortController() };
-      held = null;
-      installation = null;
-      check();
-      changed();
+      menuPossible = false;
+      if (files && comparable && !refusal()) load();
+      show();
+      if (!release() && !shared.fault) void check({ asked: true });
     },
     close,
     // Returns true when the key belongs to the panel. The caller keeps q and
@@ -18787,8 +19240,9 @@ function createUpdateController({ target, onChange = () => {}, running = version
         return true;
       }
       held = { token, until: monotonic() + UPDATE_KEY_HOLD_MS };
+      if (panel.saving) return true;
       if (key.escape) {
-        close();
+        leave();
         return true;
       }
       if (!painted || panel.copied) return true;
@@ -18813,14 +19267,22 @@ function createUpdateController({ target, onChange = () => {}, running = version
       }
       return true;
     },
-    // Called when what target() reports may have changed. Repository setup has
-    // its own prompt and keys, so the panel gives way to it.
+    // Called once after the first frame, which opens the time for the automatic
+    // menu, and then when what target() or status() reports may have changed.
+    // Repository setup has its own prompt and keys, so the panel gives way to it.
     sync() {
+      if (disposed) return;
+      menuUntil ??= monotonic() + UPDATE_MENU_MS;
       if (target().setupProblem) close();
-      else if (lookup && refusal()) {
-        cancelLookup();
-        changed();
-      }
+      if (refusal()) {
+        timers.clear("wake");
+        timers.clear("follow");
+        if (lookup) {
+          cancelLookup();
+          changed();
+        }
+      } else if (!armed("wake")) automatic();
+      void remind();
     },
     view(size) {
       if (!panel) return null;
@@ -18836,6 +19298,8 @@ function createUpdateController({ target, onChange = () => {}, running = version
     dispose() {
       disposed = true;
       close();
+      cancelLookup();
+      timers.clearAll();
     },
   };
 }
@@ -19603,16 +20067,30 @@ function statusBarLayout({
   stale = null,
   nowMs = Date.now(),
   version: currentVersion = "",
+  update = false,
 } = {}) {
-  const width = Number.isSafeInteger(cols) ? Math.max(0, cols) : 0;
+  const full = Number.isSafeInteger(cols) ? Math.max(0, cols) : 0;
   const hints = Array.isArray(availableHints) ? availableHints : [];
   const mandatory = hints.filter(isMandatoryHint);
   const optional = hints.filter((hint) => !isMandatoryHint(hint));
-  const stateWidth = width >= 70 && typeof detail?.cause === "string"
-    ? Math.min(width, 32)
-    : width >= WIDE_STATE_MIN_COLS
-      ? Math.min(width, WIDE_STATE_WIDTH)
-    : Math.min(width, REFRESH_STATUS_WIDTH);
+  const stateWidth = full >= 70 && typeof detail?.cause === "string"
+    ? Math.min(full, 32)
+    : full >= WIDE_STATE_MIN_COLS
+      ? Math.min(full, WIDE_STATE_WIDTH)
+    : Math.min(full, REFRESH_STATUS_WIDTH);
+  const versionText = String(currentVersion ?? "");
+  // The update notice takes the place of the version. It gives way to the status
+  // and to every essential key: with their labels for its long form, bare for
+  // the short ones. What it takes is no longer there for the hints below.
+  const before = (text) => mandatory.reduce((total, hint) => total + [...text(hint)].length + 1, stateWidth);
+  const bare = before(({ keys }) => keys);
+  const labelled = before(({ label, keys }) => `${label}: ${keys}`);
+  const notice = !update ? null : [
+    { text: "U Update available", version: `v${versionText}`, before: labelled },
+    ...["U Update available", "U Update", "U new"].map((text) => ({ text, version: null, before: bare })),
+  ].map((variant) => ({ ...variant, size: [variant.text, variant.version].filter(Boolean).join(" ").length }))
+    .find(({ before, size }) => before + size <= full) ?? null;
+  const width = notice ? full - 1 - notice.size : full;
   let used = stateWidth;
   const selectedHints = [];
   const separatorWidth = () => selectedHints.length > 0 ? 1 : 0;
@@ -19659,8 +20137,7 @@ function statusBarLayout({
     if (!addHint(hint, true)) addHint(hint, false);
   }
 
-  const versionText = String(currentVersion ?? "");
-  const showVersion = versionText.length > 0 && used + 1 + versionText.length <= width;
+  const showVersion = !notice && versionText.length > 0 && used + 1 + versionText.length <= width;
   return {
     stateWidth,
     hints: selectedHints,
@@ -19669,6 +20146,7 @@ function statusBarLayout({
     detail: selectedDetail,
     stale: selectedStale,
     version: showVersion ? versionText : null,
+    ...(notice ? { notice: { text: notice.text, version: notice.version } } : {}),
     interactive: Boolean(interactive),
   };
 }
@@ -19796,6 +20274,7 @@ function StatusBar({
   canMove = false,
   canOpen = false,
   canResize = false,
+  update = false,
 }) {
   // Width mode owns the whole bar, so coordination detail is deliberately not
   // shown here. This state is transient and explicitly entered; the active-tab
@@ -19830,6 +20309,7 @@ function StatusBar({
     stale,
     nowMs,
     version,
+    update,
   });
   const profile = ICON_PROFILE === "ascii" ? "ascii" : "unicode";
   const glyphs = REFRESH_STATUS_GLYPHS[profile];
@@ -19872,8 +20352,11 @@ function StatusBar({
     ),
     ...layout.mandatoryHints.flatMap((hint, index) => renderHint(hint, index, "mandatory")),
     ...layout.optionalHints.flatMap((hint, index) => renderHint(hint, index, "optional")),
-    layout.version && e(Box, { flexGrow: 1 }),
+    (layout.version || layout.notice) && e(Box, { flexGrow: 1 }),
     layout.version && e(Text, { key: "version", dimColor: true, wrap: "truncate-end" }, layout.version),
+    layout.notice && e(Text, { key: "update", color: OK }, layout.notice.text),
+    layout.notice?.version && e(Box, { key: "update-version", marginLeft: 1, flexShrink: 0 },
+      e(Text, { dimColor: true }, layout.notice.version)),
   );
 }
 
@@ -20947,6 +21430,12 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const [errors, setErrors] = useState({ actions: null, issues: null, prs: null, security: null });
   const [failureContext, setFailureContext] = useState(null);
   const [loading, setLoading] = useState({ actions: false, issues: false, prs: false, security: false });
+  // Tabs whose current rows, also none, are an accepted answer of this session.
+  // Cached rows and an empty error map prove nothing.
+  const [confirmedTabs, setConfirmedTabs] = useState({});
+  const confirmTab = (key, confirmed = true) => setConfirmedTabs((current) =>
+    (current[key] === true) === confirmed ? current : { ...current, [key]: confirmed });
+  const collectorLostRef = useRef(false);
   const [waiting, setWaiting] = useState({ actions: true, issues: true, prs: true, security: true });
   const [governorDecisions, setGovernorDecisions] = useState(probingGovernorDecisions);
   const [acquisitionFailures, setAcquisitionFailures] = useState({});
@@ -21330,13 +21819,17 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   // The Updates panel covers the active tab and owns every key except quit. The
   // tab underneath keeps its cursor, scroll position and polling.
   const [, setUpdateVersion] = useState(0);
+  const updateStatusRef = useRef({ ready: false, fault: false });
   const [updates] = useState(() => createUpdateController({
     target: () => ({ interactive, host: effectiveRuntimeHost(), repository: effectiveRuntimeRepository(),
       setupProblem: Boolean(remoteSetupRef.current) }),
+    // The login is looked up again, because it can change after the last render.
+    status: () => runtime.connect === null && !runtimeIdentityCoordinator?.current()
+      ? { ...updateStatusRef.current, ready: false } : updateStatusRef.current,
+    touched: () => terminalReports.touched === true,
+    store: createUpdateStore(),
     onChange: () => setUpdateVersion((current) => current + 1),
   }));
-  useEffect(() => () => updates.dispose(), [updates]);
-  useEffect(() => { updates.sync(); }, [updates, remoteSetup, selectedTarget.host, selectedTarget.repository]);
   const updateView = updates.view({ width: cols - 5, height: panelRows });
   useEffect(() => {
     terminalReports.on("paint", updates.paint);
@@ -21691,6 +22184,20 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   // so that a key pressed before the next render already sees the change.
   const inOrdinaryTab = () => !(showHelpRef.current || notificationsOpenRef.current || resizeRef.current.active ||
     remoteSetupRef.current || featureRef.current);
+
+  // The one automatic menu waits for a tab that works: an answer of this session
+  // is on the screen, and there is no fault, also not one whose text is still
+  // held back. A fault ends the wait for good. A pane that did not look up its
+  // login yet reports that in the same way, but it is part of an ordinary start.
+  const updateStarting = noticeReason === "identity-unavailable" && confirmedTabs[tab.key] !== true;
+  const updateFault = Boolean(remoteSetup || tabError || collectorLostRef.current ||
+    (!updateStarting && (activeFailure || activeRecovery || activeGovernorDecision?.mode === "paused")));
+  const updateReady = confirmedTabs[tab.key] === true && !loading[tab.key] && !statusDisconnected &&
+    inOrdinaryTab() && cols - 5 >= UPDATE_MIN_WIDTH && panelRows >= UPDATE_MIN_HEIGHT;
+  updateStatusRef.current = { ready: updateReady, fault: updateFault };
+  useEffect(() => () => updates.dispose(), [updates]);
+  useEffect(() => { updates.sync(); },
+    [updates, updateReady, updateFault, remoteSetup, selectedTarget.host, selectedTarget.repository]);
 
   // Pasted text never acts as keys in an ordinary tab or the Updates panel.
   // The Focus and line-range editors keep Ink's plain delivery and validate it.
@@ -22459,6 +22966,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
             pauseCoordination(key, publication.reason, null, true);
             return;
           }
+          confirmTab(key);
           if (completedAt >= keyDue[key]) delete keyDue[key];
           if (key === "issues" || key === "prs") listTotalsRef.current[key] = result.totalCount ?? null;
           unchangedPolls[key] = publicationView.unchangedCount;
@@ -22741,6 +23249,8 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         requestedTabs.delete(key);
         if (runtime.background === "on-demand" && key !== "actions") pollDueAt[key] = Infinity;
       }
+      // A stale snapshot can be a fallback while another pane asks GitHub.
+      if (runtime.connect === null && !snapshot.hold && snapshot.nextDueAt > Date.now()) confirmTab(key);
       if (runtime.connect === null && Number.isFinite(snapshot.nextDueAt)) {
         sharedSnapshotDueAt = { ...sharedSnapshotDueAt, [key]: snapshot.nextDueAt };
         if (pollDeadlinesOpen && key === TABS[activeIndexRef.current].key &&
@@ -22849,7 +23359,11 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         onReady(ready) {
           if (cancelled) return;
           collectorReady = ready;
-          if (!ready) receivedSnapshots.clear();
+          if (!ready) {
+            receivedSnapshots.clear();
+            setConfirmedTabs({});
+            collectorLostRef.current = true;
+          }
           setGovernorDecisions(Object.fromEntries(TAB_KEYS.map((key) => [key,
             collectorDisplayDecision({ connected: ready, hasSnapshot: receivedSnapshots.has(key) })])));
         },
@@ -22876,6 +23390,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
               const sourceAdvanced = collectorSourceAdvanced(
                 collectorSourceSuccessRef.current[key], snapshot.lastSuccessAt);
               adoptAcquisitionSnapshot(key, snapshot, receipt);
+              confirmTab(key, collectorReady && !snapshot.hold);
               if (Number.isFinite(snapshot.lastSuccessAt) &&
                   (!Number.isFinite(collectorSourceSuccessRef.current[key]) ||
                     snapshot.lastSuccessAt > collectorSourceSuccessRef.current[key])) {
@@ -22893,6 +23408,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
             },
             onHold: (hold) => {
               if (hold === "app-auth") recordRuntimeRecovery(key, "app-auth", { origin: "source" });
+              if (hold) confirmTab(key, false);
               setGovernorDecisions((current) => ({ ...current, [key]:
                 collectorDisplayDecision({ connected: collectorReady,
                   hasSnapshot: receivedSnapshots.has(key), hold }) }));
@@ -23282,6 +23798,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         pageStateRef.current = {};
         setData(Object.fromEntries(TAB_KEYS.map((key) => [key, null])));
         setMeta({});
+        setConfirmedTabs({});
         setSecurityNotes([]);
         setSecurityBlind(false);
         retainedAccessKey = null;
@@ -23371,6 +23888,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         // in time -- so a session that has rows on disk can start with none.
         // Now that the partition is proven, take them. Guarded on having
         // published nothing yet, so this can never overwrite live rows.
+        if (nextTarget !== dashboardCacheTargetRef.current) setConfirmedTabs({});
         if (nextTarget !== dashboardCacheTargetRef.current && retainedAccessKey === null &&
             Object.values(dataRef.current).every((rows) => rows === null)) {
           const warm = pick(dashboardCacheRef.current, nextTarget, null);
@@ -24835,6 +25353,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
       // Keeps the setup kind, not just whether there is one.
       remoteSetup: notificationsOpen ? false : remoteSetup,
       feature: updateView ?? (notificationsOpen ? null : attentionView ?? ciView ?? focus),
+      update: updateView === null && inOrdinaryTab() && updates.notice() !== null,
       widthMode: resizeRef.current.active,
       widthColumn: selectedWidthColumn,
       widthSaveError,
@@ -25092,7 +25611,8 @@ if (IS_MAIN && !runtime.headlessMode) {
   app = render(e(App, { onCreateRemote: createRemote, terminalReports }), {
     incrementalRendering: true,
     onRender: () => terminalReports.emit("paint"),
-    stdin: observeTerminalReports(process.stdin, (report) => terminalReports.emit("report", report)),
+    stdin: observeTerminalReports(process.stdin, (report) => terminalReports.emit("report", report), undefined,
+      () => { terminalReports.touched = true; }),
   });
   // Ink's q/Esc/Ctrl+C exit unmounts directly rather than calling unmountApp.
   // Only close the identity coordinator after that actual application exit,
@@ -25159,7 +25679,8 @@ export {
   TERMINAL_FOCUS_THROTTLE_MS,
   terminalFocusRevalidation,
   parsePublishedVersion, comparePublishedVersions, updatePolicy, updateRefusal, fetchPublishedVersion,
-  detectInstallation, runDesktopHelper, clipboardCommand, updatePanelContent, updatePanelLayout, updatePanelHints,
+  emptyUpdateState, createUpdateStore, nextLocalMidnight, updateCheckDue, claimUpdateCheck,
+  finishUpdateCheck, claimUpdateReminder, answerUpdateReminder, detectInstallation, runDesktopHelper, clipboardCommand, updatePanelContent, updatePanelLayout, updatePanelHints,
   createUpdateController,
   focusDisclosureLines, focusSemanticRows, focusSemanticCoverage,
   JEV_MODEL, JEV_QUESTION_VERSION, withoutJevCredential, classifyJevProbability, validateJevResponse, buildFocusJevRequest, createJevSession,

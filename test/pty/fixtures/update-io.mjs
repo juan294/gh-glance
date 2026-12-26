@@ -7,6 +7,7 @@
 // checks. No network request is ever forwarded. Every call is recorded, including the
 // ones that are refused.
 import childProcess from "node:child_process";
+import crypto from "node:crypto";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 
@@ -16,7 +17,7 @@ const HELPERS = new Set(["pbcopy", "wl-copy", "xclip", "open", "xdg-open"]);
 
 const configPath = process.env.GH_GLANCE_TEST_UPDATE_IO;
 if (!configPath) throw new Error("GH_GLANCE_TEST_UPDATE_IO must name the update fixture");
-const { log, policy, replies = [], helper = {}, githubStatus, crash } = JSON.parse(readFileSync(configPath, "utf8"));
+const { log, policy, replies = [], helper = {}, githubStatus, crash, ids = [] } = JSON.parse(readFileSync(configPath, "utf8"));
 if (!log) throw new Error("the update fixture needs a log path");
 const record = (event) => appendFileSync(log, `${JSON.stringify({ at: Date.now(), pid: process.pid, ...event })}\n`);
 
@@ -50,7 +51,7 @@ globalThis.fetch = async (url, init = {}) => {
     throw new TypeError("the update fixture refuses this address");
   }
   const { signal } = init;
-  record({ type: "registry-request" });
+  record({ type: "registry-request", written: process.stdout.bytesWritten });
   signal?.addEventListener("abort", () => record({ type: "registry-abort" }), { once: true });
   const reply = replies[Math.min(registryCalls, replies.length - 1)] ?? { error: "no reply configured" };
   registryCalls += 1;
@@ -83,6 +84,9 @@ childProcess.spawn = function (command, args, options, ...rest) {
     'trap "" PIPE; /usr/bin/env > "$1.env"; /bin/cat > "$1.stdin"; /bin/sleep "$2"; echo done > "$1.done"; exit "$3"',
     "sh", files, String(outcome.seconds ?? 0), String(outcome.exit ?? 0)], options, ...rest);
 };
+// The first IDs of the pane decide when it may ask GitHub for the first time.
+const { randomUUID } = crypto;
+crypto.randomUUID = (...args) => ids.shift() ?? randomUUID(...args);
 syncBuiltinESMExports();
 
 // Only now may checks run. A null policy leaves the setting unset, which is the

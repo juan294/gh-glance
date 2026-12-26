@@ -4,20 +4,24 @@
 
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
-  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync,
-  writeFileSync,
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
-  clipboardCommand, comparePublishedVersions, createTerminalReportScanner, createUpdateController, detectInstallation,
-  fetchPublishedVersion, observeTerminalReports, parsePublishedVersion, runDesktopHelper, updatePanelContent,
-  updatePanelHints, updatePanelLayout, updatePolicy, updateRefusal,
+  answerUpdateReminder, claimUpdateCheck, claimUpdateReminder, clipboardCommand, comparePublishedVersions,
+  createTerminalReportScanner,
+  createUpdateController, createUpdateStore, detectInstallation, emptyUpdateState, fetchPublishedVersion,
+  finishUpdateCheck, nextLocalMidnight, observeTerminalReports, parsePublishedVersion, runDesktopHelper, updateCheckDue,
+  updatePanelContent, updatePanelHints, updatePanelLayout, updatePolicy, updateRefusal,
 } from "../index.mjs";
 
 const run = promisify(execFile);
@@ -871,6 +875,1142 @@ test("closing or disposing stops a helper and leaves no timer", async () => {
   updates.open();
   assert.equal(updates.isOpen(), false);
   assert.equal(seen.requests.length, 0);
+});
+
+// ---------- The shared record ----------
+
+const NOON = new Date(2026, 11, 26, 12, 0, 0).getTime();
+const DAY = 24 * 60 * 60_000;
+const stateFile = (root) => join(root, "gh-glance/updates/state.json");
+
+// A configuration directory with a gh-glance folder, and a store on it.
+function sharedRecord(t, options = {}) {
+  const root = temporary(t);
+  mkdirSync(join(root, "gh-glance"), { mode: 0o700 });
+  const path = stateFile(root);
+  return { root, path, store: createUpdateStore({ path, ...options }),
+    seed(change = {}, mode = 0o600) {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      const text = typeof change === "string" ? change : `${JSON.stringify({ ...emptyUpdateState(), ...change })}\n`;
+      writeFileSync(path, text, { mode });
+      chmodSync(path, mode);
+      return text;
+    },
+    saved: () => JSON.parse(readFileSync(path, "utf8")) };
+}
+const found = (version, checkedAt = NOON) => ({ latest: { version, checkedAt },
+  attempt: { uuid: randomUUID(), start: checkedAt, state: "ok" } });
+
+test("a missing record is empty, and only a change creates private files", (t) => {
+  const { root, path, store } = sharedRecord(t);
+  assert.deepEqual(store.read(), { fault: null, record: emptyUpdateState() });
+  assert.equal(existsSync(dirname(path)), false, "reading creates nothing");
+  assert.equal(store.update(() => ({ due: false })).status, "unchanged");
+  assert.equal(existsSync(path), false);
+  const next = { ...emptyUpdateState(), skippedVersion: "0.24.0" };
+  assert.equal(store.update(() => ({ next })).status, "saved");
+  assert.deepEqual(store.read(), { fault: null, record: next });
+  assert.equal(statSync(dirname(path)).mode & 0o777, 0o700);
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  assert.deepEqual(readdirSync(dirname(path)), ["state.json"], "no lock or temporary file stays");
+  assert.deepEqual(readdirSync(join(root, "gh-glance")), ["updates"]);
+  const missing = createUpdateStore({ path: stateFile(join(root, "new")) });
+  assert.equal(missing.update(() => ({ next })).status, "saved", "a new user has no gh-glance folder yet");
+});
+
+test("a record that cannot be trusted is reported and left as it was", (t) => {
+  const good = { ...emptyUpdateState(), ...found("0.24.0") };
+  const cases = {
+    "not JSON": ["{", "damaged"],
+    "empty file": ["", "damaged"],
+    "an extra field": [{ command: "rm" }, "damaged"],
+    "a version with a suffix": [{ skippedVersion: "0.24.0-rc.1" }, "damaged"],
+    "a negative time": [{ prompted: -1 }, "damaged"],
+    "a time outside the calendar": [{ remindAfter: 8.64e15 + 1 }, "damaged"],
+    "an unknown attempt state": [{ attempt: { ...good.attempt, state: "maybe" } }, "damaged"],
+    "an attempt without an id": [{ attempt: { start: 1, state: "ok" } }, "damaged"],
+    "an older schema": [{ version: 0 }, "damaged"],
+    "more than 4 KiB": [`${JSON.stringify(good)}${" ".repeat(4096)}`, "damaged"],
+    "a later schema": [{ version: 2, extra: true }, "newer"],
+  };
+  for (const [name, [content, fault]] of Object.entries(cases)) {
+    const { path, store, seed } = sharedRecord(t);
+    const bytes = seed(content);
+    assert.deepEqual(store.read(), { fault, record: null }, name);
+    assert.deepEqual(store.update(() => assert.fail("must not decide")), { ok: true, status: "fault", fault }, name);
+    assert.equal(readFileSync(path, "utf8"), bytes, name);
+    assert.deepEqual(readdirSync(dirname(path)), ["state.json"], name);
+  }
+});
+
+test("links, foreign permissions and special files are refused, not repaired", async (t) => {
+  const refused = (box, name) => {
+    assert.equal(box.store.read().fault, "unsafe", name);
+    assert.equal(box.store.update(() => assert.fail("must not decide")).fault, "unsafe", name);
+  };
+  const mode = (path) => statSync(path).mode & 0o777;
+  const linked = sharedRecord(t);
+  mkdirSync(dirname(linked.path), { mode: 0o700 });
+  writeFileSync(join(linked.root, "elsewhere"), "{}", { mode: 0o600 });
+  symlinkSync(join(linked.root, "elsewhere"), linked.path);
+  refused(linked, "a linked record");
+  assert.equal(readFileSync(join(linked.root, "elsewhere"), "utf8"), "{}");
+
+  const folder = sharedRecord(t);
+  mkdirSync(join(folder.root, "other"), { mode: 0o700 });
+  symlinkSync(join(folder.root, "other"), dirname(folder.path));
+  refused(folder, "a linked folder");
+  assert.deepEqual(readdirSync(join(folder.root, "other")), []);
+
+  const open = sharedRecord(t);
+  open.seed({});
+  chmodSync(dirname(open.path), 0o755);
+  refused(open, "a folder others can read");
+  assert.equal(mode(dirname(open.path)), 0o755);
+
+  const shared = sharedRecord(t);
+  chmodSync(join(shared.root, "gh-glance"), 0o770);
+  refused(shared, "a configuration folder others can write");
+  assert.equal(mode(join(shared.root, "gh-glance")), 0o770);
+
+  const readable = sharedRecord(t);
+  readable.seed({}, 0o644);
+  refused(readable, "a record others can read");
+  assert.equal(mode(readable.path), 0o644);
+
+  const pipe = sharedRecord(t);
+  mkdirSync(dirname(pipe.path), { mode: 0o700 });
+  await run("mkfifo", ["-m", "600", pipe.path]);
+  refused(pipe, "a named pipe");
+});
+
+test("a lock name that is not a small private file stops the change before the lock reads it", (t) => {
+  for (const suffix of [".lock", ".lock.recovery-1", ".lock.quarantine-1"]) {
+    const { root, path, store, seed } = sharedRecord(t);
+    const bytes = seed({ skippedVersion: "0.24.0" });
+    writeFileSync(join(root, "victim"), "keep", { mode: 0o644 });
+    symlinkSync(join(root, "victim"), `${path}${suffix}`);
+    assert.equal(store.update(() => assert.fail("must not decide")).fault, "unsafe", suffix);
+    assert.equal(readFileSync(join(root, "victim"), "utf8"), "keep");
+    assert.equal(statSync(join(root, "victim")).mode & 0o777, 0o644);
+    assert.equal(readFileSync(path, "utf8"), bytes);
+  }
+});
+
+test("a live lock is reported as busy, and the lock of a dead process is recovered", async (t) => {
+  const { path, store, seed, saved } = sharedRecord(t);
+  seed({});
+  const lock = (pid) => writeFileSync(`${path}.lock`, JSON.stringify({ pid, nonce: randomUUID() }), { mode: 0o600 });
+  const next = { ...emptyUpdateState(), skippedVersion: "0.24.0" };
+  lock(process.pid);
+  assert.deepEqual(store.update(() => assert.fail("must not decide")), { status: "busy" });
+  assert.equal(saved().skippedVersion, null);
+  const child = spawn(process.execPath, ["--version"], { stdio: "ignore" });
+  await new Promise((resolve) => { child.once("exit", resolve); });
+  lock(child.pid);
+  assert.equal(store.update(() => ({ next })).status, "saved");
+  assert.equal(saved().skippedVersion, "0.24.0");
+  assert.deepEqual(readdirSync(dirname(path)), ["state.json"]);
+});
+
+test("a temporary name that is taken or replaced keeps the other file and the record", (t) => {
+  const uuid = randomUUID();
+  const next = { ...emptyUpdateState(), skippedVersion: "0.24.0" };
+  const taken = sharedRecord(t, { uuid: () => uuid });
+  const bytes = taken.seed({});
+  writeFileSync(`${taken.path}.${uuid}.tmp`, "foreign", { mode: 0o600 });
+  assert.equal(taken.store.update(() => ({ next })).fault, "unwritable");
+  assert.equal(readFileSync(`${taken.path}.${uuid}.tmp`, "utf8"), "foreign");
+  assert.equal(readFileSync(taken.path, "utf8"), bytes);
+
+  const replaced = sharedRecord(t, { observe(temporary) {
+    renameSync(temporary, `${temporary}.moved`);
+    writeFileSync(temporary, "foreign", { mode: 0o600 });
+  } });
+  replaced.seed({});
+  assert.equal(replaced.store.update(() => ({ next })).fault, "unwritable");
+  const [name] = readdirSync(dirname(replaced.path)).filter((entry) => entry.endsWith(".tmp"));
+  assert.equal(readFileSync(join(dirname(replaced.path), name), "utf8"), "foreign");
+  assert.equal(replaced.saved().skippedVersion, null);
+
+  const failing = sharedRecord(t, { observe() { throw new Error("disk full"); } });
+  failing.seed({});
+  assert.equal(failing.store.update(() => ({ next })).fault, "unwritable");
+  assert.deepEqual(readdirSync(dirname(failing.path)), ["state.json"], "its own temporary file is removed");
+});
+
+test("a record or folder that is read-only stays as it is and says so", { skip: process.getuid?.() === 0 }, (t) => {
+  for (const [name, mode, writable] of [["folder", 0o500, 0o700], ["record", 0o400, 0o600]]) {
+    const { path, store, seed } = sharedRecord(t);
+    const bytes = seed({});
+    const target = name === "folder" ? dirname(path) : path;
+    chmodSync(target, mode);
+    try {
+      assert.equal(store.read().fault, null);
+      assert.equal(store.update((record) => ({ next: record })).fault, "unwritable", name);
+      assert.equal(readFileSync(path, "utf8"), bytes);
+      assert.equal(statSync(target).mode & 0o777, mode, "the permissions stay as they were");
+    } finally { chmodSync(target, writable); }
+  }
+});
+
+// ---------- Days and decisions on the record ----------
+
+test("a day is the user's local calendar day, also when it has 23 or 25 hours", (t) => {
+  const zone = process.env.TZ;
+  t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
+  process.env.TZ = "Europe/Madrid";
+  const at = (text) => new Date(text).getTime();
+  for (const [date, hours] of [["2027-03-28", 23], ["2026-10-25", 25], ["2026-12-26", 24]]) {
+    const start = at(`${date}T00:00:00`);
+    assert.equal(nextLocalMidnight(start) - start, hours * 3_600_000, date);
+    const late = nextLocalMidnight(start) - 1;
+    const record = { ...emptyUpdateState(), ...found("0.24.0", start) };
+    assert.equal(updateCheckDue(record, late), false, `${date} still has its check`);
+    assert.equal(updateCheckDue(record, late + 1), true, `${date} is over`);
+    const later = { ...record, remindAfter: nextLocalMidnight(start) };
+    assert.deepEqual(claimUpdateReminder(later, { running: "0.23.0", at: late }), {});
+  }
+});
+
+test("a check is due once a day, whatever happened to the last one", () => {
+  const due = (attempt, latest = null) => updateCheckDue({ ...emptyUpdateState(), latest,
+    attempt: attempt && { uuid: randomUUID(), ...attempt } }, NOON);
+  assert.equal(due(null), true);
+  for (const state of ["pending", "ok", "failed"]) {
+    assert.equal(due({ start: NOON - 3_600_000, state }), false, state);
+    assert.equal(due({ start: NOON - DAY, state }), true, `${state} yesterday`);
+    assert.equal(due({ start: NOON + 3_600_000, state }), false, `${state} later today, after the clock moved back`);
+    assert.equal(due({ start: NOON + DAY, state }), true, `${state} tomorrow`);
+  }
+  assert.equal(due({ start: NOON - DAY, state: "ok" }, { version: "0.24.0", checkedAt: NOON - 1 }), false);
+  assert.equal(due({ start: NOON - DAY, state: "ok" }, { version: "0.24.0", checkedAt: NOON + 1 }), true,
+    "a result from the future proves nothing");
+});
+
+test("a claim respects a live attempt and the shared minimum gap", () => {
+  const uuid = randomUUID();
+  const claim = (attempt, at, asked = true) => claimUpdateCheck({ ...emptyUpdateState(), skippedVersion: "0.24.0",
+    prompted: 5, attempt: attempt && { uuid: randomUUID(), ...attempt } }, { asked, uuid, at }).next ?? null;
+  assert.deepEqual(claim(null, NOON), { ...emptyUpdateState(), skippedVersion: "0.24.0", prompted: 5,
+    attempt: { uuid, start: NOON, state: "pending" } });
+  assert.equal(claim({ start: NOON - 9_999, state: "pending" }, NOON), null);
+  assert.equal(claim({ start: NOON - 59_999, state: "failed" }, NOON), null);
+  assert.ok(claim({ start: NOON - 60_000, state: "failed" }, NOON));
+  assert.equal(claim({ start: NOON - 60_000, state: "failed" }, NOON, false), null, "today's automatic slot is used");
+  assert.ok(claim({ start: NOON + 1, state: "pending" }, NOON), "a start in the future holds nothing back");
+  const midnight = nextLocalMidnight(NOON);
+  assert.equal(claim({ start: midnight - 1_000, state: "ok" }, midnight + 1_000, false), null, "the gap crosses midnight");
+  assert.ok(claim({ start: midnight - 1_000, state: "ok" }, midnight + 59_000, false));
+});
+
+test("only the attempt that is still live can publish, and nothing else changes", () => {
+  const uuid = randomUUID();
+  const record = { ...emptyUpdateState(), latest: { version: "0.23.0", checkedAt: 1 }, skippedVersion: "0.24.0",
+    attempt: { uuid, start: NOON, state: "pending" } };
+  const finish = (change, options) => finishUpdateCheck({ ...record, ...change },
+    { uuid, reply: { ok: true, version: "0.24.0" }, at: NOON + 9_999, ...options });
+  assert.deepEqual(finish().next, { ...record, latest: { version: "0.24.0", checkedAt: NOON + 9_999 },
+    attempt: { uuid, start: NOON, state: "ok" } });
+  assert.deepEqual(finish({}, { reply: { ok: false, reason: "x" } }).next,
+    { ...record, attempt: { uuid, start: NOON, state: "failed" } });
+  assert.deepEqual(finish({}, { at: NOON + 10_000 }), { superseded: true });
+  assert.deepEqual(finish({ attempt: { uuid: randomUUID(), start: NOON, state: "pending" } }), { superseded: true });
+  assert.deepEqual(finish({ attempt: null }), { superseded: true });
+});
+
+test("a reminder is due once a day for one unanswered newer release of today", () => {
+  const record = { ...emptyUpdateState(), ...found("0.24.0", NOON - 1) };
+  const claim = (change, running, at) => claimUpdateReminder({ ...record, ...change }, { running, at });
+  const due = (change = {}, running = "0.23.0", at = NOON) => claim(change, running, at).next !== undefined;
+  assert.deepEqual(claim({}, "0.23.0", NOON), { next: { ...record, prompted: NOON } });
+  assert.equal(due({}, "0.24.0"), false);
+  assert.equal(due({}, "0.25.0"), false);
+  assert.equal(due({ skippedVersion: "0.24.0" }), false);
+  assert.equal(due({ skippedVersion: "0.23.5" }), true, "only that exact version was skipped");
+  assert.equal(due({ remindAfter: nextLocalMidnight(NOON) }), false);
+  assert.equal(due({ remindAfter: nextLocalMidnight(NOON) + 1 }), true, "a deferral past tomorrow is not credible");
+  assert.equal(due({ prompted: NOON - 1 }), false);
+  assert.equal(due({ prompted: NOON + 60_000 }), false, "the clock moved back a little");
+  assert.equal(due({ prompted: NOON + DAY }), true);
+  assert.equal(due({ prompted: NOON - DAY }), true);
+  assert.equal(due({ attempt: { ...record.attempt, state: "failed" } }), false, "a failed refresh hides the menu");
+  assert.equal(due({}, "0.23.0", NOON + DAY), false, "yesterday's result is not enough");
+});
+
+test("the last answer for the shown release wins", () => {
+  const record = { ...emptyUpdateState(), ...found("0.24.0", NOON - 1) };
+  const answer = (from, action, version = "0.24.0", at = NOON) => answerUpdateReminder(from, { action, version, at });
+  const skipped = answer(record, "skip").next;
+  assert.deepEqual([skipped.skippedVersion, skipped.remindAfter], ["0.24.0", null]);
+  for (const action of ["later", "copy"]) {
+    const deferred = answer(skipped, action).next;
+    assert.deepEqual([deferred.skippedVersion, deferred.remindAfter], [null, nextLocalMidnight(NOON)]);
+    assert.deepEqual([answer(deferred, "skip").next.skippedVersion, answer(deferred, "skip").next.remindAfter], ["0.24.0", null]);
+  }
+  assert.deepEqual(answer(record, "skip", "0.23.9"), { changed: true });
+  assert.deepEqual(answer(record, "skip", "0.24.0", NOON + DAY), { changed: true });
+});
+
+// ---------- Several panes on one record ----------
+
+// Panes share a clock, a calendar and the real record. `reply` answers npm.
+function panes(t, { at = NOON, seed = null, reply = async () => "0.24.0" } = {}) {
+  const box = sharedRecord(t);
+  if (seed) box.seed(seed);
+  const clock = { at, timers: new Map(), id: 0 };
+  // Lets the clock pass one more millisecond after it was read `after` times.
+  const tick = { after: Infinity };
+  const now = () => { if (tick.after-- === 0) clock.at += 1; return clock.at; };
+  const requests = [];
+  const npm = { reply };
+  const pane = ({ policy = "prompt", ready = true, running = "0.23.0", installation = HOMEBREW, store = createUpdateStore({ path: box.path }),
+    runHelper = async () => {}, target = {}, start = true } = {}) => {
+    const state = { ready, fault: false, touched: false };
+    const place = { interactive: true, host: "github.com", repository: "acme/widget", setupProblem: false, ...target };
+    const helpers = [];
+    const updates = createUpdateController({
+      running, platform: "linux", env: { DISPLAY: ":0", GH_GLANCE_UPDATES: policy }, target: () => place, store,
+      status: () => state, touched: () => state.touched, detect: () => installation,
+      runHelper: (argv, options) => { helpers.push(options.input); return runHelper(argv, options); },
+      fetchImpl: async (_url, { signal }) => {
+        requests.push({ at: clock.at, signal, locked: existsSync(`${box.path}.lock`) });
+        return manifest(await npm.reply(requests.length));
+      },
+      monotonic: () => clock.at, now,
+      setTimer: (callback, delay) => { clock.timers.set(++clock.id, { callback, due: clock.at + delay }); return clock.id; },
+      clearTimer: (id) => clock.timers.delete(id),
+    });
+    const size = { width: 75, height: 18 };
+    const view = () => updates.view(size);
+    const paint = () => { view(); updates.paint(); };
+    const self = { updates, state, place, helpers, view, paint, notice: () => updates.notice(), open: () => updates.isOpen(),
+      text: () => plain(view()).join("\n"),
+      async press(...inputs) {
+        for (const input of inputs) {
+          paint();
+          const special = { enter: { return: true }, escape: { escape: true }, down: { downArrow: true }, up: { upArrow: true } }[input];
+          if (input === "U") updates.open();
+          else updates.handleKey(special ? "" : input, special ?? {});
+          await flush();
+        }
+        paint();
+      } };
+    if (start) updates.sync();
+    return self;
+  };
+  const advance = async (ms) => {
+    // In steps, so that a timer armed by another timer also fires in order.
+    const until = clock.at + ms;
+    for (;;) {
+      const next = Math.min(...[...clock.timers.values()].map(({ due }) => due));
+      if (next > until) break;
+      clock.at = Math.max(clock.at, next);
+      for (const [id, timer] of [...clock.timers]) if (timer.due <= clock.at) { clock.timers.delete(id); timer.callback(); }
+      await flush();
+    }
+    clock.at = until;
+    await flush();
+  };
+  return { ...box, clock, tick, requests, npm, pane, advance };
+}
+const gate = () => { const door = {}; door.wait = new Promise((resolve) => { door.open = resolve; }); return door; };
+
+test("two new panes share one request, one menu and one notice", async (t) => {
+  const door = gate();
+  const { pane, requests, advance, saved } = panes(t, { reply: () => door.wait });
+  const both = [pane(), pane()];
+  await flush();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].locked, false, "no lock is held during the request");
+  assert.deepEqual(both.map((one) => one.notice()), [null, null]);
+  door.open("0.24.0");
+  await flush();
+  await advance(250);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(both.map((one) => one.notice()), ["0.24.0", "0.24.0"]);
+  assert.equal(both.filter((one) => one.open()).length, 1);
+  assert.equal(saved().prompted !== null, true);
+  const shown = both.find((one) => one.open());
+  assert.match(shown.text(), /Update available[^]*> Copy command\n {2}Remind me tomorrow\n {2}Skip this version$/);
+  assert.match(shown.text(), /GH_GLANCE_UPDATES=notify/);
+  await shown.press("escape");
+  assert.equal(shown.open(), false);
+  assert.equal(shown.notice(), "0.24.0", "the footer keeps the notice");
+});
+
+test("no menu opens after a key, and an equal release shows nothing", async (t) => {
+  const busy = panes(t);
+  const typed = [busy.pane({ start: false }), busy.pane({ start: false })];
+  for (const one of typed) { one.state.touched = true; one.updates.sync(); }
+  await flush();
+  await busy.advance(3_000);
+  assert.deepEqual(typed.map((one) => [one.open(), one.notice()]), [[false, "0.24.0"], [false, "0.24.0"]]);
+  assert.equal(busy.saved().prompted, null, "nothing was claimed");
+  const equal = panes(t, { reply: async () => "0.23.0" });
+  const quiet = [equal.pane(), equal.pane()];
+  await flush();
+  await equal.advance(3_000);
+  assert.deepEqual(quiet.map((one) => [one.open(), one.notice()]), [[false, null], [false, null]]);
+  assert.equal(equal.requests.length, 1);
+});
+
+test("separate configuration roots do not hold each other back", async (t) => {
+  const [one, two] = [panes(t), panes(t)];
+  const shown = [one.pane(), two.pane()];
+  await flush();
+  assert.deepEqual([one.requests.length, two.requests.length], [1, 1]);
+  assert.deepEqual(shown.map((pane) => pane.open()), [true, true]);
+});
+
+test("the menu waits for a confirmed tab, but not longer than three seconds", async (t) => {
+  const late = panes(t);
+  const slow = late.pane({ ready: false });
+  await flush();
+  assert.equal(slow.open(), false);
+  await late.advance(2_999);
+  slow.state.ready = true;
+  slow.updates.sync();
+  await flush();
+  assert.equal(slow.open(), true);
+
+  const over = panes(t);
+  const missed = over.pane({ ready: false });
+  await over.advance(3_001);
+  missed.state.ready = true;
+  missed.updates.sync();
+  await flush();
+  await over.advance(60 * 60_000);
+  assert.equal(missed.open(), false);
+  assert.equal(over.saved().prompted, null);
+  assert.equal(missed.notice(), "0.24.0");
+});
+
+test("a fault or a key during startup ends the chance for good", async (t) => {
+  for (const disturb of [(one) => { one.state.fault = true; }, (one) => { one.state.touched = true; }]) {
+    const { pane, saved } = panes(t);
+    const one = pane({ ready: false });
+    await flush();
+    disturb(one);
+    one.updates.sync();
+    Object.assign(one.state, { ready: true, fault: false, touched: false });
+    one.updates.sync();
+    await flush();
+    assert.equal(one.open(), false);
+    assert.equal(saved().prompted, null);
+  }
+});
+
+test("a key that arrives while the menu is claimed stays with the tab, and the claim stays spent", async (t) => {
+  const box = panes(t);
+  const real = createUpdateStore({ path: box.path });
+  const one = box.pane({ store: { ...real, update(decide) {
+    const outcome = real.update(decide);
+    if (outcome.record?.prompted) one.state.touched = true;
+    return outcome;
+  } } });
+  await flush();
+  assert.equal(one.open(), false);
+  assert.notEqual(box.saved().prompted, null);
+  assert.equal(one.notice(), "0.24.0");
+  const next = box.pane();
+  await flush();
+  assert.equal(next.open(), false, "no other pane shows it today");
+});
+
+test("a failed check uses the day's slot, and r may ask again after a minute", async (t) => {
+  const box = panes(t, { reply: async () => { throw new TypeError("offline"); } });
+  const [one, two] = [box.pane(), box.pane()];
+  await flush();
+  await box.advance(2 * 60 * 60_000);
+  assert.equal(box.requests.length, 1);
+  assert.deepEqual([one.notice(), two.notice()], [null, null]);
+  await two.press("U");
+  assert.equal(box.requests.length, 2, "U asks when there is no result of today");
+  assert.match(two.text(), /Could not reach registry\.npmjs\.org\.\nr Retry after/);
+  await one.press("U");
+  assert.match(one.text(), /npm gave no usable answer\.\nr Retry after/);
+  box.npm.reply = async () => "0.24.0";
+  await box.advance(60_000);
+  await one.press("r");
+  assert.equal(box.requests.length, 3);
+  assert.match(one.text(), /^Update available/);
+  await two.press("escape", "U");
+  assert.equal(box.requests.length, 3, "a result of today is shown at once");
+  assert.match(two.text(), /^Update available/);
+});
+
+test("a new day brings one new check, at midnight or when the gap ends", async (t) => {
+  const midnight = nextLocalMidnight(NOON);
+  const box = panes(t);
+  const quiet = [box.pane({ policy: "notify" }), box.pane({ policy: "notify" })];
+  await flush();
+  box.npm.reply = async () => "0.24.1";
+  await box.advance(midnight - NOON + 250);
+  assert.equal(box.requests.length, 2);
+  assert.equal(box.requests[1].at, midnight);
+  await box.advance(1_000);
+  assert.deepEqual(quiet.map((one) => one.notice()), ["0.24.1", "0.24.1"]);
+  const near = panes(t, { at: midnight - 10_000 });
+  near.pane({ policy: "notify" });
+  await flush();
+  await near.advance(59_999);
+  assert.equal(near.requests.length, 1);
+  await near.advance(1);
+  assert.deepEqual(near.requests.map(({ at }) => at), [midnight - 10_000, midnight + 50_000]);
+});
+
+test("a pane learns about another pane's later result within an hour, without a menu", async (t) => {
+  const box = panes(t, { seed: found("0.23.0", NOON - 3_600_000) });
+  const [one, two] = [box.pane(), box.pane()];
+  await flush();
+  assert.equal(box.requests.length, 0);
+  await one.press("U", "r");
+  assert.equal(box.requests.length, 1);
+  assert.equal(two.notice(), null);
+  await box.advance(60 * 60_000);
+  assert.equal(two.notice(), "0.24.0");
+  assert.equal(two.open(), false);
+  assert.equal(box.requests.length, 1);
+});
+
+test("a pane that joins another check says so and reads its answer", async (t) => {
+  const door = gate();
+  const box = panes(t, { reply: () => door.wait });
+  box.pane();
+  await flush();
+  const other = box.pane();
+  await other.press("U");
+  assert.match(other.text(), /^Checking in another pane/);
+  await other.press("r");
+  door.open("0.24.0");
+  await flush();
+  assert.match(other.text(), /^Checking in another pane/);
+  await box.advance(250);
+  assert.match(other.text(), /^Update available/);
+  assert.equal(box.requests.length, 1);
+});
+
+test("Esc stops a lookup the panel started, and keeps one that was running already", async (t) => {
+  const box = panes(t, { reply: () => new Promise(() => {}) });
+  const one = box.pane();
+  await one.press("U");
+  assert.match(one.text(), /^Checking for updates/);
+  await one.press("escape");
+  assert.equal(box.requests[0].signal.aborted, false);
+  const manual = panes(t, { seed: { attempt: { uuid: randomUUID(), start: NOON - 60_000, state: "failed" } },
+    reply: () => new Promise(() => {}) });
+  const asked = manual.pane();
+  await asked.press("U");
+  assert.equal(manual.requests.length, 1);
+  await asked.press("escape");
+  assert.equal(manual.requests[0].signal.aborted, true);
+  assert.equal(manual.saved().attempt.state, "pending", "the slot stays used");
+});
+
+test("a writer that vanished holds others back for ten seconds, and a late one publishes nothing", async (t) => {
+  const door = gate();
+  const box = panes(t, { reply: () => door.wait });
+  const slow = box.pane({ policy: "notify" });
+  await flush();
+  // The machine slept: the request deadline never fired, but the claim expired.
+  box.clock.at += 61_000;
+  const other = box.pane({ policy: "notify" });
+  box.npm.reply = async () => "0.24.1";
+  await other.press("U");
+  assert.equal(box.requests.length, 2);
+  assert.equal(box.saved().latest.version, "0.24.1");
+  door.open("0.24.0");
+  await flush();
+  assert.equal(box.saved().latest.version, "0.24.1");
+  assert.equal(slow.notice(), "0.24.1");
+});
+
+// ---------- Reminder answers ----------
+
+const TOMORROW = nextLocalMidnight(NOON);
+const answers = ({ skippedVersion, remindAfter }) => [skippedVersion, remindAfter];
+
+test("each answer is saved, closes the menu and keeps the footer", async (t) => {
+  for (const [keys, expected] of [
+    [["escape"], [null, TOMORROW]],
+    [["down", "enter"], [null, TOMORROW]],
+    [["down", "down", "enter"], ["0.24.0", null]],
+    [["enter"], [null, TOMORROW]],
+  ]) {
+    const box = panes(t);
+    const one = box.pane();
+    await flush();
+    await one.press(...keys);
+    assert.deepEqual(answers(box.saved()), expected, keys.join());
+    if (keys.length === 1 && keys[0] === "enter") {
+      assert.deepEqual(one.helpers, ["brew upgrade gh-glance"]);
+      assert.match(one.text(), /^Command copied/);
+      await box.advance(1_500);
+    }
+    assert.equal(one.open(), false, keys.join());
+    assert.equal(one.notice(), "0.24.0");
+    const next = box.pane();
+    await flush();
+    assert.equal(next.open(), false);
+  }
+});
+
+test("a panel opened with U offers the same answers without the explanation, also after a skip", async (t) => {
+  const box = panes(t, { seed: { ...found("0.24.0"), skippedVersion: "0.24.0" } });
+  const one = box.pane();
+  await flush();
+  assert.equal(one.open(), false);
+  await one.press("U");
+  assert.match(one.text(), /> Copy command\n {2}Remind me tomorrow\n {2}Skip this version$/);
+  assert.doesNotMatch(one.text(), /GH_GLANCE_UPDATES/);
+  await one.press("escape");
+  assert.deepEqual(answers(box.saved()), [null, TOMORROW], "the last answer wins");
+});
+
+test("an unknown installer keeps the guide on I and still offers the answers", async (t) => {
+  const box = panes(t);
+  const one = box.pane({ installation: UNKNOWN });
+  await flush();
+  assert.match(one.text(), /I Installation guide[^]*> Remind me tomorrow\n {2}Skip this version$/);
+  await one.press("down", "enter");
+  assert.deepEqual(answers(box.saved()), ["0.24.0", null]);
+});
+
+test("Esc saves nothing where no reminder is offered", async (t) => {
+  const current = panes(t, { reply: async () => "0.23.0" });
+  const checking = panes(t, { reply: () => new Promise(() => {}) });
+  const failed = panes(t, { reply: async () => { throw new TypeError("offline"); } });
+  for (const box of [current, checking, failed]) {
+    const one = box.pane();
+    await flush();
+    await one.press("U");
+    const before = readFileSync(box.path, "utf8");
+    await one.press("escape");
+    assert.equal(one.open(), false);
+    assert.equal(readFileSync(box.path, "utf8"), before);
+  }
+});
+
+test("Esc before the first frame of the panel answers nothing", async (t) => {
+  const box = panes(t);
+  const one = box.pane();
+  await flush();
+  assert.equal(one.open(), true);
+  one.updates.handleKey("", { escape: true });
+  await flush();
+  assert.equal(one.open(), false);
+  assert.deepEqual(answers(box.saved()), [null, null]);
+});
+
+test("a copy that fails still postpones the reminder, once", async (t) => {
+  const box = panes(t);
+  let writes = 0;
+  const real = createUpdateStore({ path: box.path });
+  const one = box.pane({ runHelper: async () => { throw new Error("no clipboard"); },
+    store: { ...real, update(decide) { const outcome = real.update(decide); writes += outcome.status === "saved"; return outcome; } } });
+  await flush();
+  const before = writes;
+  await one.press("enter");
+  assert.match(one.text(), /Could not copy\. Press Enter to retry/);
+  assert.deepEqual(answers(box.saved()), [null, TOMORROW]);
+  await one.press("enter");
+  assert.equal(one.helpers.length, 2);
+  await one.press("escape");
+  assert.equal(one.open(), false);
+  assert.equal(writes, before + 1, "neither the retry nor Esc saves again");
+});
+
+test("opposite answers in two panes: the last one saved wins", async (t) => {
+  const box = panes(t, { seed: { ...found("0.24.0"), prompted: NOON } });
+  const [one, two] = [box.pane(), box.pane()];
+  await one.press("U");
+  await two.press("U");
+  await one.press("down", "down", "enter");
+  assert.deepEqual(answers(box.saved()), ["0.24.0", null]);
+  await two.press("down", "enter");
+  assert.deepEqual(answers(box.saved()), [null, TOMORROW]);
+});
+
+test("an answer never applies to a release that was not on the screen", async (t) => {
+  for (const key of ["escape", "enter"]) {
+    const box = panes(t, { seed: { ...found("0.24.0", NOON - 120_000), prompted: NOON } });
+    const [one, two] = [box.pane(), box.pane()];
+    await one.press("U");
+    box.npm.reply = async () => "0.24.1";
+    await two.press("U", "r");
+    assert.match(one.text(), /v0\.24\.0/);
+    const before = readFileSync(box.path, "utf8");
+    await one.press(key);
+    assert.equal(one.open(), true, key);
+    assert.match(one.text(), /The published version changed\. Read this again, then choose\.[^]*v0\.24\.1/);
+    assert.equal(readFileSync(box.path, "utf8"), before);
+    assert.deepEqual(one.helpers, []);
+    await one.press(key);
+    assert.deepEqual(answers(box.saved()), [null, TOMORROW]);
+  }
+});
+
+test("an answer that cannot be saved keeps the choice, and Copy only leaves the reminder alone", async (t) => {
+  const box = panes(t, { seed: { ...found("0.24.0"), skippedVersion: "0.24.0" } });
+  const real = createUpdateStore({ path: box.path });
+  let broken = true;
+  const one = box.pane({ store: { ...real, update: (decide) => broken
+    ? { ok: true, status: "fault", fault: "unwritable" } : real.update(decide) } });
+  await one.press("U", "escape");
+  assert.match(one.text(), /Reminder not saved\. Retry or Esc to close\.[^]*> Remind me tomorrow/);
+  await one.press("escape");
+  assert.equal(one.open(), false, "the second Esc closes without saving");
+  assert.deepEqual(answers(box.saved()), ["0.24.0", null]);
+
+  await one.press("U", "enter");
+  assert.deepEqual(one.helpers, []);
+  assert.match(one.text(), /Reminder not saved[^]*Copy only leaves the reminder unchanged\.[^]*> Copy command\n {2}Copy only\n/);
+  await one.press("down", "enter");
+  assert.deepEqual(one.helpers, ["brew upgrade gh-glance"]);
+  assert.match(one.text(), /^Command copied/);
+  assert.deepEqual(answers(box.saved()), ["0.24.0", null]);
+  await box.advance(1_500);
+
+  await one.press("U", "enter");
+  broken = false;
+  await one.press("enter");
+  assert.equal(one.helpers.length, 2);
+  assert.deepEqual(answers(box.saved()), [null, TOMORROW]);
+});
+
+test("a lock that is busy for a moment delays an answer, and one that stays busy refuses it", async (t) => {
+  const box = panes(t, { seed: { ...found("0.24.0"), prompted: NOON } });
+  const one = box.pane();
+  await one.press("U");
+  const lock = () => writeFileSync(`${box.path}.lock`, JSON.stringify({ pid: process.pid, nonce: randomUUID() }), { mode: 0o600 });
+  lock();
+  await one.press("escape");
+  assert.equal(one.open(), true);
+  await box.advance(25);
+  rmSync(`${box.path}.lock`);
+  await box.advance(100);
+  assert.equal(one.open(), false);
+  assert.deepEqual(answers(box.saved()), [null, TOMORROW]);
+  await one.press("U");
+  lock();
+  await one.press("down", "down", "enter");
+  await box.advance(375);
+  assert.match(one.text(), /Reminder not saved/);
+  assert.deepEqual(answers(box.saved()), [null, TOMORROW]);
+});
+
+test("a pane that lost the claim while the lock was busy follows without taking the lock", async (t) => {
+  const box = panes(t);
+  const store = createUpdateStore({ path: box.path });
+  let locks = 0;
+  const one = box.pane({ store: { ...store, update(decide) {
+    locks += 1;
+    if (locks > 1) return store.update(decide);
+    // The winner commits its claim while this pane waits for the lock.
+    box.seed({ attempt: { uuid: randomUUID(), start: NOON, state: "pending" } });
+    return { status: "busy" };
+  } } });
+  await box.advance(25);
+  assert.deepEqual([locks, box.requests.length], [1, 0]);
+  box.seed(found("0.24.0", NOON + 100));
+  await box.advance(225);
+  assert.equal(one.notice(), "0.24.0", "it reads the answer of the winner");
+});
+
+test("an open panel that learns of another release asks for a new choice", async (t) => {
+  const box = panes(t, { seed: { ...found("0.24.0"), prompted: NOON } });
+  const one = box.pane();
+  await one.press("U", "down", "down");
+  assert.match(one.text(), /^> Skip this version$/m);
+  box.seed({ ...found("0.24.1", NOON + 60_000), prompted: NOON });
+  await box.advance(3_600_000);
+  assert.match(one.text(), /The published version changed\. Read this again, then choose\./);
+  assert.match(one.text(), /Published: v0\.24\.1\./);
+  assert.match(one.text(), /^> Copy command$/m, "Enter no longer means Skip");
+  // The same after the user asked for the check.
+  await one.press("down");
+  box.npm.reply = async () => "0.24.2";
+  await one.press("r");
+  assert.match(one.text(), /The published version changed.*\n[^]*v0\.24\.2[^]*^> Copy command$/m);
+  await one.press("r");
+  assert.deepEqual(answers(box.saved()), [null, null], "nothing was answered");
+});
+
+test("a change of release stays explained, also after a key, a helper or a failed save", async (t) => {
+  const moved = /The published version changed\. Read this again, then choose\./;
+  const later = { ...found("0.24.1", NOON + 60_000), prompted: NOON };
+  // Enter arrives before the frame with the new release.
+  const early = panes(t, { seed: { ...found("0.24.0"), prompted: NOON } });
+  const first = early.pane();
+  await first.press("U", "down", "down");
+  first.paint();
+  early.seed(later);
+  await early.advance(3_600_000);
+  first.updates.handleKey("", { return: true });
+  await flush();
+  assert.match(first.text(), moved);
+  assert.deepEqual(answers(early.saved()), [null, null]);
+  // A helper ends after the release changed.
+  const opening = gate();
+  const busy = panes(t, { seed: { ...found("0.24.0"), prompted: NOON } });
+  const second = busy.pane({ runHelper: () => opening.wait });
+  await second.press("U", "L");
+  busy.seed(later);
+  await busy.advance(3_600_000);
+  opening.open();
+  await flush();
+  assert.match(second.text(), moved);
+  // An answer for the earlier release could not be saved.
+  const real = panes(t, { seed: { ...found("0.24.0"), prompted: NOON } });
+  const store = createUpdateStore({ path: real.path });
+  let broken = true;
+  const third = real.pane({ store: { ...store, update: (decide) => broken ? { status: "fault", fault: "unwritable" } : store.update(decide) } });
+  await third.press("U", "down", "down", "enter");
+  assert.match(third.text(), /Reminder not saved/);
+  broken = false;
+  real.seed(later);
+  await real.advance(3_600_000);
+  assert.match(third.text(), moved);
+  assert.doesNotMatch(third.text(), /Reminder not saved/);
+  // The registry went back to the running version, so there is nothing to choose.
+  const back = panes(t, { seed: { ...found("0.24.0"), prompted: NOON } });
+  const fourth = back.pane();
+  await fourth.press("U");
+  back.seed({ ...found("0.23.0", NOON + 60_000), prompted: NOON });
+  await back.advance(3_600_000);
+  assert.match(fourth.text(), /^Up to date\nThe published version changed\.$/m);
+});
+
+test("a target that is refused when the answer arrives does not leave the panel checking", async (t) => {
+  const door = gate();
+  const box = panes(t, { reply: () => door.wait });
+  const one = box.pane({ policy: "notify" });
+  await flush();
+  one.place.host = null;
+  door.open("0.24.0");
+  await flush();
+  one.place.host = "github.com";
+  one.updates.sync();
+  box.npm.reply = async () => "0.24.0";
+  await box.advance(60_000);
+  await one.press("U", "r");
+  assert.equal(one.notice(), "0.24.0");
+  assert.match(one.text(), /^Update available/);
+});
+
+test("Copy when the day has just changed copies nothing and asks again", async (t) => {
+  // Midnight comes after any one of the times that the key press looks at.
+  const ends = new Set();
+  for (let after = 0; after < 60; after += 1) {
+    const box = panes(t, { at: nextLocalMidnight(NOON) - 1, seed: { ...found("0.24.0", NOON), prompted: NOON } });
+    const one = box.pane();
+    await one.press("U");
+    one.paint();
+    box.tick.after = after;
+    one.updates.handleKey("", { return: true });
+    await flush();
+    const [title] = one.text().split("\n");
+    assert.equal(one.helpers.length, title === "Command copied" ? 1 : 0, `${after}: ${title}`);
+    ends.add(title);
+  }
+  assert.deepEqual([...ends].sort(), ["Command copied", "Update check unavailable"]);
+});
+
+test("a clock that moved back a day checks again and shows no result from the future", async (t) => {
+  const box = panes(t);
+  const one = box.pane({ policy: "notify" });
+  await flush();
+  assert.equal(one.notice(), "0.24.0");
+  one.updates.dispose();
+  box.clock.at = NOON - DAY;
+  const door = gate();
+  box.npm.reply = () => door.wait;
+  const earlier = box.pane({ policy: "notify" });
+  await flush();
+  assert.equal(earlier.notice(), null);
+  door.open("0.24.1");
+  await flush();
+  assert.equal(earlier.notice(), "0.24.1");
+  assert.equal(box.requests.length, 2);
+  assert.equal(box.saved().latest.checkedAt, NOON - DAY);
+});
+
+test("the menu opens once a day for all versions, and the footer follows the newest", async (t) => {
+  const box = panes(t);
+  let one = box.pane();
+  await flush();
+  assert.equal(one.open(), true);
+  await one.press("escape");
+  for (const version of ["0.24.1", "0.24.0"]) {
+    box.npm.reply = async () => version;
+    await box.advance(60_000);
+    await one.press("U", "r");
+    assert.equal(one.notice(), version);
+    await one.press("escape");
+    one.updates.dispose();
+    one = box.pane();
+    await flush();
+    assert.equal(one.open(), false, `${version} after a restart`);
+    assert.equal(one.notice(), version);
+  }
+  const tomorrow = box.pane({ start: false });
+  box.clock.at = TOMORROW + 60_000;
+  tomorrow.updates.sync();
+  await flush();
+  assert.equal(tomorrow.open(), true, "a new day brings the reminder back");
+});
+
+test("panes of different versions share one record and judge it for themselves", async (t) => {
+  const box = panes(t);
+  const [old, same, ahead] = ["0.23.0", "0.24.0", "0.25.0"].map((running) => box.pane({ running }));
+  await flush();
+  await box.advance(250);
+  assert.deepEqual([old, same, ahead].map((one) => one.notice()), ["0.24.0", null, null]);
+  assert.equal(box.requests.length, 1);
+  assert.equal(old.open(), true);
+});
+
+// ---------- Settings and records that cannot be used ----------
+
+test("notify shows the footer and never writes a reminder choice", async (t) => {
+  for (const key of ["escape", "enter"]) {
+    const box = panes(t, { seed: { skippedVersion: "0.24.0", remindAfter: 7 } });
+    const one = box.pane({ policy: "notify" });
+    await flush();
+    assert.deepEqual([one.open(), one.notice()], [false, "0.24.0"]);
+    await one.press("U");
+    assert.match(one.text(), /> Copy command$/);
+    assert.doesNotMatch(one.text(), /Remind|Skip/);
+    await one.press(key);
+    await box.advance(1_500);
+    assert.equal(one.open(), false);
+    assert.deepEqual(answers(box.saved()), ["0.24.0", 7]);
+    assert.equal(box.saved().prompted, null);
+    assert.equal(box.requests.length, 1);
+  }
+});
+
+test("manual and off never touch the record or wake by themselves", async (t) => {
+  const forbidden = { path: "/nowhere", read: () => assert.fail("read"), update: () => assert.fail("update") };
+  const box = panes(t);
+  const off = box.pane({ policy: "off", store: forbidden });
+  const manual = box.pane({ policy: "manual", store: forbidden });
+  await flush();
+  assert.equal(box.clock.timers.size, 0);
+  assert.equal(box.requests.length, 0);
+  await off.press("U", "r");
+  assert.match(off.text(), /Updates off/);
+  assert.equal(box.requests.length, 0);
+  await manual.press("U");
+  assert.match(manual.text(), /> Copy command$/);
+  assert.equal(manual.notice(), "0.24.0", "the footer keeps it for this session");
+  assert.equal(off.notice(), null);
+  await manual.press("escape");
+  await box.advance(1_000);
+  assert.equal(box.clock.timers.size, 0);
+  await manual.press("U");
+  assert.equal(box.requests.length, 1, "a known result is shown again without a request");
+  await box.advance(60_000);
+  await manual.press("r");
+  assert.equal(box.requests.length, 2);
+  assert.equal(existsSync(dirname(box.path)), false);
+});
+
+test("a record that cannot be used explains itself and allows a check for this pane only", async (t) => {
+  for (const [content, mode, words] of [
+    ["{", 0o600, /state\.json[^]*Close panes and move the update file aside, then restart\./],
+    [{ version: 2 }, 0o600, /written by a newer gh-glance/],
+    [{}, 0o644, /Use a private writable config directory and restart\./],
+  ]) {
+    const box = panes(t);
+    const bytes = box.seed(content, mode);
+    const one = box.pane();
+    await flush();
+    await box.advance(2 * 60 * 60_000);
+    assert.equal(box.requests.length, 0, "no automatic check");
+    await one.press("U");
+    assert.equal(box.requests.length, 0);
+    assert.match(one.text(), words);
+    assert.match(one.text(), /r Check from this pane only/);
+    await one.press("r");
+    assert.equal(box.requests.length, 1);
+    assert.match(one.text(), /^Update available/);
+    assert.match(one.text(), words);
+    assert.match(one.text(), /> Copy command$/, "no reminder can be saved");
+    await one.press("escape");
+    assert.deepEqual([one.open(), one.notice()], [false, "0.24.0"]);
+    assert.equal(readFileSync(box.path, "utf8"), bytes);
+  }
+});
+
+test("a folder that cannot be written blocks the automatic check and still allows r", { skip: process.getuid?.() === 0 }, async (t) => {
+  const box = panes(t, { seed: {} });
+  chmodSync(dirname(box.path), 0o500);
+  let one;
+  try {
+    one = box.pane();
+    await flush();
+    await box.advance(60_000);
+    assert.equal(box.requests.length, 0);
+    await one.press("U");
+    assert.match(one.text(), /Use a private writable config directory/);
+    await one.press("r");
+    assert.equal(box.requests.length, 1);
+    assert.equal(one.notice(), "0.24.0");
+  } finally { chmodSync(dirname(box.path), 0o700); }
+  await one.press("escape");
+  await box.advance(60 * 60_000);
+  assert.equal(box.saved().latest.version, "0.24.0", "the next scheduled check uses the repaired folder");
+});
+
+test("a target that becomes unusable stops the timers, and one that becomes usable starts the check", async (t) => {
+  const box = panes(t);
+  const one = box.pane({ target: { host: null, repository: null } });
+  await flush();
+  assert.equal(box.requests.length, 0);
+  assert.equal(existsSync(dirname(box.path)), false);
+  Object.assign(one.place, { host: "github.com", repository: "acme/widget" });
+  one.updates.sync();
+  await flush();
+  assert.equal(box.requests.length, 1);
+  assert.equal(one.open(), true);
+  one.place.host = "tenant.ghe.com";
+  one.updates.sync();
+  assert.equal(one.notice(), null);
+  await one.press("escape");
+  assert.equal(box.clock.timers.size, 0);
+});
+
+test("disposing a pane during its check leaves the claim and no timer", async (t) => {
+  const box = panes(t, { reply: () => new Promise(() => {}) });
+  const one = box.pane();
+  await flush();
+  one.updates.dispose();
+  assert.equal(box.requests[0].signal.aborted, true);
+  assert.equal(box.clock.timers.size, 0);
+  assert.equal(box.saved().attempt.state, "pending");
+  const next = box.pane();
+  await box.advance(3 * 60 * 60_000);
+  assert.equal(box.requests.length, 1);
+  assert.equal(next.notice(), null);
+  await next.press("U");
+  assert.equal(box.requests.length, 2);
+});
+
+// ---------- Panes in processes of their own ----------
+
+const WORKER = fileURLToPath(new URL("./fixtures/update-worker.mjs", import.meta.url));
+
+// Starts panes as separate processes on one record. `say` sends one command and
+// waits for the pane's own description of itself.
+function processes(t, box) {
+  const log = join(box.root, "requests.log");
+  writeFileSync(log, "");
+  const reply = join(box.root, "reply");
+  const running = [];
+  t.after(() => { for (const { child } of running) child.kill("SIGKILL"); });
+  const start = async (change = {}) => {
+    const child = spawn(process.execPath, [WORKER, JSON.stringify({ log, state: box.path, reply, ...change })],
+      { stdio: ["pipe", "pipe", "inherit"] });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const exited = new Promise((resolve) => { child.once("exit", resolve); });
+    const pane = { child, exited, async say(command) {
+      child.stdin.write(`${command}\n`);
+      return JSON.parse((await lines.next()).value);
+    }, async until(command, check) {
+      for (let turn = 0; turn < 500; turn += 1) {
+        const view = await pane.say(command);
+        if (check(view)) return view;
+        await new Promise((resolve) => { setTimeout(resolve, 20); });
+      }
+      return assert.fail(`the pane never got there: ${check}`);
+    } };
+    running.push(pane);
+    assert.equal((await lines.next()).value, "ready");
+    return pane;
+  };
+  const events = (type) => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    .filter((event) => event.type === type);
+  return { start, events, publish: (version) => { writeFileSync(`${reply}.new`, version); renameSync(`${reply}.new`, reply); } };
+}
+const LOOK = "look";
+
+test("one request and one menu a day, for any number of panes, accounts and versions", { timeout: 120_000 }, async (t) => {
+  const box = sharedRecord(t);
+  const { start, events, publish } = processes(t, box);
+  // Demand changes from day to day. The counts are samples, not limits.
+  const today = nextLocalMidnight(Date.now() - DAY) + 12 * 3_600_000 - Date.now();
+  let bytes = null;
+  for (const [day, count] of [1, 16, 3, 0].entries()) {
+    const offset = today + day * DAY;
+    const before = events("request").length;
+    const panesOfDay = await Promise.all(Array.from({ length: count }, (_unused, index) =>
+      start({ offset, running: index % 3 === 2 ? "0.24.0" : "0.23.0", repository: index % 2 ? "acme/widget" : `other/repo-${index}` })));
+    await Promise.all(panesOfDay.map((pane) => pane.say("sync")));
+    if (count > 0) await panesOfDay[0].until(LOOK, () => events("request").length > before);
+    publish("0.24.0");
+    await Promise.all(panesOfDay.map((pane, index) => index % 3 === 2
+      ? pane.until(LOOK, () => box.saved().latest?.version === "0.24.0") : pane.until(LOOK, ({ notice }) => notice === "0.24.0")));
+    await new Promise((resolve) => { setTimeout(resolve, 100); });
+    const settled = await Promise.all(panesOfDay.map((pane) => pane.say(LOOK)));
+    assert.equal(events("request").length - before, Math.min(count, 1), `day ${day}: ${count} panes`);
+    assert.ok(settled.filter(({ open }) => open).length <= 1, `day ${day}: more than one menu`);
+    if (count === 1) assert.equal(settled[0].open, true);
+    if (count > 0) {
+      const size = readFileSync(box.path).length;
+      assert.ok(bytes === null || size === bytes, "the record does not grow with panes or repositories");
+      bytes = size;
+    }
+    await Promise.all(panesOfDay.map((pane) => { pane.child.stdin.write("exit\n"); return pane.exited; }));
+    rmSync(join(box.root, "reply"), { force: true });
+  }
+  assert.ok(events("request").every(({ pid, lockHolder }) => lockHolder !== pid), "a request ran under the pane's own lock");
+  assert.deepEqual(readdirSync(dirname(box.path)), ["state.json"]);
+});
+
+test("a pane that dies during its check uses the day's slot, and r works again after a minute", { timeout: 60_000 }, async (t) => {
+  const box = sharedRecord(t);
+  const { start, events, publish } = processes(t, box);
+  const winner = await start({ policy: "notify" });
+  await winner.say("sync");
+  await winner.until(LOOK, () => events("request").length === 1);
+  winner.child.kill("SIGKILL");
+  await winner.exited;
+  publish("0.24.0");
+  const next = await start({ policy: "notify" });
+  await next.say("sync");
+  assert.equal((await next.say(LOOK)).notice, null);
+  assert.equal(events("request").length, 1);
+  assert.equal(box.saved().attempt.state, "pending");
+  const later = await start({ policy: "notify", offset: 61_000 });
+  await later.say("sync");
+  await later.say("open");
+  await later.until(LOOK, ({ notice }) => notice === "0.24.0");
+  assert.equal(events("request").length, 2);
+});
+
+test("a choice saved by one process survives a refresh that another one was running", { timeout: 60_000 }, async (t) => {
+  const box = sharedRecord(t);
+  const { start, events, publish } = processes(t, box);
+  const at = Date.now();
+  const midday = nextLocalMidnight(at - DAY) + 12 * 3_600_000 - at;
+  box.seed({ ...found("0.24.0", at + midday - 120_000), prompted: at + midday - 120_000 });
+  const [refreshing, choosing] = [await start({ offset: midday }), await start({ offset: midday })];
+  await choosing.say("open");
+  await refreshing.say("open");
+  await refreshing.say("key r");
+  await refreshing.until(LOOK, () => events("request").length === 1);
+  await choosing.say("key down");
+  await choosing.say("key down");
+  await choosing.say("key enter");
+  await choosing.until(LOOK, ({ open }) => !open);
+  assert.equal(box.saved().skippedVersion, "0.24.0");
+  assert.equal(box.saved().attempt.state, "pending");
+  publish("0.24.1");
+  await refreshing.until(LOOK, ({ notice }) => notice === "0.24.1");
+  const saved = box.saved();
+  assert.deepEqual([saved.latest.version, saved.attempt.state, saved.skippedVersion], ["0.24.1", "ok", "0.24.0"]);
 });
 
 // ---------- Paste and terminal reports ----------

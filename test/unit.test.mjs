@@ -72,6 +72,7 @@ import {
   headerGutterKey,
   parseSgrMouse,
   createTerminalReportScanner,
+  activeKeyHints,
   observeTerminalReports,
   dividerHandles,
   hitDivider,
@@ -1707,6 +1708,50 @@ test("status intervals are minute-granular and capped", () => {
     (_, second) => statusInterval(nowMs + 120_000, nowMs + second * 1_000),
   );
   assert.ok(new Set(samples).size <= 2, samples.join(", "));
+});
+
+test("the update notice replaces the version and never costs a status or an essential key", () => {
+  const status = refreshStatus();
+  const hints = activeKeyHints({ interactive: true, canMove: true, canOpen: true, canResize: true });
+  const layout = (cols, options = {}) => statusBarLayout({ cols, interactive: true, availableHints: hints, status,
+    version: "0.23.0", ...options });
+  const shown = ({ stateWidth, mandatoryHints, notice }) =>
+    [stateWidth, mandatoryHints.map(({ text }) => text).join(" "), notice ? [notice.text, notice.version].filter(Boolean).join(" ") : null];
+  const cause = { detail: { cause: "shared quota; retry pending" } };
+  assert.deepEqual(shown(layout(23, { update: true })), [12, "r q ?", "U new"]);
+  assert.deepEqual(shown(layout(22, { update: true })), [12, "r q ?", null], "status and keys stay when nothing fits");
+  assert.deepEqual(shown(layout(44, { update: true })), [25, "r q ?", "U Update"]);
+  assert.deepEqual(shown(layout(79, { update: true })), [25, "Refresh: r Quit: q Help: ?", "U Update available v0.23.0"]);
+  assert.deepEqual(shown(layout(78, { update: true })), [25, "Refresh: r Quit: q Help: ?", "U Update available v0.23.0"]);
+  assert.deepEqual(shown(layout(77, { update: true })), [25, "Refresh: r Quit: q Help: ?", "U Update available"]);
+  assert.deepEqual(shown(layout(79, { update: true, ...cause })), [32, "Refresh: r Quit: q Help: ?", "U Update available"]);
+  assert.ok(layout(99, { update: true }).optionalHints.length > 0);
+  for (let cols = 0; cols <= 160; cols += 1) {
+    for (const options of [{}, cause, { version: "10.200.3000" }]) {
+      const before = layout(cols, options);
+      assert.equal("notice" in before, false);
+      const after = layout(cols, { ...options, update: true });
+      assert.equal(after.stateWidth, before.stateWidth, `${cols}`);
+      assert.deepEqual([after.detail, after.stale], [before.detail, before.stale], `${cols}`);
+      if (!after.notice) { assert.deepEqual(after, before, `${cols}`); continue; }
+      assert.equal(after.version, null, "the version is shown once");
+      const last = after.hints.at(-1);
+      const length = shown(after)[2].length;
+      assert.ok(last.start + last.text.length + 1 + length <= cols, `${cols}: overlap`);
+      assert.deepEqual(after.mandatoryHints.map(({ keys }) => keys), ["r", "q", "?"], `${cols}`);
+    }
+  }
+});
+
+test("anything but a report that the pane gained focus counts as input, before it is handled", () => {
+  const chunks = ["\x1b[I", "\x1b[I\x1b[I", null, "j", "\x1b[O", "\x1b[<65;3;4M", "\x1b[200~x\x1b[201~", "\x1b", Buffer.from("k")];
+  const seen = [];
+  const tapped = observeTerminalReports({ read: () => chunks.shift() }, (report) => seen.push(report.type), () => 0,
+    () => seen.push("activity"));
+  const read = () => { seen.length = 0; tapped.read(); return [...seen]; };
+  assert.deepEqual([read(), read(), read()], [["focus-in"], ["focus-in", "focus-in"], []]);
+  assert.deepEqual([read(), read(), read()], [["activity"], ["activity", "focus-out"], ["activity", "mouse"]]);
+  assert.deepEqual([read(), read(), read()], [["activity", "paste"], ["activity"], ["activity"]]);
 });
 
 test("status bar layout preserves a fixed state region before deterministic hints", () => {

@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `U` opens an Updates panel from a data tab. It asks npm for the latest published version, shows it beside the running one, and offers the matching upgrade command to copy: Homebrew, a global npm install, or a link to the installation guide when the installer cannot be confirmed. gh-glance never runs the command. The check needs an interactive terminal on macOS or Linux and a `github.com` target. `GH_GLANCE_UPDATES=off` turns it off.
+- gh-glance tells you when a newer version is published. Once a day, one pane asks npm for the latest version and all panes on the computer share the answer. The footer then shows `U Update available` beside the version you run. A new pane that you have not touched can open the Updates panel by itself, at most once a day.
+- `U` opens the Updates panel from a data tab. It shows the published version beside the running one and offers the matching upgrade command to copy: Homebrew, a global npm install, or a link to the installation guide when the installer cannot be confirmed. gh-glance never runs the command. `Remind me tomorrow` and `Skip this version` apply to all panes.
+- `GH_GLANCE_UPDATES` selects `prompt` (default), `notify` (footer only), `manual` (only when you press `U`) or `off`. The check needs an interactive terminal on macOS or Linux and a `github.com` target, and it uses no GitHub quota. If you turned off or redirected the GitHub status check with `GH_GLANCE_GITHUB_STATUS`, the default is `manual`.
 
 ### Changed
 

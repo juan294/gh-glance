@@ -307,13 +307,18 @@ stdout isn't a terminal rather than streaming redraw frames into a pipe.
 | `l` / `e` | In CI details, load the selected failed/timed-out job log / edit its excerpt range |
 | `x` | Revoke the current scope's Jev permission and clear its semantic results; in CI, also clear the active log and excerpt |
 | `w` | Adjust table column widths |
-| `U` | From an ordinary data tab, check npm for a newer gh-glance and copy the matching upgrade command. See [Checking for updates](#checking-for-updates). |
+| `U` | From an ordinary data tab, read about a newer gh-glance and copy the matching upgrade command. See [Checking for updates](#checking-for-updates). |
 | `?` | Open or close contextual help; `n` / `p` moves through its pages |
 | `q` / `Esc` / `Ctrl+C` | Quit from ordinary navigation; `Esc` leaves feature views, editors and width mode. While editing a query or range, `q` is text and `Ctrl+C` quits. |
 
 ### Checking for updates
 
-Press `U` on Actions, Issues, Pull requests or Security to open the Updates panel. gh-glance asks `https://registry.npmjs.org/gh-glance/latest` for the latest published version, then shows that version beside the one you are running. It never installs anything.
+Once a day, one pane asks `https://registry.npmjs.org/gh-glance/latest` for the latest published version, and all your panes on this computer share the answer. gh-glance never installs anything. When a newer version is published:
+
+- The footer shows `U Update available` and the version you are **running**. A narrow pane shows `U Update` or `U new`. The notice gives way to the status and to the keys you need.
+- A pane that you just started can open the Updates panel by itself. This happens at most once a day for all panes together, only within three seconds after the start, only when the first list has loaded, and never after you pressed a key. gh-glance spreads the first requests of its panes over up to five seconds, so about half of new panes, also a single one, are too late and show only the notice. The chance then stays open for the next pane that you start.
+
+Press `U` on Actions, Issues, Pull requests or Security to open the Updates panel at any time. It shows the published version beside the one you are running. Without a result of today it asks npm first.
 
 If the published version is newer, the panel shows the command for your installation:
 
@@ -321,19 +326,46 @@ If the published version is newer, the panel shows the command for your installa
 - **Global npm install:** `npm update -g gh-glance`. gh-glance recognizes this case from the location of the running files, so npm must still use the prefix that the panel shows.
 - **Anything else,** for example a clone, `npm link`, a project dependency, or an environment where `brew` or `npm` belongs to a different installation: the panel offers this manual's [Install](#install) section and no command.
 
+Below the command the panel offers three answers. They apply to all your panes, and the notice in the footer stays in every case.
+
+| Answer | Effect |
+|---|---|
+| Copy command | Copies the command and reminds you tomorrow |
+| Remind me tomorrow | No panel by itself until tomorrow. `Esc` does the same. |
+| Skip this version | No panel by itself for this version. A later version starts again. Your last answer counts: if you open the panel with `U` later, `Esc` replaces the skip with a reminder for tomorrow. |
+
 | Key in the panel | Action |
 |---|---|
 | `Enter` | Run the selected action, for example Copy command |
 | `L` | Open the [release notes](https://github.com/juan294/gh-glance/releases) in your browser |
 | `I` | Open the installation guide, when no command is offered |
-| `r` | Check again, at most once every 60 seconds per pane |
+| `r` | Check again, at most once every 60 seconds |
 | `PgUp` / `PgDn` | Read the rest of the text in a small pane |
 | `↑` / `↓` or `j` / `k` | Choose an action, when there are several |
 | `Esc` | Return to the tab as you left it |
 
 Copy uses `pbcopy` on macOS, `wl-copy` on Wayland and `xclip` on X11, always on the machine that runs gh-glance. Without one of them, or when you work over SSH, select the command in the panel. After you upgrade, restart your panes and run `gh-glance --version`: a running pane keeps the version it started with.
 
-The check needs an interactive terminal on macOS or Linux and a `github.com` target. It is not made in CI, by `--doctor`, by the collector or by its bridge. The request sends no account, repository, token, npm setting or gh-glance version. Like the GitHub status check, it uses Node's built-in `fetch`, which does not read `HTTPS_PROXY`. `GH_GLANCE_UPDATES=off` turns it off.
+| Setting | Effect |
+|---|---|
+| `GH_GLANCE_UPDATES=prompt` | The daily check, the notice and the panel that can open by itself. This is the default. |
+| `GH_GLANCE_UPDATES=notify` | The daily check and the notice. The panel opens only with `U` and offers no reminder. |
+| `GH_GLANCE_UPDATES=manual` | A check only when you press `U`. The result stays in that pane and nothing is saved. |
+| `GH_GLANCE_UPDATES=off` | No check and no notice. `0` or an unknown value does the same. |
+
+If you turned off or redirected the GitHub status check with `GH_GLANCE_GITHUB_STATUS` and did not set `GH_GLANCE_UPDATES`, the default is `manual`.
+
+The check needs an interactive terminal on macOS or Linux and a `github.com` target. It is not made in CI, by `--doctor`, by the collector or by its bridge. It uses no GitHub quota. A daily check that fails is not repeated until the next day, or until you press `r` in the panel. The request sends no account, repository, token, npm setting or gh-glance version. Like the GitHub status check, it uses Node's built-in `fetch`, which does not read `HTTPS_PROXY`.
+
+Panes share the result and your answer in one small file beside the [saved column widths](#saved-column-widths):
+
+```text
+$XDG_CONFIG_HOME/gh-glance/updates/state.json              absolute XDG root
+~/Library/Application Support/gh-glance/updates/state.json macOS fallback
+~/.config/gh-glance/updates/state.json                     Linux fallback
+```
+
+It holds version numbers, times and your last answer, and does not grow with panes or repositories. Panes on another computer do not see it. If gh-glance cannot trust or read this file, it leaves the file as it is, stops the automatic check, and says why in the Updates panel. `r` still checks for that pane only. To start again with a damaged file, close your panes, move the file aside and restart.
 
 ### Events
 
@@ -688,7 +720,7 @@ Environment variables work too, and the flags take precedence:
 | `GH_CONFIG_DIR` | Selects `gh`'s account configuration and contributes its normalized identity to the cache and governor namespaces. Separate values can isolate simultaneous panes on different accounts; see [No account pinning](#limitations). |
 | `GH_GLANCE_REFRESH=<seconds>` | Sets the minimum interval for ordinary timed polls in every pane in the shell, from 2 to 3600 seconds. `--refresh` takes precedence. See [Rate limit](#rate-limit). |
 | `GH_GLANCE_GITHUB_STATUS=off` | Turn off the GitHub platform status check in Events. An `http(s)` URL instead points it at another Statuspage `summary.json` endpoint. Any other value also turns it off and says so in the view. |
-| `GH_GLANCE_UPDATES=off` | Never ask npm for the latest version. Without it, gh-glance asks only when you press `U`. See [Checking for updates](#checking-for-updates). |
+| `GH_GLANCE_UPDATES=prompt` / `notify` / `manual` / `off` | How gh-glance looks for a newer version of itself. The default is `prompt`. See [Checking for updates](#checking-for-updates). |
 | `GH_GLANCE_ICONS=unicode` | Unicode status glyphs and single-cell text substitutes for Nerd Font row icons |
 | `GH_GLANCE_ICONS=ascii` | ASCII-only status and row icons |
 | `GH_GLANCE_NO_ANIMATION=1` | Stop status and run-state motion. Semantic words such as Watching, Checking, and Paused still report what is happening. |
