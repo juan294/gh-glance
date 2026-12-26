@@ -2288,7 +2288,7 @@ async function loadCiEvidence({scope,leaseId,host,repository,selected,signal,now
   }finally{clearTimeout(timer);}
 }
 function ciEvidenceLines(view) {
-  const lines=[];
+  const lines = view.openNotice ? [view.openNotice] : [];
   if(view.run)lines.push(`Run ${view.run.id}; attempt ${view.run.attempt}; SHA ${view.run.headSha}`);
   if(view.jobs)lines.push(`${view.jobs.length}/${view.total} jobs loaded${view.complete?'; complete':'; partial coverage; open GitHub for remaining jobs'}.`);
   if(view.message)lines.push(view.message);
@@ -8075,6 +8075,7 @@ function createOpenRequestRegistry() {
       requests.set(key, { controller, promise });
       return promise;
     },
+    abort(key) { requests.get(key)?.controller.abort(); },
     abortAll() {
       for (const { controller } of requests.values()) controller.abort();
     },
@@ -20756,7 +20757,7 @@ function ciJevIdentity(view,prepared,accessPartition,context={}) {
 }
 function projectCiView(view,context) {
   if(view?.mode!=='ci')return view;
-  const retired=()=>({...view,identity:null,run:null,jobs:null,log:null,prepared:null,semantic:null,ciRange:null,busy:false,logBusy:false,message:CI_ERRORS.changed});
+  const retired=()=>({...view,openNotice:null,identity:null,run:null,jobs:null,log:null,prepared:null,semantic:null,ciRange:null,busy:false,logBusy:false,message:CI_ERRORS.changed});
   if(!view.identity)return view.log || view.prepared || view.semantic?.identity?retired():view;
   if(!context.accessPartition || context.accessPartition!==view.identity.accessPartition || context.host?.toLowerCase()!==view.identity.host?.toLowerCase() || context.repo?.toLowerCase()!==view.identity.repo?.toLowerCase() ||
     !context.sourceRows?.some(row=>row.databaseId===view.identity.runId && ciSourceDigest(row)===view.identity.sourceDigest) || view.run && view.run.id!==view.identity.runId)return retired();
@@ -20778,11 +20779,42 @@ function ciRangeFromText(text,lineCount) {
   return range;
 }
 function ciRangeText(ranges) { return ranges.map(range=>range.startLine===range.endLine?String(range.startLine):`${range.startLine}-${range.endLine}`).join(', '); }
-function ciSemanticPanel(view,{cols=80,rows=24}={}) {
+// Only call on the bounded, already cleaned JSON from buildCiQuestions.
+// Ordinary field wrapping clips long values and trims significant spaces.
+function ciPreviewLines(text, width) {
+  const lines = [];
+  const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  for (const line of text.split("\n")) {
+    let fragment = "", cells = 0;
+    for (const { segment } of graphemes.segment(line)) {
+      // The usual panel estimate counts some emoji (e.g. ✅) as one.
+      // Reserve two cells per non-ASCII base and keep clusters together.
+      const size = segment.length === 1 && segment <= "~" ? 1 :
+        2 * Math.max(1, [...segment.replace(/[\p{Mn}\p{Me}]/gu, "")].length);
+      if (size > width) return null;
+      if (cells + size > width) {
+        lines.push(fragment);
+        fragment = "";
+        cells = 0;
+      }
+      fragment += segment;
+      cells += size;
+    }
+    lines.push(fragment);
+  }
+  return lines;
+}
+function ciSemanticPanel(view,{cols=80,rows=24,closureNotice=null}={}) {
   const width=Math.max(1,cols-5),wrap=lines=>lines.flatMap(line=>wrapPanelText(line,width));
   const job=view.jobs?.[view.jobIndex??0],semantic=view.semantic;
   const header=wrap(['CI evidence',...(view.run?[`Run ${view.run.id}; attempt ${view.run.attempt}; Job ${job?.id??'?'} (${job?.conclusion??job?.status??'unknown'})`,`SHA ${view.run.headSha}`]:[])]);
+  if (closureNotice) header.unshift(...wrap([closureNotice]));
+  if (view.openNotice && !semantic?.consent && !view.ciRange) header.unshift(...wrap([view.openNotice]));
   const body=[];
+  const content = [];
+  const preview = semantic?.consent && ciPreviewLines(semantic.manifest.previewText, width);
+  const resize = () => ({ lines: wrap(['Resize to review. Esc Cancel.']), capacity: 0, offset: 0, total: 0 });
+  if (preview === null) return resize();
   if(view.ciRange){
     body.push(`CI range > ${view.ciRange.draft}`,view.ciRange.error??'Choose start-end, one line, or all. q is text; Ctrl+C quits.');
   }else{
@@ -20790,8 +20822,9 @@ function ciSemanticPanel(view,{cols=80,rows=24}={}) {
     if(semantic?.consent){
       body.push(`TypeSafe destination: ${JEV_ENDPOINT}`,
         `Scope ${semantic.identity.host}/${semantic.identity.repo}; access ${semantic.identity.accessPartition}; CI log excerpt.`,
-        'Review exact sanitized state below. Fixed questions ask only listed observations; step facts stay local. Redaction does not guarantee secret-free content.',
-        ...semantic.manifest.previewText.split('\n'));
+        'Review exact sanitized state below. Fixed questions ask only listed observations; step facts stay local. Redaction does not guarantee secret-free content.');
+      content.push(...wrap(body), ...preview);
+      body.length = 0;
     }else if(semantic?.result){
       for(const observation of semantic.result.observations){
         const span=view.prepared?.spans.find(candidate=>candidate.id===observation.spanId);
@@ -20805,7 +20838,10 @@ function ciSemanticPanel(view,{cols=80,rows=24}={}) {
       ...(view.prepared.truncatedRanges.length?[`Truncated lines: ${ciRangeText(view.prepared.truncatedRanges)}.`]:[]));
   }
   const footer=wrap([view.ciRange?'Enter Apply range; Esc Cancel; Ctrl+C Quit.':semantic?.consent?'Enter Send; Esc Cancel; x Revoke; PgUp/PgDn Review.':'J Review again; e Range; x Revoke; Esc Back; PgUp/PgDn Scroll.']);
-  const content=wrap(body),capacity=Math.max(1,rows-6-header.length-footer.length-1);
+  const available = rows - 6 - header.length - footer.length - 1;
+  if (semantic?.consent && (width < 2 || available < 1)) return resize();
+  content.push(...wrap(body));
+  const capacity = Math.max(1, available);
   const offset=Math.max(0,Math.min(Math.max(0,content.length-capacity),semantic?.offset??0));
   return {lines:[...header,...content.slice(offset,offset+capacity),`View ${offset+1}-${Math.min(content.length,offset+capacity)}/${content.length}; PgUp/PgDn.`,...footer],capacity,offset,total:content.length};
 }
@@ -21763,9 +21799,13 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const attentionView=feature?.mode==='attention'&&feature.tab===tab.key?projectAttentionView(feature,{...attentionContext(),activeTab:tab.key},data):null;
   const ciView=feature?.mode==='ci' && tab.key==='actions' ? projectCiView(feature,ciContextRef.current()) : null;
   const closureDeadline=ciView?.closureError && ciClosureRecoveryRef.current?ciClosureRecoveryRef.current():null;
-  const ciDisplay=ciView?.closureError && closureDeadline===null?{...ciView,message:'Closure hold resolved. Press l to retry or Enter to open GitHub.'}:ciView;
-  const ciLines=ciDisplay?ciEvidenceLines(ciDisplay):[];
-  if(Number.isFinite(closureDeadline))ciLines.unshift(`Quota charge held; uncertainty window until ${new Date(closureDeadline).toISOString()}. Restarting does not refund it.`);
+  const closureNotice = !ciView?.closureError ? null : Number.isFinite(closureDeadline)
+    ? `Quota charge held; uncertainty window until ${new Date(closureDeadline).toISOString()}. Restarting does not refund it.`
+    : 'Closure hold resolved. Press l to retry or Enter to open GitHub.';
+  const ciLines = ciView ? ciEvidenceLines(closureNotice && closureDeadline === null
+    ? {...ciView, message: null} : ciView) : [];
+  if (closureNotice) ciLines.unshift(closureNotice);
+  const ciPanel = ciView?.semantic || ciView?.ciRange ? ciSemanticPanel(ciView, {cols, rows, closureNotice}) : null;
   if(ciView){
     presentation.showTable=false;
     presentation.title='CI evidence';
@@ -21779,7 +21819,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
     presentation.notes.push(featureNotice);
   }
   const panelLines = attentionView ? attentionPanel(attentionView,{cols,rows}).lines : presentation.showTable ? [] : ciView
-    ? ciView.semantic || ciView.ciRange ? ciSemanticPanel(ciView,{cols,rows}).lines
+    ? ciPanel ? ciPanel.lines
       : ['CI evidence',...ciLines].flatMap(line=>wrapPanelText(line,Math.max(1,cols-5))).slice(0,Math.max(1,rows-6))
     : contextualPanelLayout(presentation, { cols, rows });
 
@@ -22245,6 +22285,30 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const [openRequests] = useState(() => createOpenRequestRegistry());
   useEffect(() => () => openRequests.abortAll(), [openRequests]);
 
+  const ciPage = ciView && (ciView.jobs?.[ciView.jobIndex ?? 0]?.url ?? ciView.run?.url ??
+    rowBrowserUrl("actions", ciView.selected));
+  const ciOpenKey = ciPage && `ci:${ciView.identity?.generation ?? "selected"}:${ciPage}`;
+  useEffect(() => () => { if (ciOpenKey) openRequests.abort(ciOpenKey); }, [ciOpenKey, openRequests]);
+
+  function openCiPage() {
+    const current = featureRef.current;
+    if (current !== ciView || projectCiView(current, ciContextRef.current()) !== current) return;
+    // Scrolling can replace the view while the same job is still open.
+    const notice = (openNotice) => setFeature(view => {
+      if (view?.mode !== "ci" || view.identity !== current.identity || view.selected !== current.selected ||
+          view.run !== current.run || view.jobIndex !== current.jobIndex || view.openNotice === openNotice) return view;
+      return { ...view, openNotice };
+    });
+    if (!ciPage) {
+      notice("No page available. Esc returns to Actions.");
+      return;
+    }
+    openRequests.start(ciOpenKey, ({ signal }) => openInBrowser("actions", { url: ciPage }, signal))
+      ?.then(() => notice(null), error => {
+        if (error?.name !== "AbortError") notice("Could not open GitHub. Enter retries.");
+      });
+  }
+
   function openActionsPage() {
     const target = dashboardTarget();
     const url = actionsPageUrl(target);
@@ -22488,7 +22552,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
       } else if(featureRef.current?.mode==='attention'&&input==='/'){
         return;
       } else if(featureRef.current?.mode==='ci' && featureRef.current.semantic?.consent && key.return){
-        startCiJevRef.current(true);
+        if (ciPanel?.capacity > 0) startCiJevRef.current(true);
       } else if(featureRef.current?.mode==='ci' && input==='J'){
         startCiJevRef.current(false);
       } else if(featureRef.current?.mode==='ci' && input==='e'){
@@ -22505,16 +22569,14 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         if(!featureRef.current.jobs?.length)return;
         ciControllerRef.current?.abort();attentionControllerRef.current?.abort();jevOperationRef.current=null;runtimeJevSession?.clear();
         const direction=key.downArrow || input==='j'?1:-1;
-        setFeature(current=>({...current,jobIndex:Math.max(0,Math.min((current.jobs?.length??1)-1,(current.jobIndex??0)+direction)),log:null,prepared:null,semantic:null,range:null,ciRange:null,logOffset:0,busy:false,logBusy:false,message:null}));
+        setFeature(current=>({...current,openNotice:null,jobIndex:Math.max(0,Math.min((current.jobs?.length??1)-1,(current.jobIndex??0)+direction)),log:null,prepared:null,semantic:null,range:null,ciRange:null,logOffset:0,busy:false,logBusy:false,message:null}));
       } else if (featureRef.current?.mode==='ci' && (key.pageDown || key.pageUp)) {
-        if(featureRef.current.semantic){
-          const panel=ciSemanticPanel(featureRef.current,{cols,rows});
-          setFeature(current=>({...current,semantic:{...current.semantic,offset:Math.max(0,panel.offset+(key.pageDown?panel.capacity:-panel.capacity))}}));
+        if (ciPanel && featureRef.current.semantic) {
+          const {offset, capacity} = ciPanel;
+          setFeature(current=>({...current,semantic:{...current.semantic,offset:Math.max(0,offset+(key.pageDown?capacity:-capacity))}}));
         }else setFeature(current=>({...current,logOffset:Math.max(0,Math.min(Math.max(0,(current.log?.lines.length??1)-1),(current.logOffset??0)+(key.pageDown?8:-8)))}));
       } else if (featureRef.current?.mode==='ci' && key.return) {
-        const current=featureRef.current;
-        const url=current.jobs?.[current.jobIndex??0]?.url ?? current.run?.url ?? current.selected?.url;
-        if(url)void openInBrowser('actions',{url});
+        openCiPage();
       } else if (featureRef.current?.mode==='ci' && input==='l') {
         void ciEvidenceRef.current?.('log');
       } else if (input==='d' && TABS[activeIndexRef.current].key==='actions') {
@@ -24523,7 +24585,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         dataRef.current.actions?.some(row=>row.databaseId===selectedRun.databaseId && ciSourceDigest(row)===sourceDigest) &&
         actionsPageUrl(target)===actionsPageUrl() && !remoteSetupRef.current;
       setFeature({...(action==='log'?previous:{}),mode:'ci',tab:'actions',selection:previous?.mode==='ci'?previous.selection:navRef.current.key,
-        selected:selectedRun,identity,busy:true,logBusy:action==='log',closureError:false,message:null,log:action==='log'?null:undefined,prepared:null,semantic:null,range:null,ciRange:null});
+        selected:selectedRun,identity,openNotice:null,busy:true,logBusy:action==='log',closureError:false,message:null,log:action==='log'?null:undefined,prepared:null,semantic:null,range:null,ciRange:null});
       try{
         if(action==='log'){
           const admitted=await runAdmittedOperation({scope:capturedScope,leaseId,operation:'detail:actions-job-log',priority:'manual',signal,waitMs:GOVERNOR_ADMISSION_WAIT_MS,
@@ -24539,6 +24601,9 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
           if(current())setFeature(value=>({...value,...evidence,jobIndex:0,busy:false,logBusy:false}));
         }
       }catch(error){if(current()){
+        // Re-read the hold once the delayed socket close has settled, even
+        // when this pane otherwise has no reason to repaint for a minute.
+        void nativeCiPendingClosure.get(error)?.then(() => { if (current()) setNow(new Date()); });
         ciClosureRecoveryRef.current=error.closureRecovery?()=>ciClosureRecoveryAt(capturedScope,error.closureRecovery,Date.now()):null;
         setFeature(value=>({...value,busy:false,logBusy:false,closureError:error.code==='closure',message:ciFailureMessage(error)}));
       }}
@@ -25989,7 +26054,7 @@ export {
   actionsWorkflowsArgs,
   actionsSetupArgs,
   parseActionsSetup,
-  ciClosureRecoveryAt, loadCiEvidence, ciEvidenceLines, ciFailureMessage, parseCiRun, parseCiJobs, ciFailedJob, ciRunArgs, ciJobsArgs, ciProxyApplies, requestGitHubJobLog, CI_ERRORS, CI_LOG_BYTES, CI_METADATA_BYTES,
+  ciClosureRecoveryAt, loadCiEvidence, ciEvidenceLines, ciSemanticPanel, ciFailureMessage, parseCiRun, parseCiJobs, ciFailedJob, ciRunArgs, ciJobsArgs, ciProxyApplies, requestGitHubJobLog, CI_ERRORS, CI_LOG_BYTES, CI_METADATA_BYTES,
   actionsSetupFresh,
   actionsSetupRetryAt,
   actionsPageUrl,

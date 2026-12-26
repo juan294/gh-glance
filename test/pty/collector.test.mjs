@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { createCollectorService, normalizeCollectorConfig } from "../../index.mjs";
-import { captureAsync, waitForAwk } from "./capture.mjs";
+import { captureAsync, waitForAwk, waitForScreen } from "./capture.mjs";
 
 const ENTRY = new URL("../../index.mjs", import.meta.url).pathname;
 const FIXTURES = new URL("./fixtures/", import.meta.url).pathname;
@@ -152,7 +152,7 @@ test("COL-01/06: foreground collector performs governor-backed acquisition while
   const result = await captureAsync({
     cols: 80, rows: 20, signal: "none", settle: 20, configHome: root,
     args: "--connect local --repo acme/widget --tab actions --background all",
-    env: { PATH: fixturePath, GH_GLANCE_FIXTURE_LOG: clientCalls },
+    env: { PATH: fixturePath, GH_GLANCE_FIXTURE_LOG: clientCalls, GH_GLANCE_CAPTURE_LIVE_FLUSH: "1" },
     stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Shared") && index($0, "ago") { ok=1 }', 200) +
       "sleep .2; printf q",
   });
@@ -163,6 +163,14 @@ test("COL-01/06: foreground collector performs governor-backed acquisition while
   assert.match(serverLog, /(?:actions\/runs|issues\.page|pulls\.page)/);
   assert.doesNotMatch(serverLog, /lists\.keys/);
   assert.equal(clientLog, "");
+  const opened = await captureAsync({
+    cols: 100, rows: 24, signal: "none", settle: 20, configHome: root,
+    args: "--connect local --repo acme/widget --tab actions --background off",
+    env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1" },
+    stdin: waitForScreen([/Shared/, /pin actions/]) + "printf j; sleep .2; printf d; " +
+      waitForScreen(/standalone only/) + "printf '\\r'; sleep .5; printf q",
+  });
+  assert.deepEqual(opened.fixtureCalls, ["open https://github.com/acme/widget/actions/runs/101"]);
   service.kill("SIGTERM");
   await waitForExit(service);
 });
