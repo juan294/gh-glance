@@ -16,6 +16,10 @@ The existing cell estimator counted ✅ as one cell. Ink counted two and clipped
 
 Local `develop` advanced to `f1ca382` during phase 1. Merged that change into the task branch at `d19b0b6` before phase 2. The earlier tests cover only their original candidate. A cold proof affects all tabs before a quota scope exists. A single pane-level hold keeps it out of per-resource journals and clears it on a verified scope. The narrow Events and Focus tests cover the review findings at the smallest supported width and at 45 columns.
 
+### Phase 3
+
+The old writer accepted invalid or oversized touched tabs into the file on the normalized path and stripped them only from the object it returned. Validating touched entries before the one final cap makes the file match the public result. The production merge also preserves unreadable cache documents. Until the file can be read in the current format, writes remain advisory failures and live rows stay in memory. The public raw and no-base routes keep their previous decoding. Lock time bounds the retry loop. It cannot interrupt a synchronous filesystem call that does not return.
+
 ## Phase 1. Complete consent and recoverable opens
 
 - [x] R5. The 80-column terminal omitted the final marker (`r5red.log`). Preserve the sanitized JSON and use one layout for paint, paging and send eligibility (`index.mjs:20784-20846`). Validate exact lines, wire state and resize behavior (`test/ci-observations.test.mjs:177-200`, `test/pty/ci-observations.test.mjs:110-170`).
@@ -44,3 +48,70 @@ All are local, synthetic observations. `p2delay2.log` records nine distinct chan
 
 - [x] Simplification retained one eligibility calculation, the existing lock election, one pane-level failure and the existing per-subscription callbacks. No polling timer or protocol change. In a disposable copy `p2cooldown.py` also cleared the cooldown. `node --test --test-name-pattern='cold pause requires one explicit retry at 3841s' test/identity.test.mjs` failed with `Expected values to be strictly deep-equal`. Restoring the code passed.
 - [x] Tested `d19b0b6d2ea88723998930e440b54408b636411e+dfe96dc86bb3bd07097c0988feb68da80d16e4447ce5b8e91c1550dd90fe97a6` on Darwin arm64, Node 24.24.0 and npm 11.21.3. Focused runs passed 141, 29 and 95 tests (`p2final0.log` to `p2final2.log`). Lint and syntax passed. Unit 1,336 passed, efficiency 19 passed, terminal 383 passed, zero failures. Only the optional installed 0.15.2 comparison skipped. Assignment validation passed (`p2.json`). Next is the local lock fix and measured save comparison.
+
+## Phase 3. Bounded writes and cache cost
+
+- [x] S2. A 60-second-old directory at the advisory lock path killed a real save at the 1.5 s watchdog (`p3s2red.log`). One monotonic 250 ms budget now covers every retry, including disappearing files and stale removals (`index.mjs:14302-14339`). Permanent errors and non-files return without removing the obstruction. The seven focused tests cover all five callers (`p3s2all.log`). Check contention, injected filesystem errors, backward wall time, stale files, links and successful release at `test/cache.test.mjs:510-612`.
+- [x] A private PTY proved the width warning, live rows and exit. The first run checked the disk four seconds after a refresh that had not saved it (`p3warning.log`). Repeated with a confirmed new Issues result. Removing the two fixture obstructions let the next writes persist width 12 and both tabs. Actions appeared on restart with data calls blocked (`p3warning2.log`). No new save schedule.
+- [x] S1. `p3s1red.log` caught an invalid tab in the v3 file. The locked reread still owns untouched entries. Merge changed targets and tabs once and normalize the touched entries before rename (`index.mjs:14370-14407`, `index.mjs:14921-14950`). Tests cover competing stale writers, independent expected results, field precedence, deletions, empty and invalid tabs, SSH age, limits, detachment, rename failure and the next successful merge (`test/cache.test.mjs:614-706`).
+- [x] Independent review by `review_store`. S1-01 reproduced preservation failures on a locked read error and an unsupported version. Both previously reported success. The normalized save now preserves the file, pending live cache and prior base. Separate fault injection verifies rename cleanup after a successful read and the next merged write (`p3readred.log`, `p3readgreen.log`). Reran the measured comparison after repair. The pre-repair `p3bench.log` is superseded.
+
+### Cache measurements
+
+Keep S1. The median of five paired save ratios was 0.5463 at 32 × 170 rows. The S2-only control was 0.9950 there. All six controls passed the noise rule. All twelve median batch p95 comparisons met the plan's 10% or 1 ms allowance. Each A/B file matched byte for byte. This measures a synchronous local save. Network latency is separate.
+
+Private `store.mjs` generates ordered Actions/Issues/PRs/Security rows in groups of 20/10/10/0, 60/50/50/10 or 60/60/60/60. It sets target zero's Actions `lastOk`, `meta.at` and target `updatedAt` from 1798309000000 through 1798309000030, one millisecond per save. Each case uses the prior persisted base. A is the S2-only module `9250cb6fcac074c65d04117ac04d04946ca710edbaa3d49c022b0814f60afc76`. B is `a406d80c81f28ca3632e8459c8a502121fb45bf74301f5784b3736e8c5cf04dc`. Both SHA-256 digests refer to `index.mjs` on phase base `50e81bb` plus the corresponding patch.
+
+Run `node store.mjs s2` for A/A or `node store.mjs s1final` for A/B in the evidence directory with local dependencies available. `p3noise.jsonl` and `p3benchfinal.jsonl` contain every batch, row count, byte count, final timestamp and digest. `python3 summary.py p3benchfinal.jsonl experiment` computes the decision. Five paired batches alternated A/B then B/A. Each operation used five warmups and 25 timed samples. Columns show median batch p50 and nearest-rank p95.
+
+| Targets × rows | File bytes | Median paired save ratio | Save p50/p95 ms, S2 → S2 + S1 | Load p50/p95 ms, S2 → S2 + S1 |
+| --- | ---: | ---: | --- | --- |
+| 1x40 | 10584 | 0.7829 | 0.425/0.680 → 0.319/0.485 | 0.039/0.072 → 0.041/0.044 |
+| 1x170 | 41073 | 0.7460 | 0.690/0.976 → 0.583/0.848 | 0.108/0.113 → 0.108/0.114 |
+| 8x170 | 328402 | 0.5791 | 2.861/3.340 → 1.671/2.108 | 0.807/0.907 → 0.803/0.941 |
+| 32x170 | 1313552 | 0.5463 | 9.484/10.891 → 5.186/7.240 | 3.196/3.956 → 3.166/3.525 |
+| 32x240 | 1721232 | 0.5349 | 12.360/14.538 → 6.612/8.330 | 4.262/5.752 → 4.300/5.972 |
+| 1x240 | 53813 | 0.6723 | 0.959/1.184 → 0.644/0.922 | 0.145/0.215 → 0.141/0.176 |
+
+<details>
+<summary>Five paired batches in milliseconds, p50/p95</summary>
+
+| Case | Batch | Save A | Save B | Load A | Load B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1x40 | 1 | 0.450/0.753 | 0.314/0.485 | 0.057/0.072 | 0.043/0.105 |
+| 1x40 | 2 | 0.509/0.680 | 0.365/0.525 | 0.050/0.074 | 0.039/0.043 |
+| 1x40 | 3 | 0.374/0.546 | 0.293/0.383 | 0.038/0.116 | 0.037/0.039 |
+| 1x40 | 4 | 0.337/0.597 | 0.319/0.419 | 0.037/0.048 | 0.041/0.092 |
+| 1x40 | 5 | 0.425/0.713 | 0.362/0.773 | 0.039/0.042 | 0.041/0.044 |
+| 1x170 | 1 | 0.677/0.954 | 0.505/0.708 | 0.117/0.137 | 0.112/0.166 |
+| 1x170 | 2 | 0.771/0.976 | 0.634/0.848 | 0.106/0.109 | 0.110/0.163 |
+| 1x170 | 3 | 0.626/0.744 | 0.583/1.007 | 0.108/0.113 | 0.108/0.114 |
+| 1x170 | 4 | 0.690/1.143 | 0.461/0.549 | 0.105/0.111 | 0.104/0.109 |
+| 1x170 | 5 | 0.916/1.411 | 0.648/0.937 | 0.109/0.215 | 0.107/0.109 |
+| 8x170 | 1 | 2.668/3.277 | 1.545/1.846 | 0.857/1.011 | 0.807/0.941 |
+| 8x170 | 2 | 2.894/3.340 | 1.671/2.225 | 0.817/0.895 | 0.790/0.894 |
+| 8x170 | 3 | 2.910/3.668 | 1.684/2.108 | 0.807/1.103 | 0.854/1.252 |
+| 8x170 | 4 | 2.736/3.290 | 1.663/1.791 | 0.797/0.907 | 0.803/0.974 |
+| 8x170 | 5 | 2.861/3.566 | 1.854/2.554 | 0.795/0.882 | 0.787/0.886 |
+| 32x170 | 1 | 9.445/10.314 | 5.191/7.547 | 3.252/3.956 | 3.309/3.488 |
+| 32x170 | 2 | 9.484/10.891 | 5.181/7.240 | 3.196/3.517 | 3.166/3.346 |
+| 32x170 | 3 | 9.504/12.055 | 5.053/6.628 | 3.143/3.645 | 3.175/3.525 |
+| 32x170 | 4 | 9.325/10.750 | 5.214/7.562 | 3.417/4.503 | 3.145/3.861 |
+| 32x170 | 5 | 9.694/11.758 | 5.186/6.379 | 3.108/4.330 | 3.116/3.683 |
+| 32x240 | 1 | 12.781/14.627 | 6.885/8.665 | 4.492/7.226 | 4.300/5.990 |
+| 32x240 | 2 | 12.357/14.200 | 6.732/8.537 | 4.357/6.031 | 4.295/5.994 |
+| 32x240 | 3 | 12.360/13.756 | 6.612/8.330 | 4.257/4.563 | 4.331/5.072 |
+| 32x240 | 4 | 12.302/14.538 | 6.521/7.894 | 4.262/5.752 | 4.240/5.474 |
+| 32x240 | 5 | 12.977/15.694 | 6.600/8.219 | 4.220/5.050 | 4.466/5.972 |
+| 1x240 | 1 | 1.022/1.514 | 0.803/1.032 | 0.146/0.230 | 0.146/0.185 |
+| 1x240 | 2 | 0.821/1.184 | 0.606/0.820 | 0.165/0.253 | 0.147/0.197 |
+| 1x240 | 3 | 0.794/1.075 | 0.534/0.644 | 0.138/0.141 | 0.135/0.137 |
+| 1x240 | 4 | 0.959/1.532 | 0.644/1.177 | 0.145/0.213 | 0.141/0.176 |
+| 1x240 | 5 | 0.966/1.167 | 0.649/0.922 | 0.142/0.215 | 0.139/0.166 |
+
+</details>
+
+### Phase 3 verification
+
+- [x] Reviewer approved S1-01 after repair. Simplification retained one lock helper, one decoder and one merge algorithm. No format or flush cadence change. In a disposable copy `p3peer.py` replaced the locked snapshot with the stale base. `node --test --test-name-pattern='normalized stale writers' test/cache.test.mjs` failed with `Expected values to be strictly deep-equal`. The restored test passed.
+- [x] Tested `50e81bbd9d5b0b1dc652b5a418ff527926f65226+37198e5ed2dc06554e52d680e2eab0e9654b63577145a361b03ecf6936af477c` on Darwin arm64, Node 24.24.0 and npm 11.21.3. Focused runs passed 104, 31 and 4 tests (`p3final0.log` to `p3final2.log`). Lint and syntax passed. Unit 1,346 passed, efficiency 19 passed, terminal 383 passed, zero failures. Only the optional installed 0.15.2 comparison skipped. Assignment validation passed (`p3.json`). Next is collector recovery and the read-cost decision.

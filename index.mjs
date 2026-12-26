@@ -14301,23 +14301,28 @@ const PERSISTENCE_STALE_LOCK_MS = 5000;
 
 function withPersistenceLock(path, operation) {
   const lockPath = `${path}.lock`;
-  const deadline = Date.now() + PERSISTENCE_LOCK_WAIT_MS;
+  const deadline = performance.now() + PERSISTENCE_LOCK_WAIT_MS;
   let descriptor = null;
   while (descriptor === null) {
     try {
       descriptor = openSync(lockPath, "wx", 0o600);
     } catch (error) {
       if (error?.code !== "EEXIST") return { ok: false, error };
+      let reclaimed = false;
       try {
-        if (Date.now() - statSync(lockPath).mtimeMs > PERSISTENCE_STALE_LOCK_MS) {
+        const lock = lstatSync(lockPath);
+        if (!lock.isFile()) return { ok: false, error };
+        if (Date.now() - lock.mtimeMs > PERSISTENCE_STALE_LOCK_MS) {
           unlinkSync(lockPath);
-          continue;
+          reclaimed = true;
         }
-      } catch {
-        continue;
+      } catch (conflict) {
+        if (conflict?.code !== "ENOENT") return { ok: false, error: conflict };
       }
-      if (Date.now() >= deadline) return { ok: false, busy: true, error };
-      Atomics.wait(persistenceWaitCell, 0, 0, 10);
+      // A disappearing lock or repeated stale replacement spends the same budget.
+      const remaining = deadline - performance.now();
+      if (!reclaimed && remaining > 0) Atomics.wait(persistenceWaitCell, 0, 0, Math.min(10, remaining));
+      if (performance.now() >= deadline) return { ok: false, busy: true, error };
     }
   }
   try {
@@ -14362,8 +14367,10 @@ function mergeWidthPreferenceSnapshots(base, disk, next) {
   return merged;
 }
 
-function mergeDashboardCacheSnapshots(base, disk, next) {
-  const merged = isRecord(disk) ? structuredClone(disk) : {};
+function mergeDashboardCacheSnapshots(base, disk, next, { normalized = false } = {}) {
+  // The writer just decoded a private snapshot under the lock. Untouched
+  // entries already meet the cache limits and cannot alias the live pane.
+  const merged = isRecord(disk) ? (normalized ? { ...disk } : structuredClone(disk)) : {};
   const base_ = isRecord(base) ? base : {};
   const next_ = isRecord(next) ? next : {};
   for (const target of new Set([...Object.keys(base_), ...Object.keys(next_)])) {
@@ -14376,10 +14383,10 @@ function mergeDashboardCacheSnapshots(base, disk, next) {
     const baseEntry = isRecord(base_[target]) ? base_[target] : {};
     const diskEntry = isRecord(merged[target]) ? merged[target] : {};
     const nextEntry = isRecord(next_[target]) ? next_[target] : {};
-    const mergedEntry = structuredClone(diskEntry);
+    const mergedEntry = { ...diskEntry };
     const baseTabs = isRecord(baseEntry.tabs) ? baseEntry.tabs : {};
     const nextTabs = isRecord(nextEntry.tabs) ? nextEntry.tabs : {};
-    const mergedTabs = isRecord(mergedEntry.tabs) ? mergedEntry.tabs : {};
+    const mergedTabs = isRecord(mergedEntry.tabs) ? { ...mergedEntry.tabs } : {};
     for (const tabKey of new Set([...Object.keys(baseTabs), ...Object.keys(nextTabs)])) {
       if (samePersistedValue(baseTabs[tabKey], nextTabs[tabKey])) continue;
       if (Object.hasOwn(nextTabs, tabKey)) mergedTabs[tabKey] = nextTabs[tabKey];
@@ -14393,7 +14400,9 @@ function mergeDashboardCacheSnapshots(base, disk, next) {
       if (Object.hasOwn(nextEntry, field)) mergedEntry[field] = nextEntry[field];
       else delete mergedEntry[field];
     }
-    merged[target] = mergedEntry;
+    const entry = normalized ? normalizeDashboardCacheEntry(mergedEntry) : mergedEntry;
+    if (normalized && (!target || !entry)) delete merged[target];
+    else merged[target] = entry;
   }
   return merged;
 }
@@ -14917,10 +14926,12 @@ function saveDashboardCache(path, cache, { normalized = false, base = null } = {
     return withPersistenceLock(path, () => {
       let tempPath = null;
       try {
-        const disk = base === null ? {} : loadDashboardCache(path, "").cache;
+        const disk = base === null ? null : loadDashboardCache(path, "");
+        // An unreadable snapshot is not an empty store. Keep the prior base for retry.
+        if (normalized && disk?.error) return { ok: false, error: disk.error };
         const merged = base === null
           ? cache
-          : limitDashboardCache(mergeDashboardCacheSnapshots(base, disk, cache));
+          : limitDashboardCache(mergeDashboardCacheSnapshots(base, disk.cache, cache, { normalized }));
         dashboardCacheTempSequence += 1;
         tempPath = `${path}.${process.pid}.${Date.now()}.${dashboardCacheTempSequence}.tmp`;
         writeFileSync(tempPath, serializeDashboardCache(merged, { normalized }), {
@@ -14929,7 +14940,7 @@ function saveDashboardCache(path, cache, { normalized = false, base = null } = {
           flag: "wx",
         });
         renameSync(tempPath, path);
-        return { ok: true, persisted: normalizeDashboardCache(merged) };
+        return { ok: true, persisted: normalized && base !== null ? merged : normalizeDashboardCache(merged) };
       } catch (error) {
         if (tempPath !== null) {
           try {

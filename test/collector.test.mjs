@@ -738,12 +738,24 @@ test("COL-07: pre-data canonical identity persists provider ownership across res
     ],
   });
   let firstProduces = 0;
-  const first = createCollectorAcquisitionRuntime({
+  const start = () => createCollectorAcquisitionRuntime({
     config, pathOptions: { env: { XDG_CONFIG_HOME: root }, platform: "linux" },
     resolveProvider: async () => IDENTITY,
     resolveTargetIdentity: async () => ({ id: "R_1", nameWithOwner: "acme/widget" }),
     async produce({ markStarted }) { firstProduces += 1; await markStarted(); return publication(); },
   });
+  const blockedPath = join(root, "gh-glance", "collector-ownership-v1.json");
+  mkdirSync(blockedPath + ".lock", { recursive: true, mode: 0o700 });
+  const blocked = start();
+  try {
+    const hold = await new Promise((resolve) => blocked.subscribe({ target: config.targets[0], resource: "issues",
+      demand: { active: true, background: true, floorMs: 5000, pages: 1 }, onSnapshot: resolve, onHold: resolve }));
+    assert.equal(hold, "disconnected");
+    assert.equal(firstProduces, 0);
+    assert.equal(existsSync(blockedPath), false);
+  } finally { await blocked.close(); }
+  rmSync(blockedPath + ".lock", { recursive: true });
+  const first = start();
   await new Promise((resolve) => first.subscribe({ target: config.targets[0], resource: "issues",
     demand: { active: true, background: true, floorMs: 5000, pages: 1 }, onSnapshot: resolve, onHold() {} }));
   await first.close();
