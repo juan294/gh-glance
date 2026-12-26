@@ -18859,7 +18859,9 @@ function createUpdateStore({ path = updateStatePath(), uuid = randomUUID, observ
 // count as fresh, and never hold a request back.
 
 const UPDATE_WAKE_MS = 60 * 60_000;
-const UPDATE_MENU_MS = 3_000;
+// Longer than GOVERNOR_PHASE_WINDOW_MS, which can hold back the first request of
+// a pane, plus the time for GitHub to answer it.
+const UPDATE_MENU_MS = 8_000;
 
 const sameLocalDay = (left, right) => new Date(left).toDateString() === new Date(right).toDateString();
 
@@ -19117,7 +19119,7 @@ function createUpdateController({ target, status = () => ({ ready: false, fault:
     void remind();
   }
 
-  // The one automatic menu of a pane: only within three seconds of the first
+  // The one automatic menu of a pane: only within eight seconds of the first
   // frame, before any input, and on a tab that already showed a confirmed answer.
   async function remind() {
     if (!menuPossible) return;
