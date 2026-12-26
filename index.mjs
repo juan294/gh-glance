@@ -12975,6 +12975,8 @@ Environment:
   GH_GLANCE_UPDATES=notify  Check once a day, but show only the notice
   GH_GLANCE_UPDATES=manual  Check only when you press U
   GH_GLANCE_UPDATES=off     Never ask npm for the latest version
+  GH_GLANCE_UPDATE_MOUSE=1  Click the update notice, links and choices; the
+                            terminal then needs a modifier to select text
   GH_GLANCE_ICONS=unicode   Unicode status glyphs and text row substitutes
   GH_GLANCE_ICONS=ascii     ASCII-only status and row icons
   GH_GLANCE_NO_ANIMATION=1  Stop motion; semantic status words remain
@@ -13369,6 +13371,10 @@ const PASTE_END = "\x1b[201~";
 // limit, because a slow paste stays a paste, and only a partial delimiter is
 // kept, never the pasted text. After a call, `scan.pasted` says whether that
 // chunk held any part of a paste and `scan.pasteOpen` whether one is unfinished.
+// `scan.rest` names what the chunk held beside complete reports: null for
+// nothing, "unfinished" for the start of one more report, and "other" for keys,
+// text or a paste. `scan.stalled` says that such a start from an earlier chunk
+// never became a report, so it was a key.
 function createTerminalReportScanner() {
   let pending = "";
   let pendingAt = 0;
@@ -13376,11 +13382,14 @@ function createTerminalReportScanner() {
   let partial = "";
 
   function scanText(chunk, nowMs) {
-    const text = (nowMs - pendingAt <= TERMINAL_REPORT_PENDING_MS ? pending : "") + chunk;
+    scan.stalled = pending !== "" && nowMs - pendingAt > TERMINAL_REPORT_PENDING_MS;
+    const text = (scan.stalled ? "" : pending) + chunk;
     // No report terminator is a prefix character, so a prefix at the end of
     // the text always lies after the last complete report.
     pending = TERMINAL_REPORT_PREFIX.exec(text)?.[0] ?? "";
     pendingAt = nowMs;
+    const rest = text.replace(TERMINAL_REPORT, "");
+    if (rest) scan.rest = rest === pending ? "unfinished" : "other";
     return Array.from(text.matchAll(TERMINAL_REPORT), (match) => match[1]
       ? { type: "mouse", input: `[${match[1]}` }
       : { type: match[2] === "I" ? "focus-in" : "focus-out" });
@@ -13392,6 +13401,8 @@ function createTerminalReportScanner() {
     let from = 0;
     let unread = partial.length; // the partial delimiter was read as text when it arrived
     scan.pasted = inPaste;
+    scan.rest = null;
+    scan.stalled = false;
     for (;;) {
       const at = text.indexOf(inPaste ? PASTE_END : PASTE_START, from);
       const end = at === -1 ? text.length : at;
@@ -13407,6 +13418,7 @@ function createTerminalReportScanner() {
     while (size > 0 && !text.endsWith(next.slice(0, size))) size -= 1;
     partial = next.slice(0, size);
     scan.pasteOpen = inPaste;
+    if (scan.pasted) scan.rest = "other";
     return reports;
   }
   return scan;
@@ -13419,16 +13431,16 @@ function createTerminalReportScanner() {
 // Proxy. The tap adds no listener and holds no byte, so when Ink stops reading
 // (terminal handoff, exit) it sees nothing and a child process loses nothing.
 //
-// `onActivity` hears of every chunk that holds more than focus reports for this
-// pane gaining focus, and hears of it before anything handles that chunk.
-function observeTerminalReports(stdin, onReport, now = () => performance.now(), onActivity = () => {}) {
+// `onRead` hears of every chunk before anything handles it: `active` unless it
+// only told that this pane gained focus, `rest` and `stalled` from the scanner.
+function observeTerminalReports(stdin, onReport, now = () => performance.now(), onRead = () => {}) {
   const scan = createTerminalReportScanner();
   const read = (...args) => {
     const chunk = stdin.read(...args);
     if (chunk !== null) {
       const text = typeof chunk === "string" ? chunk : chunk.toString("latin1");
-      if (text.replaceAll("\x1b[I", "") !== "") onActivity();
       const reports = scan(text, now());
+      onRead({ active: text.replaceAll("\x1b[I", "") !== "", rest: scan.rest, stalled: scan.stalled });
       if (scan.pasted) reports.unshift({ type: "paste", open: scan.pasteOpen });
       for (const report of reports) {
         try {
@@ -13591,8 +13603,75 @@ function sameElementMetrics(left, right) {
   );
 }
 
-function shouldEnableMouseReporting({ interactive, widthMode }) {
-  return Boolean(interactive && widthMode);
+function shouldEnableMouseReporting({ interactive, widthMode, updateTarget }) {
+  return Boolean(interactive && (widthMode || updateTarget));
+}
+
+// Clicks on what the app offers about an update: the notice, and in its panel
+// the links and choices. Off unless asked for, because a terminal that reports
+// the mouse no longer selects text or scrolls with it.
+const updateMouseEnabled = (env = process.env) => env.GH_GLANCE_UPDATE_MOUSE?.trim() === "1";
+
+// Turns mouse reports into clicks on `targets`, a set of { id, box() } that the
+// drawn components fill. A click is a press and a release of the plain left
+// button inside one box, and `run(id)` does what the key for it does. `scene()`
+// names everything that the targets depend on: a click needs it unchanged from
+// press to release, and on the screen. Every other input in between ends the
+// click.
+//
+// A click can move the targets, and then the next press of a double click is
+// above one that the user did not choose. So a run of quick clicks on one row
+// counts once, until a key or a pause.
+const DOUBLE_CLICK_MS = 500;
+
+function createUpdateClicks({ targets = new Set(), scene, run, now = () => performance.now() }) {
+  let pressed = null;
+  let painted = null;
+  let rest = null;
+  let last = null;
+
+  function hit({ x, y }) {
+    if (scene() !== painted) return null;
+    for (const { id, box } of targets) {
+      const metrics = box();
+      if (metrics && x >= metrics.x && x < metrics.x + metrics.width &&
+          y >= metrics.y && y < metrics.y + metrics.height) return { id, metrics };
+    }
+    return null;
+  }
+
+  return {
+    targets,
+    // Called after a frame was written.
+    paint() {
+      const shown = scene();
+      if (shown !== painted) pressed = null;
+      painted = shown;
+    },
+    cancel() { pressed = null; },
+    // Called for every read, before the reports in it.
+    read(held) {
+      rest = held.rest;
+      if (rest === "other" || held.stalled) pressed = last = null;
+    },
+    report(input) {
+      const began = pressed;
+      pressed = null;
+      const event = input.startsWith("[<0;") ? parseSgrMouse(input) : null;
+      if (!event || rest === "other") return;
+      const found = hit(event);
+      if (event.action === "press") {
+        const again = last?.y === event.y && now() - last.at < DOUBLE_CLICK_MS;
+        if (again) last.at = now();
+        pressed = again ? null : found;
+      // An unfinished report can still turn out to be the Escape key.
+      } else if (rest === null && began && found && began.id === found.id &&
+          sameElementMetrics(began.metrics, found.metrics)) {
+        last = { y: event.y, at: now() };
+        run(found.id);
+      }
+    },
+  };
 }
 
 // ---------- Panel frame ----------
@@ -18525,11 +18604,11 @@ function updatePanelContent({ state, running = version, latest = null, checkedAt
     return [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join(":");
   };
   const text = (value, tone = null, indent = 0) => ({ text: value, tone, indent });
-  // A line that names an action also enables it.
-  const action = (id, label = UPDATE_ACTIONS[id].label) => ({ ...text(`${UPDATE_ACTIONS[id].key} ${label}`), id });
-  const again = fault ? "Check from this pane only" : UPDATE_ACTIONS.retry.label;
-  const retry = retryAt === null ? action("retry", again)
-    : text(`r ${again} after ${clock(Math.ceil(retryAt / 1000) * 1000)}`);
+  // A line that names an action also enables it, and can be clicked.
+  const action = (id) => ({ ...text(`${UPDATE_ACTIONS[id].key} ${UPDATE_ACTIONS[id].label}`), id });
+  const again = `r ${fault ? "Check from this pane only" : UPDATE_ACTIONS.retry.label}`;
+  const retry = text(retryAt === null ? again : `${again} after ${clock(Math.ceil(retryAt / 1000) * 1000)}`);
+  const actions = retryAt === null ? ["retry"] : [];
   const said = [
     ...(notice ? [text(notice.text, "attention"), ...(notice.url ? [text(notice.url)] : [])] : []),
     ...(unsaved ? [text("Reminder not saved. Retry or Esc to close.", "attention")] : []),
@@ -18560,11 +18639,10 @@ function updatePanelContent({ state, running = version, latest = null, checkedAt
       text(`You have v${running}.`), text("This pane shows the answer when it arrives.")]);
     case "copied": return result("Command copied", "ok", [text(installation.command, "command", 2)]);
     case "failed": return result("Update check unavailable", "attention", [
-      ...(reason ? [text(reason)] : []), ...(fault ? broken : [retry])]);
+      ...(reason ? [text(reason)] : []), ...(fault ? broken : [retry])], { actions });
     default: break;
   }
   const stale = reason ? [text(`Checked at ${clock(checkedAt)}. The last check failed: ${reason}`, "attention")] : [];
-  const actions = retryAt === null ? ["retry"] : [];
   if (state === "current") {
     return result("Up to date", "ok", [text(versions), ...stale, action("notes"), ...broken], { actions });
   }
@@ -18615,11 +18693,12 @@ function updatePanelLayout(content, { width, height, page = 0, selected = null }
   const { choices, actions, latest, command } = content;
   const index = Math.max(0, choices.findIndex(({ id }) => id === selected));
   const gap = width > UPDATE_MIN_WIDTH ? " " : "";
-  const choiceLine = ({ id, label }, at) => ({ id, tone: at === index ? "selected" : null,
-    text: `${at === index ? ">" : " "}${gap}${label}` });
-  const wrapped = content.details.flatMap(({ text, tone, indent }) => {
+  // A line with an `id` can be clicked, apart from the marker in front of it.
+  const choiceLine = ({ id, label }, at) => ({ id, marker: `${at === index ? ">" : " "}${gap}`, text: label,
+    tone: at === index ? "selected" : null });
+  const wrapped = content.details.flatMap(({ text, tone, indent, id }) => {
     const margin = width >= 40 ? indent : 0;
-    return text ? wrapUnclippedText(text, width - margin).map((line) => ({ text: " ".repeat(margin) + line, tone }))
+    return text ? wrapUnclippedText(text, width - margin).map((line) => ({ text: " ".repeat(margin) + line, tone, id }))
       : [{ text: "", tone }];
   });
   const compact = wrapped.filter(({ text }) => text);
@@ -19267,6 +19346,13 @@ function createUpdateController({ target, status = () => ({ ready: false, fault:
       }
       return true;
     },
+    // A click on a visible action does what its key does, and leaves a choice
+    // selected, so that Enter repeats it after a failure.
+    click(id) {
+      if (!panel || panel.saving || panel.copied || !offered(id)) return;
+      if (!panel.busy && painted.choices.some((choice) => choice.id === id)) panel.choice = id;
+      act(id);
+    },
     // Called once after the first frame, which opens the time for the automatic
     // menu, and then when what target() or status() reports may have changed.
     // Repository setup has its own prompt and keys, so the panel gives way to it.
@@ -19311,6 +19397,26 @@ const UPDATE_TONES = {
   command: { bold: true },
   selected: { color: TITLE_COLOR, bold: true },
 };
+
+// A box as wide as the text of one update action, so that a click on it can be
+// told from a click beside it. It is a target only while it is drawn. Without
+// `targets` nothing can be clicked, and the text stays as it is.
+function UpdateTarget({ id, targets, children }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!targets) return;
+    const target = { id, box: () => ref.current && measureElement(ref.current) };
+    targets.add(target);
+    return () => { targets.delete(target); };
+  }, [id, targets]);
+  return targets ? e(Box, { ref, flexShrink: 0 }, children) : children;
+}
+
+function UpdateLine({ text, tone, id, marker = "", targets }) {
+  const drawn = (value) => e(Text, { wrap: "truncate-end", ...UPDATE_TONES[tone] }, value);
+  if (!id || !targets) return drawn(marker + text || " ");
+  return e(Box, { flexDirection: "row" }, marker && drawn(marker), e(UpdateTarget, { id, targets }, drawn(text)));
+}
 
 function updatePanelHints({ actions, choices, pages, selected }) {
   return [
@@ -20275,6 +20381,7 @@ function StatusBar({
   canOpen = false,
   canResize = false,
   update = false,
+  updateTargets,
 }) {
   // Width mode owns the whole bar, so coordination detail is deliberately not
   // shown here. This state is transient and explicitly entered; the active-tab
@@ -20354,7 +20461,8 @@ function StatusBar({
     ...layout.optionalHints.flatMap((hint, index) => renderHint(hint, index, "optional")),
     (layout.version || layout.notice) && e(Box, { flexGrow: 1 }),
     layout.version && e(Text, { key: "version", dimColor: true, wrap: "truncate-end" }, layout.version),
-    layout.notice && e(Text, { key: "update", color: OK }, layout.notice.text),
+    layout.notice && e(UpdateTarget, { key: "update", id: "open", targets: updateTargets },
+      e(Text, { color: OK }, layout.notice.text)),
     layout.notice?.version && e(Box, { key: "update-version", marginLeft: 1, flexShrink: 0 },
       e(Text, { dimColor: true }, layout.notice.version)),
   );
@@ -21835,6 +21943,24 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
     terminalReports.on("paint", updates.paint);
     return () => terminalReports.off("paint", updates.paint);
   }, [terminalReports, updates]);
+  // Null when clicks are off, which is settled at the start. Nothing is then
+  // drawn, measured or heard for them.
+  const updateSceneRef = useRef(null);
+  const [updateClicks] = useState(() => interactive && !screenReader && updateMouseEnabled() ? createUpdateClicks({
+    scene: () => updateSceneRef.current,
+    run: (id) => id === "open" ? inOrdinaryTab() && updates.open() : updates.click(id),
+  }) : null);
+  // What a click depends on. Animation in the frame is not part of it.
+  updateSceneRef.current = updateClicks && JSON.stringify([cols, rows, updateView ?? updates.notice()]);
+  useEffect(() => {
+    if (!updateClicks) return;
+    terminalReports.on("paint", updateClicks.paint);
+    terminalReports.on("read", updateClicks.read);
+    return () => {
+      terminalReports.off("paint", updateClicks.paint);
+      terminalReports.off("read", updateClicks.read);
+    };
+  }, [terminalReports, updateClicks]);
   function handleTerminalFocusIn() {
     const revalidate = focusRevalidateRef.current;
     if (!revalidate || notificationsOpenRef.current || remoteSetupRef.current) return;
@@ -21862,17 +21988,14 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
     fullHeaderVisible: false,
   });
 
+  // Width mode needs the mouse, and so does a visible update target. Which one
+  // of them does can change in one step, so this follows every commit and the
+  // lifecycle writes only when the answer changes.
   useEffect(() => {
-    if (!shouldEnableMouseReporting({ interactive, widthMode })) {
-      disableMouseReporting();
-      return;
-    }
-    enableMouseReporting();
-    return () => {
-      dragRef.current = null;
-      disableMouseReporting();
-    };
-  }, [interactive, widthMode]);
+    if (shouldEnableMouseReporting({ interactive, widthMode, updateTarget: updateClicks?.targets.size > 0 })) enableMouseReporting();
+    else disableMouseReporting();
+  });
+  useEffect(() => () => { disableMouseReporting(); }, []);
 
   // Focus reporting stays on for the whole interactive session; width mode and
   // every view consume the tokens before any key binding sees them.
@@ -22167,11 +22290,15 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
       // open it can also deliver an Escape from it later, from a timer.
       pasteRef.current = { open: report.open, reading: true };
       queueMicrotask(() => { pasteRef.current.reading = false; });
+    } else if (report.type === "mouse" && updateClicks && !resizeRef.current.active) {
+      updateClicks.report(report.input);
     } else if (report.type === "mouse") {
       const mouse = parseSgrMouse(report.input);
       if (mouse) handleSgrMouse(mouse);
     } else if (report.type === "focus-in") {
       handleTerminalFocusIn();
+    } else if (report.type === "focus-out") {
+      updateClicks?.cancel();
     }
   };
   useEffect(() => {
@@ -25265,8 +25392,8 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
       showHelp &&
         (helpPages[visibleHelpPage] ?? [])
           .map((line, i) => e(Text, { key: `help${i}`, wrap: "truncate-end" }, line)),
-      updateView && updateView.lines.map(({ text, tone }, index) =>
-        e(Text, { key: `update:${index}`, wrap: "truncate-end", ...UPDATE_TONES[tone] }, text || " ")),
+      updateView && updateView.lines.map((line, index) =>
+        e(UpdateLine, { key: `update:${index}`, ...line, targets: updateClicks?.targets })),
       !covered && notificationView &&
         notificationView.lines.map((line, index) => e(Text, {
           key: `notification:${index}`, wrap: "truncate-end", dimColor: line.dim,
@@ -25354,6 +25481,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
       remoteSetup: notificationsOpen ? false : remoteSetup,
       feature: updateView ?? (notificationsOpen ? null : attentionView ?? ciView ?? focus),
       update: updateView === null && inOrdinaryTab() && updates.notice() !== null,
+      updateTargets: updateClicks?.targets,
       widthMode: resizeRef.current.active,
       widthColumn: selectedWidthColumn,
       widthSaveError,
@@ -25612,7 +25740,10 @@ if (IS_MAIN && !runtime.headlessMode) {
     incrementalRendering: true,
     onRender: () => terminalReports.emit("paint"),
     stdin: observeTerminalReports(process.stdin, (report) => terminalReports.emit("report", report), undefined,
-      () => { terminalReports.touched = true; }),
+      (held) => {
+        if (held.active) terminalReports.touched = true;
+        terminalReports.emit("read", held);
+      }),
   });
   // Ink's q/Esc/Ctrl+C exit unmounts directly rather than calling unmountApp.
   // Only close the identity coordinator after that actual application exit,
@@ -25682,6 +25813,8 @@ export {
   emptyUpdateState, createUpdateStore, nextLocalMidnight, updateCheckDue, claimUpdateCheck,
   finishUpdateCheck, claimUpdateReminder, answerUpdateReminder, detectInstallation, runDesktopHelper, clipboardCommand, updatePanelContent, updatePanelLayout, updatePanelHints,
   createUpdateController,
+  createUpdateClicks,
+  updateMouseEnabled,
   focusDisclosureLines, focusSemanticRows, focusSemanticCoverage,
   JEV_MODEL, JEV_QUESTION_VERSION, withoutJevCredential, classifyJevProbability, validateJevResponse, buildFocusJevRequest, createJevSession,
   CI_QUESTION_VERSION, CI_OBSERVATION_CATEGORIES, prepareCiSpans, buildCiQuestions, validateCiObservations,

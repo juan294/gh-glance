@@ -1747,7 +1747,7 @@ test("anything but a report that the pane gained focus counts as input, before i
   const chunks = ["\x1b[I", "\x1b[I\x1b[I", null, "j", "\x1b[O", "\x1b[<65;3;4M", "\x1b[200~x\x1b[201~", "\x1b", Buffer.from("k")];
   const seen = [];
   const tapped = observeTerminalReports({ read: () => chunks.shift() }, (report) => seen.push(report.type), () => 0,
-    () => seen.push("activity"));
+    ({ active }) => { if (active) seen.push("activity"); });
   const read = () => { seen.length = 0; tapped.read(); return [...seen]; };
   assert.deepEqual([read(), read(), read()], [["focus-in"], ["focus-in", "focus-in"], []]);
   assert.deepEqual([read(), read(), read()], [["activity"], ["activity", "focus-out"], ["activity", "mouse"]]);

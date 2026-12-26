@@ -344,6 +344,8 @@ Below the command the panel offers three answers. They apply to all your panes, 
 | `↑` / `↓` or `j` / `k` | Choose an action, when there are several |
 | `Esc` | Return to the tab as you left it |
 
+With `GH_GLANCE_UPDATE_MOUSE=1` you can also click the notice in the footer, and in the panel the release notes, the installation guide and the visible choices. A click does what the key does. It is off by default, because the terminal reports the mouse to gh-glance while one of these is visible: to select text you then need the terminal's bypass modifier, commonly `Shift`, and the wheel does not move the list. Nothing else becomes clickable, and linear screen-reader output keeps the mouse off.
+
 Copy uses `pbcopy` on macOS, `wl-copy` on Wayland and `xclip` on X11, always on the machine that runs gh-glance. Without one of them, or when you work over SSH, select the command in the panel. After you upgrade, restart your panes and run `gh-glance --version`: a running pane keeps the version it started with.
 
 | Setting | Effect |
@@ -434,15 +436,16 @@ line such as:
 Width: BRANCH 14  Tab select  <- -> resize  r reset  Esc done
 ```
 
-After pressing `w`, you can also left-drag a visible `│` header grip. Mouse
-reporting is enabled only while width mode owns the input, so a click outside
-that mode does not enter it. Releasing the button, including outside the header,
-ends the drag. Row clicking, hover behavior, and pointer-shape changes are not
-supported.
+After pressing `w`, you can also left-drag a visible `│` header grip. A grip
+works only while width mode owns the input, so a click outside that mode does
+not enter it. Releasing the button, including outside the header, ends the
+drag. Row clicking, hover behavior, and pointer-shape changes are not supported.
 
 While width mode is active, terminal-native text selection may require your
 terminal's mouse-reporting bypass modifier, commonly `Shift`. Outside width
-mode, gh-glance leaves mouse reporting disabled.
+mode, gh-glance leaves mouse reporting disabled, unless you set
+`GH_GLANCE_UPDATE_MOUSE=1` and the [update notice](#checking-for-updates), or a
+link or choice of its panel, is visible.
 
 The cursor tracks the *item*, not the row position, so it stays on what you
 selected as new rows arrive above it. `Enter` works on Actions, Issues and Pull
@@ -721,6 +724,7 @@ Environment variables work too, and the flags take precedence:
 | `GH_GLANCE_REFRESH=<seconds>` | Sets the minimum interval for ordinary timed polls in every pane in the shell, from 2 to 3600 seconds. `--refresh` takes precedence. See [Rate limit](#rate-limit). |
 | `GH_GLANCE_GITHUB_STATUS=off` | Turn off the GitHub platform status check in Events. An `http(s)` URL instead points it at another Statuspage `summary.json` endpoint. Any other value also turns it off and says so in the view. |
 | `GH_GLANCE_UPDATES=prompt` / `notify` / `manual` / `off` | How gh-glance looks for a newer version of itself. The default is `prompt`. See [Checking for updates](#checking-for-updates). |
+| `GH_GLANCE_UPDATE_MOUSE=1` | Click the update notice, and the links and choices of its panel. Any other value leaves it off. See [Checking for updates](#checking-for-updates). |
 | `GH_GLANCE_ICONS=unicode` | Unicode status glyphs and single-cell text substitutes for Nerd Font row icons |
 | `GH_GLANCE_ICONS=ascii` | ASCII-only status and row icons |
 | `GH_GLANCE_NO_ANIMATION=1` | Stop status and run-state motion. Semantic words such as Watching, Checking, and Paused still report what is happening. |
@@ -1173,8 +1177,9 @@ monitor makes no GitHub request or coordination write.
   has its own breakpoint and drops to bare keys (`↑↓ Ent r q`) rather than
   truncating.
 - **Mouse reporting lifecycle.** Interactive sessions enable terminal mouse
-  reporting only after `w` enters width mode, and disable it when that mode or
-  the app exits. See [Adjusting column widths](#adjusting-column-widths) for
+  reporting only after `w` enters width mode, or with `GH_GLANCE_UPDATE_MOUSE=1`
+  while the update notice or a link or choice of its panel is visible. They
+  disable it when neither is the case and when the app exits. See [Adjusting column widths](#adjusting-column-widths) for
   text-selection behavior while it is active.
 - Issues and pull requests are fetched 50 at a time, up to 150 rows. Scrolling
   within ten rows of what is loaded acquires the next page; a tab nobody scrolls

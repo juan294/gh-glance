@@ -1,5 +1,7 @@
 # Phase 3. Add opt-in clicks without changing default selection
 
+**Implemented, 26 December 2026.** Evidence, review findings and deviations: [implementation notes](../2026-12-26-update-notifications-notes.md).
+
 [Master plan](../2026-12-26-update-notifications.md) · Depends on accepted [phase 2](phase-2.md). Keep all network, reminder, keyboard and installation decisions unchanged.
 
 **Outcome.** The default user selects terminal text normally and opens Updates with `U`. A user who starts the app with `GH_GLANCE_UPDATE_MOUSE=1` can click the notice, the Release notes link and visible choices. The terminal may then require its selection bypass modifier while reporting is active. Include the installation guide when it replaces Copy. No row, unrelated link, background area or hidden choice becomes clickable.

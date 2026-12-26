@@ -159,6 +159,90 @@ Candidate `index.mjs` SHA-256 `f508b9f10b4b432a4cb963377c36b4c8390dcec34b6a4c8b8
 
 The skipped test is the same one as in phase 1. A first run of the gates on the same `index.mjs` stopped at the terminal tests on Node 22 with 38 passed and 1 failed (finding P2-13). Only the tests changed after that, and every gate was repeated from the start.
 
+## Phase 3. Clicks on request
+
+### Decisions that explain the code
+
+- **Off means absent.** `App` creates the click tracker once at the start, and only with `GH_GLANCE_UPDATE_MOUSE=1`, an interactive terminal and no linear reader output. Without it no box is added to the frame, nothing is measured and no listener is registered.
+- **Drawn boxes are the targets.** Each clickable text is an `UpdateTarget` with a box of its own that is measured when a report arrives. The cells before a choice, the version in the footer and empty cells belong to no target.
+- **The scene.** A click needs the same content, page, version and dimensions from press to release, and that content must already be on the screen. An animation does not end it.
+- **What a read held.** The scanner reports whether a read also held keys, text or a paste (`rest`), and whether an earlier start of a report turned out to be a key (`stalled`). The click tracker decides what that means. All bytes still reach Ink.
+- **One demand for the mouse.** One effect after each commit asks whether width mode or a drawn target needs the mouse. The existing lifecycle writes only when the answer changes, so the notice and its panel share one switch.
+- **A run of quick clicks on one row counts once.** A click can move the choices, for example when "Copying the command" adds a line, so the next press of a double click could be above a choice that the user did not choose. Each press within 500 ms of the last one on that row does nothing and extends the run. A key ends it.
+
+### Consumer sweep
+
+The three searches return 149, 359 and 143 lines. Every new line in `index.mjs` belongs to the click tracker, its targets or the shared demand for the mouse. No unexpected reader was found.
+
+### Review findings
+
+One fresh independent reviewer for this phase. It asked for changes in its first and third pass, and approved the final code.
+
+| ID | Severity and finding | Disposition |
+| --- | --- | --- |
+| P3-1 | Medium. A double click on Copy could run "Remind me tomorrow" or "Skip this version", because the first click moved the choices and a slow helper kept the panel open. | Fixed with the rule for quick clicks above. The reviewer proposed the same cell; the row was chosen, because a double click can slip sideways. Tests: one unit test and "a second click right after the first one never runs a choice that moved there". |
+| P3-2 | Low. Without the setting, reader output had two spaces in the lines of the panel. | Fixed. Without the setting each line is one text again. The same cause existed in the phase 2 notice and was fixed there. |
+| P3-3 | Low. The terminal test of a mixed read could not fail. | Fixed. It now presses on "Skip this version" and reads the saved record. |
+| P3-4 | Low. Two guards had no test. | Fixed. Tests: a width drag with the setting on, and "a click while an answer waits for the lock changes nothing". |
+| P3-5 | Low. A resize away and back during a click still clicked. | Fixed. Painting changed content ends the click. |
+| P3-6 | Low. A click on Copy during another helper moved the selection without showing it. | Fixed. Test: "a click on Copy while a helper runs does not move the selection". |
+| P3-7 | Low. One sentence in the manual was too narrow, and one test compared a number with itself. | Fixed. The mouse is off during the confirmation of a copy on purpose: nothing can be clicked then, and the contract ties the mouse to a visible target. |
+| P3-8 | Low. Five quick clicks still reached the moved choice, because the half second was not extended. | Fixed. |
+| P3-9 | Low. The test "Retry stays a key" used a state in which Retry was not enabled. | Fixed. It now uses a damaged record, where `r` works and a click does not. |
+| P3-10 | Low, left to the author. A double click on Release notes could open two browser tabs. | Changed. The rule for quick clicks no longer looks at the target, which also made it shorter. |
+| P3-11 | Medium. The new rule also blocked a click after `Esc`, which an existing terminal test needs. | Fixed. A key, text or paste ends the run. Without that, the terminal test and a unit test fail. |
+
+### Simplify review
+
+Four report-only reviewers covered reuse, simplification, efficiency and depth.
+
+**Applied.** The setting is read once, at the start. The tracker owns its targets. A line without clicks is one text. The Retry line names no action, so a special case for keys disappeared. A click on the notice checks the same tab rule as `U`. A second effect that cleared the width drag was redundant and was removed. The click tests share one helper.
+
+**Not applied, with reasons.**
+
+- One mouse parser for clicks and width drags. It would accept a release coded as a drag, which the contract refuses.
+- Removing the `panel.copied` check in `click`. It covers the time between a finished copy and its frame.
+- One callback for each read instead of two. It would rewrite accepted phase 1 code and its tests.
+- A ref callback in `UpdateTarget`, and one string to compare press and release. Neither is shorter or clearer.
+- `onRead` inside a `try`. Its only listeners cannot throw.
+- Computing the notice once for each render. The efficiency reviewer found no measurable cost.
+- Demand cases in `test/runtime-remediation.test.mjs`. That file is outside the owned files, and the terminal tests cover the same behavior.
+
+### Wrong edits that must fail
+
+| Wrong edit | Test that fails |
+| --- | --- |
+| A click runs on press (required by the plan) | "a click with anything else in it does nothing, and the next one works" and four unit tests |
+| No rule for quick clicks | "a run of quick clicks on one row counts once, also when the targets move" and "a second click right after the first one never runs a choice that moved there" |
+| Keys in the same read are ignored, at press or at release | "anything but a plain left click on one target ends the click" |
+| Content that is not on the screen can be clicked | "a click needs the same target, in the same place, on a screen that did not change" |
+| Changed content does not end a click | the same test |
+| A target is one cell too wide | "a click runs on release, on every cell of the target and on no cell beside it" |
+| The setting is not needed | "without the setting no click is asked for or acted on, and width mode keeps its drags" |
+| The tracker takes the reports of width mode | "mouse reporting follows the views and writes nothing while the pane is idle" |
+| A key does not end the run | the same unit test, and "a click on the notice opens what U opens, and only a click on the label does" |
+| A click starts a second helper | "clicks on the choices and the notes do what their keys do". This proof first passed with the wrong edit, because the progress line had moved the link away from the pointer. The test now finds the link again. |
+| The Retry line can be clicked | "without a command the link and the choice both open the guide, and Retry stays a key" |
+| Boxes are drawn without the setting | "the panel is complete with linear reader output" |
+
+### Gates
+
+Candidate `index.mjs` SHA-256 `6b8bf584141f80a6f5573ec98ae4b9ef6a4f966e9c43687419942a21e91025d0`. All gates ran one after another on 26 December 2026 between 14:35 and 16:20, on an unchanged worktree.
+
+| Gate | Result |
+| --- | --- |
+| `npm run lint`, `node --check index.mjs` | exit 0 |
+| `npm test` | 1,324 passed, 0 failed |
+| `npm run test:efficiency` | 19 passed, 0 failed |
+| Update tests, Node 24.23.0 | 115 fast and 52 terminal tests passed |
+| Update tests, Node 22.22.2 | 115 fast and 52 terminal tests passed |
+| Packed product | 52 passed, 0 failed |
+| First paint against the baseline, five pairs | median 133 ms for the baseline, 134 ms for the candidate, within the allowance |
+| Ordinary screens against the baseline | 20 of 20 identical |
+| `npm run test:pty`, private npm cache | 366 passed, 0 failed, 1 skipped |
+
+The skipped test is the same one as in phase 1.
+
 ## Deviations
 
 | Plan | Discovery | Choice and reason |
@@ -166,12 +250,14 @@ The skipped test is the same one as in phase 1. A first run of the gates on the 
 | Phase 2: the menu may open only in the first three seconds. The master plan expects that an untouched new pane shows it. | gh-glance spreads the first GitHub request of each pane over up to five seconds. A single new pane therefore misses the window in about half of the starts and shows only the footer notice. The reviewer measured 4 of 8 starts without a menu. | The limit stays at three seconds, because the approved contract states it. The day's chance stays open for the next new pane, and the manual states the share. A longer window is an owner decision. |
 | Phase 1: owned test files. | Bracketed paste is on in every ordinary view, so two existing readers needed proof: the line-range editor of CI details, and the handoff to repository setup. | One test was added to `test/pty/ci-details.test.mjs` and one assertion to `test/pty/mouse.test.mjs`. No existing assertion changed. |
 | Phase 2: owned test files. | A terminal test has to know the budget epoch in advance to choose a pane ID that starts early. | `test/pty/fixtures/gh` accepts a fixed reset time from the test. The default is unchanged. |
+| Phase 3: owned test files. | The fixture `gh` answered `repo create` from its state file, so no test could hand the terminal to setup after a pane had data. | `test/pty/fixtures/gh` sends `repo create` to its interactive branch in every case. |
 
 ## Limits that remain
 
 - A paste starts with an `ESC` byte. If a terminal sends that byte alone and the rest more than 20 ms later, Ink reports an `Esc` key.
 - A paste that never ends makes Ink hold all later input, including `Ctrl+C`. Only a terminal that breaks the paste protocol can cause this.
 - The held-key rule covers repeats that follow each other within one second.
+- With `GH_GLANCE_UPDATE_MOUSE=1`, and only while the notice or the panel is visible, text selection needs the terminal's bypass modifier and the wheel does not scroll the list. Native selection was not tested in a real terminal application.
 - An unfinished first check of a day that dies with its pane uses the day's automatic slot. `U` or `r` asks again after one minute, and other panes at the next midnight.
 
 ## Incidents during the work

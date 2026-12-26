@@ -32,7 +32,7 @@ This is sample copy. The real panel uses the dashboard frame. The notice is gree
 
 ## Delivery order
 
-**Status, 26 December 2026.** Phases 1 and 2 are implemented. The owner asked for all phases without a stop between them. Evidence and deviations are in the [implementation notes](2026-12-26-update-notifications-notes.md).
+**Status, 26 December 2026.** All three phases are implemented. The owner asked for all phases without a stop between them. Evidence and deviations are in the [implementation notes](2026-12-26-update-notifications-notes.md).
 
 | Phase | Visible result and trade-off | Acceptance boundary |
 | --- | --- | --- |

@@ -18,9 +18,10 @@ import { promisify } from "node:util";
 
 import {
   answerUpdateReminder, claimUpdateCheck, claimUpdateReminder, clipboardCommand, comparePublishedVersions,
-  createTerminalReportScanner,
+  createTerminalReportScanner, createUpdateClicks,
   createUpdateController, createUpdateStore, detectInstallation, emptyUpdateState, fetchPublishedVersion,
-  finishUpdateCheck, nextLocalMidnight, observeTerminalReports, parsePublishedVersion, runDesktopHelper, updateCheckDue,
+  finishUpdateCheck, nextLocalMidnight, observeTerminalReports, parsePublishedVersion, runDesktopHelper,
+  shouldEnableMouseReporting, updateCheckDue, updateMouseEnabled,
   updatePanelContent, updatePanelHints, updatePanelLayout, updatePolicy, updateRefusal,
 } from "../index.mjs";
 
@@ -356,7 +357,7 @@ const HOMEBREW = { kind: "homebrew", command: "brew upgrade gh-glance", prefix: 
 const NPM = { kind: "npm", command: "npm update -g gh-glance", prefix: "/home/someone/.nvm/versions/node/v24.24.0" };
 const newer = (installation = HOMEBREW, change = {}) => updatePanelContent({ state: "newer", running: "0.23.0",
   latest: "0.24.0", checkedAt: 0, installation, ...change });
-const plain = (layout) => layout.lines.map(({ text }) => text);
+const plain = (layout) => layout.lines.map(({ marker = "", text }) => marker + text);
 
 test("a wide panel shows the versions, the command, the warnings and the choice together", () => {
   const layout = updatePanelLayout(newer(), { width: 75, height: 18 });
@@ -2054,6 +2055,273 @@ test("the input tap announces a paste before Ink reads it and changes no byte", 
   assert.equal(tapped.read(), "k");
   assert.equal(tapped.read(), null);
   assert.equal(reports.length, 1);
+});
+
+// ---------- Clicks ----------
+
+test("clicks are off unless GH_GLANCE_UPDATE_MOUSE is 1", () => {
+  for (const value of ["1", " 1 ", "\t1\n"]) assert.equal(updateMouseEnabled({ GH_GLANCE_UPDATE_MOUSE: value }), true);
+  for (const value of [undefined, "", "0", "true", "yes", "11", "on"]) {
+    assert.equal(updateMouseEnabled({ GH_GLANCE_UPDATE_MOUSE: value }), false, String(value));
+  }
+});
+
+const mouse = (code, x, y, end = "M") => `${ESC}[<${code};${x + 1};${y + 1}${end}`;
+const press = (x, y) => mouse(0, x, y);
+const release = (x, y) => mouse(0, x, y, "m");
+
+test("a read says what it held beside complete reports", () => {
+  for (const [chunk, rest] of [
+    [press(3, 3), null], [press(3, 3) + release(3, 3), null], [`${ESC}[I${press(3, 3)}`, null], [mouse(64, 1, 1), null],
+    [ESC, "unfinished"], [`${ESC}[`, "unfinished"], [`${release(3, 3)}${ESC}[<0;1`, "unfinished"],
+    ["q", "other"], [`${press(3, 3)}q${release(3, 3)}`, "other"], [`${press(3, 3)}${ESC}${release(3, 3)}`, "other"],
+    [`${ESC}[A`, "other"], [`${press(3, 3)}\r`, "other"], [`${ESC}[200~${press(3, 3)}${ESC}[201~`, "other"],
+    [`${press(3, 3)}${ESC}[20`, "other"], [`${ESC}[<0;1${press(3, 3)}`, "other"],
+  ]) {
+    const scan = createTerminalReportScanner();
+    scan(chunk, 0);
+    assert.equal(scan.rest, rest, JSON.stringify(chunk));
+  }
+  // The start of a report is one with the end of it for 20 ms. Later it was a
+  // key, which says nothing about the read that comes after it.
+  for (const [at, chunk, stalled] of [[20, ";4m", false], [21, release(3, 3), true]]) {
+    const scan = createTerminalReportScanner();
+    scan(`${ESC}[<0;4`, 0);
+    assert.equal(scan.stalled, false);
+    assert.equal(scan(chunk, at).length, 1);
+    assert.deepEqual([scan.rest, scan.stalled], [null, stalled], `after ${at} ms`);
+    scan(press(3, 3), at + 1);
+    assert.equal(scan.stalled, false);
+  }
+  const pasted = createTerminalReportScanner();
+  for (const chunk of [`${ESC}[200~`, press(3, 3), release(3, 3)]) {
+    pasted(chunk, 0);
+    assert.equal(pasted.rest, "other");
+  }
+});
+
+// The same path as in the app: raw bytes through the tap to the click tracker.
+function pointer() {
+  const now = { at: 0, scene: "a" };
+  const ran = [];
+  const chunks = [];
+  const targets = [{ id: "open", box: () => ({ x: 10, y: 5, width: 4, height: 1 }) }];
+  const clicks = createUpdateClicks({ targets, scene: () => now.scene, run: (id) => ran.push(id), now: () => now.at });
+  const tapped = observeTerminalReports({ read: () => chunks.shift() }, (report) => {
+    if (report.type === "mouse") clicks.report(report.input);
+    else if (report.type === "focus-out") clicks.cancel();
+  }, () => now.at, (held) => clicks.read(held));
+  clicks.paint();
+  return { now, targets, ran, clicks, send(...writes) {
+    for (const bytes of writes) {
+      now.at += 100;
+      chunks.push(bytes);
+      assert.equal(tapped.read(), bytes, "the bytes reach Ink unchanged");
+    }
+    return ran.length;
+  } };
+}
+
+test("a click runs on release, on every cell of the target and on no cell beside it", () => {
+  const { ran, send } = pointer();
+  for (let x = 8; x < 17; x += 1) {
+    for (let y = 4; y < 7; y += 1) {
+      const before = ran.length;
+      send(press(x, y));
+      assert.equal(ran.length, before, "a press alone does nothing");
+      send(release(x, y));
+      assert.equal(ran.length - before, y === 5 && x >= 10 && x < 14 ? 1 : 0, `${x},${y}`);
+    }
+  }
+  assert.deepEqual([...new Set(ran)], ["open"]);
+  assert.equal(pointer().send(press(10, 5), release(13, 5)), 1, "another cell of the same target");
+  assert.equal(pointer().send(press(10, 5) + release(10, 5)), 1, "both reports in one read");
+  assert.equal(pointer().send(release(10, 5)), 0, "a release without its press");
+  assert.equal(pointer().send(press(10, 5), release(10, 5), release(10, 5)), 1, "one press is one click");
+  assert.equal(pointer().send(ESC, press(10, 5), release(10, 5)), 1, "the first click after the Escape key");
+});
+
+test("anything but a plain left click on one target ends the click", () => {
+  const down = press(10, 5), up = release(10, 5);
+  for (const [name, ...writes] of [
+    ["a drag away", down, mouse(32, 14, 5), release(14, 5)],
+    ["a release outside", down, release(14, 5)],
+    ["a drag that comes back", down, mouse(32, 14, 5), up],
+    ["a drag inside", down, mouse(32, 11, 5), up],
+    ["the middle button", mouse(1, 10, 5), mouse(1, 10, 5, "m")],
+    ["the right button", mouse(2, 10, 5), mouse(2, 10, 5, "m")],
+    ["Shift", mouse(4, 10, 5), mouse(4, 10, 5, "m")],
+    ["Ctrl on release", down, mouse(16, 10, 5, "m")],
+    ["the wheel in between", down, mouse(64, 10, 5), up],
+    ["another button in between", down, mouse(2, 10, 5), up],
+    ["lost focus", down, `${ESC}[O`, up],
+    ["a key", down, "j", up],
+    ["a key in the read of the press", `${down}j`, up],
+    ["a key in the read of the release", down, `j${up}`],
+    ["a key between both in one read", `${down}q${up}`],
+    ["Escape between both in one read", `${down}${ESC}${up}`],
+    ["Escape on its own", down, ESC, up],
+    ["a paste of both", `${ESC}[200~${down}${up}${ESC}[201~`],
+    ["a paste in parts", `${ESC}[200~`, down, up, `${ESC}[201~`],
+    ["a paste in between", down, `${ESC}[200~x${ESC}[201~`, up],
+    ["the start of an unknown sequence after the release", down, up + ESC],
+    ["a cut release that stalled", down, up.slice(0, 5), up.slice(5)],
+  ]) assert.equal(pointer().send(...writes), 0, name);
+});
+
+test("a release that arrives in two parts within 20 ms still clicks", () => {
+  const { ran, send, now } = pointer();
+  send(press(10, 5), release(10, 5).slice(0, 6));
+  now.at -= 90;
+  send(release(10, 5).slice(6));
+  assert.deepEqual(ran, ["open"]);
+});
+
+test("a click needs the same target, in the same place, on a screen that did not change", () => {
+  const moved = (change) => {
+    const { now, targets, ran, clicks, send } = pointer();
+    send(press(10, 5));
+    change(now, targets);
+    clicks.paint();
+    send(release(10, 5));
+    return ran;
+  };
+  assert.deepEqual(moved(() => {}), ["open"], "a frame that changed nothing, for example an animation");
+  assert.deepEqual(moved((now) => { now.scene = "b"; }), []);
+  assert.deepEqual(moved((_now, targets) => { targets.pop(); }), []);
+  assert.deepEqual(moved((_now, [target]) => { target.box = () => ({ x: 9, y: 5, width: 4, height: 1 }); }), []);
+  assert.deepEqual(moved((_now, [target]) => { target.id = "skip"; }), []);
+  // A resize away and back is on the screen in between.
+  const there = pointer();
+  there.send(press(10, 5));
+  for (const scene of ["b", "a"]) { there.now.scene = scene; there.clicks.paint(); }
+  assert.equal(there.send(release(10, 5)), 0);
+  // What was rendered but is not on the screen yet cannot be clicked.
+  const { now, ran, clicks, send } = pointer();
+  now.scene = "b";
+  send(press(10, 5), release(10, 5));
+  assert.deepEqual(ran, []);
+  clicks.paint();
+  send(press(10, 5), release(10, 5));
+  assert.deepEqual(ran, ["open"]);
+});
+
+test("a run of quick clicks on one row counts once, also when the targets move", () => {
+  const twice = (wait, change) => {
+    const { now, targets, ran, clicks, send } = pointer();
+    send(press(10, 5), release(10, 5));
+    now.scene = "b";
+    change(targets);
+    clicks.paint();
+    now.at += wait;
+    send(press(11, 5), release(11, 5));
+    return ran;
+  };
+  const other = ([target]) => { target.id = "skip"; };
+  assert.deepEqual(twice(0, other), ["open"]);
+  assert.deepEqual(twice(500, other), ["open", "skip"], "a click of its own, half a second later");
+  assert.deepEqual(twice(0, () => {}), ["open"], "also on the same target");
+  assert.deepEqual(twice(500, () => {}), ["open", "open"]);
+  const { now, ran, send } = pointer();
+  for (let click = 0; click < 5; click += 1) { send(press(10, 5), release(10, 5)); now.at += 160; }
+  assert.deepEqual(ran, ["open"], "each click extends the run");
+  for (const [key, clicks] of [[ESC, 2], ["j", 3]]) assert.equal(send(key, press(10, 5), release(10, 5)), clicks, "a key ends it");
+  assert.deepEqual(twice(0, (targets) => { targets[0].id = "gone"; targets[0].box = () => ({ x: 10, y: 6, width: 4, height: 1 }); }), ["open"]);
+});
+
+test("a click while an answer waits for the lock changes nothing", async (t) => {
+  const box = panes(t, { seed: { ...found("0.24.0"), prompted: NOON } });
+  const one = box.pane();
+  await one.press("U");
+  writeFileSync(`${box.path}.lock`, JSON.stringify({ pid: process.pid, nonce: randomUUID() }), { mode: 0o600 });
+  one.updates.click("later");
+  await flush();
+  one.paint();
+  one.updates.click("skip");
+  rmSync(`${box.path}.lock`);
+  await box.advance(100);
+  assert.equal(one.open(), false);
+  assert.deepEqual(answers(box.saved()), [null, TOMORROW]);
+});
+
+test("a click on Copy while a helper runs does not move the selection", async (t) => {
+  const box = panes(t, { seed: { ...found("0.24.0"), prompted: NOON } });
+  const opening = gate();
+  const one = box.pane({ runHelper: () => opening.wait });
+  await one.press("U", "down", "down", "L");
+  one.updates.click("copy");
+  assert.match(one.text(), /^> Skip this version$/m);
+  assert.equal(one.helpers.length, 1);
+  opening.open();
+  await flush();
+  assert.match(one.text(), /^> Skip this version$/m);
+});
+
+test("a click on a choice saves exactly what its keys save", async (t) => {
+  const answers = {};
+  for (const [id, ...keys] of [["copy", "enter"], ["later", "down", "enter"], ["skip", "down", "down", "enter"]]) {
+    const records = [];
+    for (const clicked of [false, true]) {
+      const { pane, advance, saved } = panes(t);
+      const one = pane();
+      await flush();
+      if (!one.open()) await one.press("U");
+      one.paint();
+      if (clicked) { one.updates.click(id); await flush(); } else await one.press(...keys);
+      records.push([{ ...saved(), attempt: null }, one.helpers]);
+      await advance(5_000);
+      assert.equal(one.open(), false, `${id} closes the panel`);
+    }
+    assert.deepEqual(records[1], records[0], id);
+    answers[id] = records[0][0];
+  }
+  assert.deepEqual([answers.skip.skippedVersion, answers.later.skippedVersion], ["0.24.0", null]);
+});
+
+test("a click runs only a visible action of an open panel that is not busy with an answer", async () => {
+  const { updates, seen, paint, advance } = harness({ env: { DISPLAY: ":0", GH_GLANCE_UPDATES: "manual" } });
+  updates.click("copy");
+  updates.open();
+  updates.click("copy");
+  await flush();
+  updates.click("copy");
+  assert.deepEqual(seen.helpers, [], "the result is not on the screen yet");
+  paint();
+  updates.click("skip");
+  updates.click("open");
+  assert.deepEqual(seen.helpers, []);
+  updates.click("copy");
+  await flush();
+  assert.equal(seen.helpers.length, 1);
+  paint();
+  updates.click("copy");
+  assert.equal(seen.helpers.length, 1, "the copy is confirmed already");
+  advance(1_500);
+  assert.equal(updates.isOpen(), false);
+  updates.click("copy");
+  assert.equal(seen.helpers.length, 1);
+});
+
+test("a click that fails leaves its choice selected, so Enter repeats it", async (t) => {
+  let fails = true;
+  const { pane } = panes(t);
+  const one = pane({ runHelper: async () => { if (fails) throw new Error("no clipboard"); } });
+  await flush();
+  if (!one.open()) await one.press("U");
+  await one.press("down", "down");
+  one.updates.click("copy");
+  await flush();
+  assert.match(one.text(), /Could not copy\. Press Enter to retry/);
+  assert.match(one.text(), /^> Copy command$/m);
+  fails = false;
+  await one.press("enter");
+  assert.equal(one.helpers.length, 2);
+  assert.match(one.text(), /^Command copied/);
+});
+
+test("a visible update target asks for the mouse in an interactive terminal", () => {
+  const wanted = (interactive, updateTarget) => shouldEnableMouseReporting({ interactive, widthMode: false, updateTarget });
+  assert.deepEqual([wanted(true, true), wanted(true, false), wanted(false, true)], [true, false, false]);
 });
 
 // ---------- Paths that must stay silent ----------

@@ -69,7 +69,9 @@ if [ "$gh_command" = "api" ]; then
   parse_api_args "$@"
 fi
 
-if [ -n "${GH_GLANCE_FIXTURE_STATE:-}" ] || [ -n "${GH_GLANCE_REQUEST_ORACLE:-}" ]; then
+# `gh repo create` talks to the user and uses no quota, so it has no state.
+if [ "${1:-} ${2:-}" != "repo create" ] &&
+   { [ -n "${GH_GLANCE_FIXTURE_STATE:-}" ] || [ -n "${GH_GLANCE_REQUEST_ORACLE:-}" ]; }; then
   exec node "$FIXTURE_DIR/gh-state.mjs" "$@"
 fi
 

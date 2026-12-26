@@ -166,11 +166,13 @@ last-good snapshot untouched and retain any cost that lacks proof. Keep `lastSuc
 `--doctor` must stay local-only; live endpoint checks belong behind the explicit
 `--doctor --probe` admission path.
 
-Direct SGR mouse tests must enter width mode before sending reports, then send
+Direct SGR mouse tests must enter width mode before sending reports, or set
+`GH_GLANCE_UPDATE_MOUSE=1` and wait for a visible update target. Then send
 each logical report through the foreground pty as its own timed write, plus one
 intentionally split report that exercises the pending token boundary. Assert
 that reporting is disabled before width mode, balanced while it is active, and
-disabled before the alternate screen exits. When a path intentionally writes on
+disabled before the alternate screen exits. Take the coordinates of an update
+click from the text on the replayed screen, not from the program's geometry. When a path intentionally writes on
 the primary buffer -- a crash diagnostic or an interactive child handoff --
 that transcript is not dashboard frame geometry; assert its after-restore tail
 separately. For an interactive child, synchronize input with an explicit

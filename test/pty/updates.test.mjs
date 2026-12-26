@@ -912,3 +912,292 @@ send(ENTER); await until(() => !panel()); await pause(300);
   const [{ written }] = shown(runs[1].io, "registry-request");
   assert.ok(written > 500, `only ${written} bytes were on the screen when the check started`);
 });
+
+// ---------- Clicks, only with GH_GLANCE_UPDATE_MOUSE=1 ----------
+
+// Statements for a driver. A place comes from the text on the replayed screen,
+// never from the program's own geometry.
+const MOUSE = `${FOOTER}
+const place = (label) => {
+  const lines = frame();
+  const y = lines.findIndex((line) => line.includes(label));
+  assert.ok(y >= 0, label + " is not on the screen");
+  assert.equal(screen().split(label).length, 2, label + " is on the screen once");
+  const x = lines[y].indexOf(label);
+  return { x, y, end: x + label.length - 1 };
+};
+const report = (code, x, y, end = "M") => ESC + "[<" + code + ";" + (x + 1) + ";" + (y + 1) + end;
+const down = ({ x, y }) => report(0, x, y);
+const up = ({ x, y }) => report(0, x, y, "m");
+const click = async (at) => { send(down(at)); await pause(60); send(up(at)); await pause(200); };
+const modes = () => [...raw().matchAll(/\\[\\?1002([hl])/g)].map(([, mode]) => mode).join("");
+const LABEL = "U Update available";
+// Drags the grip after WORKFLOW from 10 to 8 columns, in width mode.
+const drag = async () => {
+  const line = frame().find((row) => row.includes("WORKFLOW"));
+  const grip = { x: line.indexOf("│", line.indexOf("TITLE")), y: frame().indexOf(line) };
+  send(down(grip)); await pause(80); send(report(32, grip.x + 2, grip.y)); await pause(80);
+  await until(() => /Width: WORKFLOW 8\\b/.test(footer())); send(up({ ...grip, x: grip.x + 2 })); await pause(80);
+};
+const settled = async () => { await ready(); await noticed(); await pause(300); };
+`;
+// By default a pane that knows a newer release already and opens no menu.
+const clicking = (t, { program, env, configHome = sharedConfig(t, foundToday()), ...options }) => scenario(t, {
+  cols: 100, policy: "notify", configHome, ...options, env: { GH_GLANCE_UPDATE_MOUSE: "1", ...env }, program: MOUSE + program });
+function balanced(result, enables) {
+  assert.deepEqual([result.mouse1002Enter, result.mouse1002Exit, result.mouse1006Enter, result.mouse1006Exit],
+    [enables, enables, enables, enables], "mouse modes on and off");
+  assert.equal(result.afterRestore.mouseReportingEnabled, false);
+  if (enables > 0) assert.equal(result.mouseDisableBeforeAltExit, true, "mouse reporting ended after the screen was restored");
+}
+
+test("a click on the notice opens what U opens, and only a click on the label does", (t) => {
+  const configHome = sharedConfig(t);
+  const { io, result } = clicking(t, { configHome, program: `
+await settled();
+const { x, y, end } = place(LABEL);
+for (const at of [{ x: x - 1, y }, { x: end + 1, y }, { x: end + 2, y }, { x, y: y - 1 }]) { await click(at); assert.ok(!panel(), JSON.stringify(at)); }
+const before = screen();
+send("U"); await until(() => text().includes("> Copy command")); const byKey = text();
+send(ESC); await until(() => !panel()); await noticed(); assert.equal(screen(), before);
+for (const at of [{ x, y }, { x: end, y }]) {
+  await click(at); await until(() => text().includes("> Copy command"));
+  assert.equal(text(), byKey);
+  assert.equal(modes(), "h", "the notice and its panel share one switch");
+  await click(at); assert.ok(panel(), "the notice is gone, so a click there does nothing");
+  send(ESC); await until(() => !panel()); await noticed();
+}
+assert.equal(modes(), "h");
+assert.deepEqual([helpers(), opened()], [[], []]);
+` });
+  assert.equal(shown(io, "registry-request").length, 1);
+  balanced(result, 1);
+});
+
+test("clicks on the choices and the notes do what their keys do", (t) => {
+  const configHome = sharedConfig(t);
+  const { io, result } = clicking(t, { policy: "prompt", configHome, replies: [{ version: NEWER, hold: "reply" }],
+    helper: [{ seconds: 2 }, {}], program: `
+await ready(); send("j"); await until(() => cursorRow() !== "");
+release("reply"); await noticed(); await pause(300); assert.ok(!panel());
+await click(place(LABEL)); await until(() => /> Copy command\\s+Remind me tomorrow\\s+Skip this version/.test(text()));
+const notes = place("L Release notes");
+await click(notes); await until(() => text().includes("Opening the browser")); await pause(500); // no double click
+await click(place("L Release notes")); assert.match(text(), /Opening the browser/);
+await pause(2000); assert.doesNotMatch(text(), /Opening the browser/);
+assert.ok(panel()); assert.equal(helpers().length, 1, "a click while a helper runs does nothing");
+await click({ ...place("Skip this version"), x: 2 }); assert.ok(panel(), "the cells before a choice are not part of it");
+await click({ x: 60, y: place("Skip this version").y }); assert.ok(panel(), "nor are the cells after it");
+await click(place("Published:")); assert.ok(panel());
+await click(place("Remind me tomorrow")); await until(() => !panel()); await noticed();
+await click(place(LABEL)); await until(panel); await pause(200);
+await click(place("Copy command")); await until(() => text().includes("Command copied")); await until(() => !panel()); await noticed();
+await click(place(LABEL)); await until(panel); await pause(200);
+await click(place("Skip this version")); await until(() => !panel()); await noticed();
+assert.deepEqual(opened(), []);
+`});
+  assert.equal(shown(io, "registry-request").length, 1);
+  const [browser, clipboard, ...more] = shown(io, "helper");
+  assert.deepEqual(browser.args.slice(-1), [RELEASES]);
+  assert.equal(helperFile(clipboard, "stdin"), "brew upgrade gh-glance");
+  assert.deepEqual(more, []);
+  const { skippedVersion, remindAfter } = savedState(configHome);
+  assert.deepEqual([skippedVersion, remindAfter], [NEWER, null]);
+  balanced(result, 2); // nothing can be clicked while the panel confirms the copy
+});
+
+// Any other value than 1 takes the same path as no value.
+test("without the setting no click is asked for or acted on, and width mode keeps its drags", (t) => {
+  const { result } = clicking(t, { configHome: sharedConfig(t, foundToday()),
+      env: { GH_GLANCE_UPDATE_MOUSE: "true" }, program: `
+await settled();
+await click(place(LABEL)); assert.ok(!panel());
+send("U"); await until(() => text().includes("> Copy command"));
+await click(place("L Release notes")); await click(place("Copy command"));
+assert.ok(panel()); assert.deepEqual(helpers(), []);
+send(ESC); await until(() => !panel()); await noticed();
+assert.equal(modes(), "");
+send("w"); await until(() => /Width: \\w+ \\d+/.test(footer()));
+await drag();
+send(ESC); await noticed();
+` });
+  balanced(result, 1);
+});
+
+test("a 24x10 pane takes a click on the one choice it shows", (t) => {
+  const configHome = sharedConfig(t, foundToday());
+  const { io } = clicking(t, { cols: 24, rows: 10, policy: "prompt", configHome, program: `
+const start = async () => { await until(() => footer().endsWith(" U new")); await pause(200); await click(place("U new")); await until(panel); await pause(200); };
+const state = () => JSON.parse(readFileSync("${stateFile(configHome)}", "utf8"));
+await until(() => screen().includes("Watching") && frame()[0].includes("(4)"));
+await start(); await click({ ...place(">Copy command"), x: 5 }); await until(() => text().includes("Command copied")); await until(() => !panel());
+await start(); send("j"); await until(() => cursorRow().includes(">Remind me tomorrow")); await pause(100);
+assert.ok(!/Copy command|Skip this/.test(screen()), "the other choices are hidden");
+await click(place("Remind me tomorrow")); await until(() => !panel()); assert.ok(state().remindAfter > Date.now());
+await start(); send("j"); await pause(100); send("j"); await until(() => cursorRow().includes(">Skip this version")); await pause(100);
+await click(place("Skip this version")); await until(() => !panel());
+` });
+  assert.equal(shown(io, "helper").length, 1);
+  assert.equal(savedState(configHome).skippedVersion, NEWER);
+});
+
+test("a second click right after the first one never runs a choice that moved there", (t) => {
+  const configHome = sharedConfig(t, foundToday());
+  const { io } = clicking(t, { cols: 80, rows: 18, policy: "prompt", configHome, helper: [{ seconds: 1 }], program: `
+await settled(); await click(place(LABEL)); await until(panel); await pause(200);
+const at = place("Copy command");
+send(down(at)); await pause(50); send(up(at)); await until(() => text().includes("Copying the command")); await pause(50);
+assert.notEqual(place("Copy command").y, at.y, "the choices moved");
+send(down(at)); await pause(50); send(up(at));
+await until(() => text().includes("Command copied")); await until(() => !panel());
+` });
+  assert.equal(helperFile(shown(io, "helper")[0], "stdin"), "brew upgrade gh-glance");
+  assert.equal(savedState(configHome).skippedVersion, null);
+});
+
+test("without a command the link and the choice both open the guide, and Retry stays a key", (t) => {
+  const { io } = clicking(t, { install: null, replies: [{ status: 500 }, { version: NEWER }], configHome: sharedConfig(t), policy: "manual", program: `
+await ready(); send("U"); await until(() => text().includes("r Retry")); await pause(200);
+await click(place("r Retry")); assert.equal(requests().length, 1); assert.equal(modes(), "");
+send(ESC); await until(() => !panel());
+` });
+  assert.equal(shown(io, "helper").length, 0);
+  const damaged = clicking(t, { policy: "notify", configHome: sharedConfig(t, "{"), program: `
+await ready(); send("U"); await until(() => text().includes("r Check from this pane only")); await pause(200);
+await click(place("r Check from this pane only")); await pause(300); assert.deepEqual(requests(), []); assert.equal(modes(), "");
+send("r"); await until(() => text().includes("> Copy command")); assert.equal(requests().length, 1);
+` });
+  assert.equal(shown(damaged.io, "helper").length, 0);
+  const guide = clicking(t, { install: null, program: `
+await settled(); await click(place(LABEL)); await until(() => text().includes("> Installation guide")); await pause(200);
+const lines = frame(); const x = lines.findIndex((line) => line.includes("I Installation guide"));
+await click({ x: lines[x].indexOf("I Installation guide"), y: x }); await until(() => helpers().length === 1); await pause(300);
+const choice = frame().findIndex((line) => line.includes("> Installation guide"));
+await click({ x: frame()[choice].indexOf("Installation guide"), y: choice }); await until(() => helpers().length === 2); await pause(300);
+assert.ok(panel());
+` });
+  assert.deepEqual(shown(guide.io, "helper").map(({ args }) => args.at(-1)), [GUIDE, GUIDE]);
+});
+
+test("a click with anything else in it does nothing, and the next one works", (t) => {
+  const { io } = clicking(t, { program: `
+await settled();
+const at = place(LABEL), away = { x: at.x - 6, y: at.y - 3 };
+const nothing = async (name, ...writes) => {
+  for (const bytes of writes) { send(bytes); await pause(60); }
+  await pause(150); assert.ok(!panel(), name);
+};
+await nothing("drag away", down(at), report(32, away.x, away.y), up(away));
+await nothing("release elsewhere", down(at), up(away));
+await nothing("release alone", up(at));
+await nothing("wheel", report(64, at.x, at.y), report(65, at.x, at.y));
+await nothing("right button", report(2, at.x, at.y), report(2, at.x, at.y, "m"));
+await nothing("Shift", report(4, at.x, at.y), report(4, at.x, at.y, "m"));
+await nothing("lost focus", down(at), ESC + "[O", up(at));
+await nothing("a key in between", down(at), "j", up(at));
+await nothing("text in the same write", down(at) + "k" + up(at));
+await nothing("a paste", PASTE + down(at) + up(at) + "U" + ENTER + ESC + "[I" + ESC + "[O" + END);
+await nothing("a paste in parts", PASTE.slice(0, 4), PASTE.slice(4) + down(at), up(at) + "U" + ENTER, END.slice(0, 3), END.slice(3));
+send(down(at)); await pause(60);
+const last = up(at); send(last.slice(0, 5)); await pause(80); send(last.slice(5)); await pause(200); assert.ok(!panel(), "a release that stalled");
+send(down(at) + up(at)); await until(() => text().includes("> Copy command")); await pause(200);
+const notes = place("L Release notes");
+send(down(notes) + ESC + up(notes)); await pause(300); assert.deepEqual(helpers(), []);
+if (panel()) { send(ESC); await until(() => !panel()); }
+await noticed(); await pause(200);
+await click(place(LABEL)); await until(panel);
+assert.deepEqual([helpers(), opened()], [[], []]);
+` });
+  assert.deepEqual(shown(io, "registry-request"), []);
+});
+
+test("press, q and release in one write quit and choose nothing", (t) => {
+  const configHome = sharedConfig(t, foundToday());
+  const { result } = clicking(t, { policy: "prompt", configHome, program: `
+await settled(); send("U"); await until(panel); await pause(200);
+const at = place("Skip this version");
+mark("complete", "yes"); send(down(at) + "q" + up(at)); await until(() => raw().includes("EXITCODE="));
+` });
+  assert.equal(savedState(configHome).skippedVersion, null);
+  balanced(result, 1);
+});
+
+test("a resize during a click ends it", (t) => {
+  clicking(t, { cols: 100, rows: 24, resize: { cols: 80, rows: 24, afterSeconds: 9 }, program: `
+const wide = () => parseCapture(raw(), { cols: 100, rows: 24 }).finalFrame.lines;
+await until(() => /ci: pin/.test(raw()) && wide().at(-1).includes(LABEL)); await pause(300);
+send(report(0, wide().at(-1).indexOf(LABEL), 22));
+await until(() => frame()[0].length <= 80 && /4 of 4|ci: pin/.test(screen())); await noticed(); await pause(300);
+send(up(place(LABEL))); await pause(300); assert.ok(!panel());
+await click(place(LABEL)); await until(panel);
+` });
+});
+
+test("mouse reporting follows the views and writes nothing while the pane is idle", (t) => {
+  const { result } = clicking(t, { animation: false, program: `
+await ready(); await noticed(); await pause(1500);
+assert.equal(modes(), "h");
+const idle = raw().length; await pause(2000); assert.equal(raw().slice(idle), "", "an idle frame");
+send("w"); await until(() => /Esc done/.test(footer())); await pause(100); await drag(); send(ESC); await noticed(); await pause(100);
+assert.equal(modes(), "h", "width mode takes the mouse over");
+send("?"); await until(() => !footer().includes(LABEL)); await pause(100); assert.equal(modes(), "hl", "help");
+send("?"); await noticed(); await pause(100); assert.equal(modes(), "hlh");
+send("5"); await until(() => !footer().includes(LABEL)); await pause(100); assert.equal(modes(), "hlhl", "Events");
+send("1"); await noticed(); await pause(100); assert.equal(modes(), "hlhlh");
+send("2"); await until(() => /^╭─ Issues/m.test(screen()) && screen().includes("Watching")); await noticed(); await pause(300); assert.equal(modes(), "hlhlh");
+send("/"); await until(() => !footer().includes(LABEL)); await pause(100); assert.equal(modes(), "hlhlhl", "Focus");
+send(ESC); await noticed(); await pause(100); assert.equal(modes(), "hlhlhlh");
+` });
+  balanced(result, 4);
+});
+
+test("no way out of the dashboard leaves mouse reporting on", (t) => {
+  const visible = `
+await settled(); assert.equal(modes(), "h");
+`;
+  for (const [name, exitCode, leave, afterExit] of [
+    ["q", 0, `send("q");`], ["Ctrl+C", 0, `send("\\u0003");`],
+    ["SIGINT", 130, `process.kill(pid, "SIGINT");`], ["SIGTERM", 143, `process.kill(pid, "SIGTERM");`],
+    ["SIGHUP", 129, `process.kill(pid, "SIGHUP");`], ["a crash", 1, `release("crash");`, /synthetic crash/],
+  ]) {
+    const { result } = clicking(t, { configHome: sharedConfig(t), exitCode,
+      ...(afterExit ? { afterExit } : {}), program: `${visible}
+const { pid } = requests()[0];
+mark("complete", "yes"); ${leave} await until(() => raw().includes("EXITCODE="));
+` });
+    balanced(result, 1);
+    assert.equal(result.altExit, 1, name);
+  }
+});
+
+test("repository setup takes the mouse back before gh owns the terminal", (t) => {
+  const configHome = sharedConfig(t, foundToday());
+  const started = join(configHome, "setup-started");
+  const { result } = clicking(t, { configHome, refresh: 15, env: { GH_GLANCE_FIXTURE_READY: started },
+    afterExit: /Interactive fixture accepted confirm/, program: `
+await settled(); assert.equal(modes(), "h");
+mark("state.json", { ...JSON.parse(readFileSync(root + "/state.json", "utf8")),
+  failure: { selector: "actions", remaining: 9, message: "failed to determine base repo: no git remotes found" } });
+send("r"); await until(() => /No GitHub remote found/.test(screen()), 40000); await pause(200);
+assert.equal(modes(), "hl");
+send(ENTER); await until(() => existsSync("${started}")); await pause(200);
+send("confirm\\n"); await until(() => raw().includes("accepted confirm"));
+` });
+  balanced(result, 1);
+  assert.deepEqual(result.fixtureCalls.filter((call) => call.startsWith("repo create")), ["repo create"]);
+});
+
+test("reader output and an update that nobody can click never turn the mouse on", (t) => {
+  for (const options of [
+    { env: { INK_SCREEN_READER: "true", NO_COLOR: "1" }, program: `
+await until(() => /ci: pin/.test(raw()) && raw().includes("U Update")); await pause(500);
+send("U"); await until(() => raw().includes("Copy command")); await pause(300); send(ESC); await pause(300);
+` },
+    { replies: [{ version: RUNNING }], program: `
+await ready(); await until(() => requests().length === 1); await pause(800);
+` },
+  ]) {
+    const { result } = clicking(t, { configHome: sharedConfig(t), ...options });
+    balanced(result, 0);
+  }
+});
