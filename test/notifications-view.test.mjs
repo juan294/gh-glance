@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  recoveryCause,
+  recoveryCause, presentRecovery, contextualPanelLayout, dashboardPresentation,
   criticalInlineLines,
   tabBarEntries,
   tabBarWidth,
@@ -155,4 +155,38 @@ test("notificationViewLines: scrolling clamps to the available rows; empty log s
   assert.match(view.lines.at(-1).text, /event 0$/);
   const empty = notificationViewLines({ entries: [], statusLine: "status", nowMs: NOW, capacity: 6, profile: "ascii" });
   assert.deepEqual(empty.lines.map((line) => line.text), ["status", "No events yet"]);
+});
+
+test("compact login and collector remedies retain their different actions and deadlines", () => {
+  for (const [reason, match] of [
+    ["identity-check-wait", /Login check unavailable.*(?:next|retry).*5m/i],
+    ["throttle-paused", /Paused.*[Pp]ress r.*data tab.*5m/],
+    ["target-not-allowed", /[Cc]ollector.*[Cc]hoose an allowed repo/],
+  ]) {
+    const recovery = recoveryCause({ reason, retryAt: reason === "target-not-allowed" ? null : NOW + 300_000 });
+    const view = dashboardPresentation({ tab: "actions", recovery, nowMs: NOW });
+    assert.match(contextualPanelLayout(view, { cols: 24, rows: 10 }).join(" "), match);
+    const narrow = presentRecovery(recovery, { cols: 45, nowMs: NOW, hasSnapshot: true }).join(" ");
+    if (reason === "target-not-allowed") assert.match(narrow, /Choose an allowed repo/);
+    else assert.match(narrow, /5m/);
+  }
+});
+
+test("open Events rows at 45 columns keep the current remedy and time", () => {
+  for (const [code, level, match] of [
+    ["identity-check-wait", "wait", /Login.*5m/],
+    ["throttle-paused", "action", /[Pp]ress r.*data tab.*5m/],
+    ["target-not-allowed", "action", /Actions.*allowed repo/],
+  ]) {
+    const cause = recoveryCause({ reason: code });
+    const view = notificationViewLines({ entries: [entry({ code, level, text: cause.summary, action: cause.action })],
+      capacity: 6, nowMs: NOW, width: 40, liveRetry: code === "target-not-allowed" ? {} : { [code]: NOW + 300_000 } });
+    assert.match(view.lines[1].text.slice(0, 40), match);
+    const smallest = notificationViewLines({ entries: [entry({ source: "Pull requests", code, level, text: cause.summary, action: cause.action })],
+      capacity: 4, nowMs: NOW, width: 19, liveRetry: code === "target-not-allowed" ? {} : { [code]: NOW + 300_000 } });
+    const text = smallest.lines[1].text;
+    assert.ok(text.length <= 19, text);
+    assert.match(text, code === "identity-check-wait" ? /Login.*5m/
+      : code === "throttle-paused" ? /Data tab.*r.*5m/ : /PRs.*pick repo/);
+  }
 });

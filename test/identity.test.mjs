@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import {
-  retryIdentityCompletion, createSettlementContext, registerLease, registerIntent, startReservation, settleReservationWithBudgetObservations,
+  retryIdentityCompletion, retryPausedTransport, createSettlementContext, registerLease, registerIntent, startReservation, settleReservationWithBudgetObservations,
   claimProbe, publishProbe, writeGovernorState, startIdentityControl, settleIdentityControl,
   writeGovernorQuotaState,
   resolveEffectiveCredential, createIdentityCoordinator, inspectIdentityRegistry,
@@ -880,4 +880,145 @@ test("ID-06 a ledger with no budget for a charged resource dates the charge by i
     "a reservation that names its own epoch is not undated");
   assert.notEqual(claimed.reason, "migration-hold",
     `the reservation's window ended hours ago: retryAt ${claimed.retryAt}`);
+});
+
+test("cold proof failures expose the actual retry before another wake", async (t) => {
+  const { pathOptions } = box(t);
+  let at = NOW;
+  let calls = 0;
+  const coordinator = createIdentityCoordinator({ host: "github.com", pathOptions, env: { GH_TOKEN: "fixture" },
+    now: () => at, requestIdentity: async () => {
+      calls++;
+      if (calls === 1) return { status: null, body: null };
+      if (calls === 2) throw new Error("private error");
+      if (calls === 3) return { ...proof(), body: {} };
+      return proof();
+    } });
+  assert.equal((await coordinator.refresh({ allowBootstrap: false })).reason, "identity-unavailable");
+  assert.equal(calls, 0);
+  for (const [second, next, starts] of [[0, 60, 1], [60, 180, 2], [180, 900, 3], [181, 900, 3], [300, 900, 3], [899, 900, 3]]) {
+    at = NOW + second * 1000;
+    const result = await coordinator.refresh();
+    assert.equal(result.retryAt, NOW + next * 1000);
+    assert.equal(result.reason, "identity-check-wait");
+    assert.equal(calls, starts);
+  }
+  const registry = inspectIdentityRegistry(coordinator.root, { now: at }).value;
+  assert.deepEqual(Object.values(registry.attempts).map((a) => a.status), ["finished", "uncertain", "finished"]);
+  at = NOW + 900_000;
+  assert.equal((await coordinator.refresh()).ok, true);
+  assert.equal(calls, 4);
+  assert.equal(coordinator.inspect(), null);
+});
+
+test("cold login denial persists through backoff and primary grace only for that binding", async (t) => {
+  const { pathOptions } = box(t);
+  let at = NOW;
+  const env = { GH_TOKEN: "first" };
+  const coordinator = createIdentityCoordinator({ host: "github.com", pathOptions, env, now: () => at,
+    requestIdentity: async () => env.GH_TOKEN === "first"
+      ? { status: 401, rateLimit: { ...proof().rateLimit, remaining: 0, used: 5000 } } : null });
+  for (const delta of [0, 60_000, 3_601_999]) {
+    at = NOW + delta;
+    const result = await coordinator.refresh();
+    assert.equal(result.reason, "credential-unavailable");
+    assert.equal(result.retryAt, NOW + 3_602_000);
+  }
+  env.GH_TOKEN = "other";
+  assert.equal((await coordinator.refresh()).reason, "identity-check-wait");
+});
+
+for (const pressAt of [3841, 4800, 8400]) {
+  test(`cold pause requires one explicit retry at ${pressAt}s`, async (t) => {
+    const { pathOptions } = box(t);
+    const env = { GH_ENTERPRISE_TOKEN: "fixture" };
+    let at = NOW, calls = 0, host = "enterprise.example";
+    const now = () => at;
+    const boot = () => createIdentityCoordinator({ host: () => host, pathOptions, env, now,
+      requestIdentity: async () => ++calls <= 5 ? { status: 429, retryAfter: "60" }
+        : { ...proof(), rateLimit: { ...proof().rateLimit, resetMs: at + 3_600_000 } } });
+    let pane = boot();
+    for (let i = 0; i < 5; i++) {
+      at = NOW + i * 960_000;
+      const failure = await pane.refresh();
+      assert.equal(failure.reason, i === 4 ? "throttle-paused" : "identity-check-wait");
+      assert.equal(failure.retryAt, at + 60_000);
+    }
+    at = NOW + pressAt * 1000;
+    if (pressAt === 8400) { pane.close(); pane = boot(); }
+    const sibling = boot();
+    for (const c of [pane, sibling]) {
+      assert.equal((await c.refresh()).reason, "throttle-paused");
+      assert.equal(retryPausedTransport(c, { now }).value.resumed, false);
+    }
+    assert.equal(calls, 5);
+    const retry = (c) => retryPausedTransport(c, { manual: true, now });
+    env.GH_ENTERPRISE_TOKEN = "changed";
+    assert.equal(retry(pane).value.resumed, false);
+    env.GH_ENTERPRISE_TOKEN = "fixture";
+    host = "other.example";
+    assert.equal(retry(pane).value.resumed, false);
+    host = "enterprise.example";
+    assert.equal((await pane.refresh()).reason, "throttle-paused");
+    if (pressAt === 3841) {
+      const lock = join(pane.root, "registry.json.lock");
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce: randomUUID() }), { flag: "wx", mode: 0o600 });
+      try { assert.equal(retry(pane).ok, false); } finally { unlinkSync(lock); }
+      assert.equal(pane.inspect().reason, "busy");
+    }
+    const registry = () => inspectIdentityRegistry(pane.root, { now: at }).value;
+    const before = registry();
+    assert.equal(retry(pane).value.resumed, true);
+    assert.equal(retry(sibling).value.resumed, false);
+    assert.notEqual(pane.inspect()?.reason, "throttle-paused");
+    before.hosts[host].throttle = { attempts: 0, lastAt: 0, paused: false };
+    assert.deepEqual(registry(), before);
+    if (pressAt === 3841) {
+      assert.equal(pane.inspect().retryAt, NOW + 3_900_000);
+      assert.equal((await pane.refresh()).reason, "identity-check-wait");
+      assert.equal(calls, 5);
+      at = NOW + 3_900_000;
+    }
+    await Promise.all([pane.refresh(), sibling.refresh()]);
+    for (const c of [pane, sibling]) assert.equal((await c.refresh()).value.id, 1);
+    assert.equal(calls, 6);
+    pane.close();
+    sibling.close();
+  });
+}
+
+test("another credential's active proof preserves the cold deadline and reason", async (t) => {
+  for (const [status, reason] of [[401, "credential-unavailable"], [503, "identity-check-wait"]]) {
+    const { pathOptions } = box(t);
+    let at = NOW;
+    const pane = createIdentityCoordinator({ host: "github.com", pathOptions, env: { GH_TOKEN: "first" },
+      now: () => at, requestIdentity: async () => ({ status }) });
+    assert.equal((await pane.refresh()).reason, reason);
+    at += 1000;
+    const other = claimIdentityBootstrap(pane.root, { host: "github.com", credentialKey: "b".repeat(64), now: at });
+    assert.equal(other.ok, true);
+    const held = await pane.refresh();
+    assert.equal(held.reason, reason);
+    assert.equal(held.retryAt, NOW + 60_000);
+  }
+});
+
+test("a deferred 401 keeps its login remedy when the registry becomes writable", async (t) => {
+  const { pathOptions } = box(t);
+  let tick = 0;
+  let clock;
+  const pane = createIdentityCoordinator({ host: "github.com", pathOptions, env: { GH_TOKEN: "denied" },
+    now: () => NOW, requestIdentity: async () => {
+      writeFileSync(join(pane.root, "registry.json.lock"), JSON.stringify({ pid: process.pid, nonce: randomUUID() }),
+        { flag: "wx", mode: 0o600 });
+      // Advance the completion deadline while a real owner holds the lock.
+      clock = t.mock.method(performance, "now", () => tick += 60_000);
+      return { status: 401 };
+    } });
+  assert.equal((await pane.refresh()).reason, "busy");
+  clock.mock.restore();
+  unlinkSync(join(pane.root, "registry.json.lock"));
+  const hold = await pane.refresh();
+  assert.equal(hold.reason, "credential-unavailable");
+  assert.equal(hold.retryAt, NOW + 60_000);
 });
