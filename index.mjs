@@ -27,6 +27,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createHmac, createPrivateKey, randomUUID, sign as cryptoSign, timingSafeEqual } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
+  accessSync,
   constants as fsConstants,
   chmodSync,
   closeSync,
@@ -12804,6 +12805,7 @@ const KEY_TABLE = [
   ["/", "Focus: search loaded Issues or Pull requests"],
   ["a", "Personal attention: direct review/assignment facts (standalone human user)"],
   ["w", "Adjust table column widths"],
+  ["U", "Updates (ordinary data tabs): check npm for a newer gh-glance; upgrade command"],
   ["?", "Open / close contextual help; n / p changes page"],
   ["q / Esc / Ctrl+C", "Quit (Esc leaves width mode)"],
 ];
@@ -12831,6 +12833,7 @@ const HELP_PRIORITY = [
   "a",
   "s",
   "g",
+  "U",
 ];
 
 function helpLines(maxRows) {
@@ -12967,6 +12970,13 @@ Environment:
   GH_GLANCE_GITHUB_STATUS=off
                             Turn off the githubstatus.com check in
                             Events (an http(s) URL replaces the endpoint)
+  GH_GLANCE_UPDATES=prompt  Check npm once a day for a newer gh-glance, show a
+                            notice and offer it once in a new pane (default)
+  GH_GLANCE_UPDATES=notify  Check once a day, but show only the notice
+  GH_GLANCE_UPDATES=manual  Check only when you press U
+  GH_GLANCE_UPDATES=off     Never ask npm for the latest version
+  GH_GLANCE_UPDATE_MOUSE=1  Click the update notice, links and choices; the
+                            terminal then needs a modifier to select text
   GH_GLANCE_ICONS=unicode   Unicode status glyphs and text row substitutes
   GH_GLANCE_ICONS=ascii     ASCII-only status and row icons
   GH_GLANCE_NO_ANIMATION=1  Stop motion; semantic status words remain
@@ -13121,7 +13131,7 @@ const headlessEntry = IS_MAIN && runtime.headlessMode;
 const [ReactModule, InkModule] = headlessEntry
   ? [{ default: { Component: class {}, createElement: () => null, memo: (component) => component } }, {}]
   : await (startupUiModules ?? loadUiModules());
-const { render, measureElement, Box, Text, useStdout, useInput, useStdin, useApp } = InkModule;
+const { render, measureElement, Box, Text, useStdout, useInput, usePaste, useStdin, useApp } = InkModule;
 
 const React = ReactModule.default;
 const { useState, useEffect, useMemo, useRef, useCallback } = ReactModule;
@@ -13349,23 +13359,69 @@ const TERMINAL_REPORT = /\x1b\[(?:(<\d+;\d+;\d+[Mm])|([IO]))/g;
 // eslint-disable-next-line no-control-regex -- every report begins with Escape
 const TERMINAL_REPORT_PREFIX = /\x1b(?:\[(?:<[\d;]{0,24})?)?$/;
 
+const PASTE_START = "\x1b[200~";
+const PASTE_END = "\x1b[201~";
+
 // Returns scan(chunk, nowMs) -> reports for one input stream. A mouse report
 // carries the form parseSgrMouse accepts. A report split across two reads is
 // joined only within 20 ms, the window after which Ink flushes an incomplete
 // escape sequence as text. The caller passes the time, so there is no timer.
+//
+// Text inside a bracketed paste is never a report. The paste state has no time
+// limit, because a slow paste stays a paste, and only a partial delimiter is
+// kept, never the pasted text. After a call, `scan.pasted` says whether that
+// chunk held any part of a paste and `scan.pasteOpen` whether one is unfinished.
+// `scan.rest` names what the chunk held beside complete reports: null for
+// nothing, "unfinished" for the start of one more report, and "other" for keys,
+// text or a paste. `scan.stalled` says that such a start from an earlier chunk
+// never became a report, so it was a key.
 function createTerminalReportScanner() {
   let pending = "";
   let pendingAt = 0;
-  return (chunk, nowMs) => {
-    const text = (nowMs - pendingAt <= TERMINAL_REPORT_PENDING_MS ? pending : "") + chunk;
+  let inPaste = false;
+  let partial = "";
+
+  function scanText(chunk, nowMs) {
+    scan.stalled = pending !== "" && nowMs - pendingAt > TERMINAL_REPORT_PENDING_MS;
+    const text = (scan.stalled ? "" : pending) + chunk;
     // No report terminator is a prefix character, so a prefix at the end of
     // the text always lies after the last complete report.
     pending = TERMINAL_REPORT_PREFIX.exec(text)?.[0] ?? "";
     pendingAt = nowMs;
+    const rest = text.replace(TERMINAL_REPORT, "");
+    if (rest) scan.rest = rest === pending ? "unfinished" : "other";
     return Array.from(text.matchAll(TERMINAL_REPORT), (match) => match[1]
       ? { type: "mouse", input: `[${match[1]}` }
       : { type: match[2] === "I" ? "focus-in" : "focus-out" });
-  };
+  }
+
+  function scan(chunk, nowMs) {
+    const text = partial + chunk;
+    const reports = [];
+    let from = 0;
+    let unread = partial.length; // the partial delimiter was read as text when it arrived
+    scan.pasted = inPaste;
+    scan.rest = null;
+    scan.stalled = false;
+    for (;;) {
+      const at = text.indexOf(inPaste ? PASTE_END : PASTE_START, from);
+      const end = at === -1 ? text.length : at;
+      if (!inPaste && end > unread) reports.push(...scanText(text.slice(unread, end), nowMs));
+      if (at === -1) break;
+      pending = "";
+      inPaste = !inPaste;
+      scan.pasted = true;
+      from = unread = at + PASTE_START.length;
+    }
+    const next = inPaste ? PASTE_END : PASTE_START;
+    let size = Math.min(next.length - 1, text.length - from);
+    while (size > 0 && !text.endsWith(next.slice(0, size))) size -= 1;
+    partial = next.slice(0, size);
+    scan.pasteOpen = inPaste;
+    if (scan.pasted) scan.rest = "other";
+    return reports;
+  }
+  return scan;
 }
 
 // The input stream to hand to Ink's render(). Ink takes input only through
@@ -13374,13 +13430,19 @@ function createTerminalReportScanner() {
 // stream: listeners, raw mode, encoding and ref counts never rest on the
 // Proxy. The tap adds no listener and holds no byte, so when Ink stops reading
 // (terminal handoff, exit) it sees nothing and a child process loses nothing.
-function observeTerminalReports(stdin, onReport, now = () => performance.now()) {
+//
+// `onRead` hears of every chunk before anything handles it: `active` unless it
+// only told that this pane gained focus, `rest` and `stalled` from the scanner.
+function observeTerminalReports(stdin, onReport, now = () => performance.now(), onRead = () => {}) {
   const scan = createTerminalReportScanner();
   const read = (...args) => {
     const chunk = stdin.read(...args);
     if (chunk !== null) {
       const text = typeof chunk === "string" ? chunk : chunk.toString("latin1");
-      for (const report of scan(text, now())) {
+      const reports = scan(text, now());
+      onRead({ active: text.replaceAll("\x1b[I", "") !== "", rest: scan.rest, stalled: scan.stalled });
+      if (scan.pasted) reports.unshift({ type: "paste", open: scan.pasteOpen });
+      for (const report of reports) {
         try {
           onReport(report);
         } catch {
@@ -13541,8 +13603,75 @@ function sameElementMetrics(left, right) {
   );
 }
 
-function shouldEnableMouseReporting({ interactive, widthMode }) {
-  return Boolean(interactive && widthMode);
+function shouldEnableMouseReporting({ interactive, widthMode, updateTarget }) {
+  return Boolean(interactive && (widthMode || updateTarget));
+}
+
+// Clicks on what the app offers about an update: the notice, and in its panel
+// the links and choices. Off unless asked for, because a terminal that reports
+// the mouse no longer selects text or scrolls with it.
+const updateMouseEnabled = (env = process.env) => env.GH_GLANCE_UPDATE_MOUSE?.trim() === "1";
+
+// Turns mouse reports into clicks on `targets`, a set of { id, box() } that the
+// drawn components fill. A click is a press and a release of the plain left
+// button inside one box, and `run(id)` does what the key for it does. `scene()`
+// names everything that the targets depend on: a click needs it unchanged from
+// press to release, and on the screen. Every other input in between ends the
+// click.
+//
+// A click can move the targets, and then the next press of a double click is
+// above one that the user did not choose. So a run of quick clicks on one row
+// counts once, until a key or a pause.
+const DOUBLE_CLICK_MS = 500;
+
+function createUpdateClicks({ targets = new Set(), scene, run, now = () => performance.now() }) {
+  let pressed = null;
+  let painted = null;
+  let rest = null;
+  let last = null;
+
+  function hit({ x, y }) {
+    if (scene() !== painted) return null;
+    for (const { id, box } of targets) {
+      const metrics = box();
+      if (metrics && x >= metrics.x && x < metrics.x + metrics.width &&
+          y >= metrics.y && y < metrics.y + metrics.height) return { id, metrics };
+    }
+    return null;
+  }
+
+  return {
+    targets,
+    // Called after a frame was written.
+    paint() {
+      const shown = scene();
+      if (shown !== painted) pressed = null;
+      painted = shown;
+    },
+    cancel() { pressed = null; },
+    // Called for every read, before the reports in it.
+    read(held) {
+      rest = held.rest;
+      if (rest === "other" || held.stalled) pressed = last = null;
+    },
+    report(input) {
+      const began = pressed;
+      pressed = null;
+      const event = input.startsWith("[<0;") ? parseSgrMouse(input) : null;
+      if (!event || rest === "other") return;
+      const found = hit(event);
+      if (event.action === "press") {
+        const again = last?.y === event.y && now() - last.at < DOUBLE_CLICK_MS;
+        if (again) last.at = now();
+        pressed = again ? null : found;
+      // An unfinished report can still turn out to be the Escape key.
+      } else if (rest === null && began && found && began.id === found.id &&
+          sameElementMetrics(began.metrics, found.metrics)) {
+        last = { y: event.y, at: now() };
+        run(found.id);
+      }
+    },
+  };
 }
 
 // ---------- Panel frame ----------
@@ -17440,6 +17569,17 @@ function wrapPanelText(text, width) {
   return lines;
 }
 
+// Wraps in bounded chunks, so the remote-field sanitizer cannot clip a long
+// local value or consume its tail with a label prefix.
+function wrapUnclippedText(text, width) {
+  const points = [...text];
+  const lines = [];
+  for (let offset = 0; offset < points.length; offset += MAX_FIELD_LENGTH) {
+    lines.push(...wrapPanelText(points.slice(offset, offset + MAX_FIELD_LENGTH).join(""), width));
+  }
+  return lines;
+}
+
 function contextualPanelLayout(view, { cols, rows } = {}) {
   const width = Math.max(1, cols - 5);
   const capacity = Math.max(1, rows - 6);
@@ -17492,17 +17632,8 @@ function contextHelpPages({ view, target, tab, remoteSetup = false }, keys = key
   const action = ambiguous ? "Run gh repo set-default to choose one, then restart; or restart with gh-glance --repo owner/name."
     : remoteSetup ? "Close help with ?, then Enter to start gh repo create; or restart with gh-glance --repo owner/name."
       : view.action;
-  // Wrap validated identity in bounded chunks so the remote-field sanitizer
-  // cannot clip a long accepted target or consume its tail with a label prefix.
   const targetLines = [["Target", target.repository ?? target.label], ["Host", target.host ?? "unresolved"]]
-    .flatMap(([label, value]) => {
-      const text = `${label}: ${value}`;
-      const wrapped = [];
-      for (let offset = 0; offset < text.length; offset += MAX_FIELD_LENGTH) {
-        wrapped.push(...wrapPanelText(text.slice(offset, offset + MAX_FIELD_LENGTH), cols));
-      }
-      return wrapped;
-    });
+    .flatMap(([label, value]) => wrapUnclippedText(`${label}: ${value}`, cols));
   const context = [title, action, view.sourceCheck,
     ...targetLines,
     "Target selection does not confirm access.",
@@ -18237,6 +18368,1068 @@ function createGitHubStatusMonitor({ config, log, fetchImpl = globalThis.fetch, 
   };
 }
 
+// ---------- Published version check ----------
+
+// Homebrew and npm both install the package that npm publishes, so its public
+// `latest` document is the only thing this check reads. The request carries
+// nothing about this pane, its repository or its account. Only the version is
+// used from the reply: an address, script or command in it is ignored.
+const UPDATE_URL = "https://registry.npmjs.org/gh-glance/latest";
+const UPDATE_RELEASES_URL = "https://github.com/juan294/gh-glance/releases";
+const UPDATE_GUIDE_URL = "https://github.com/juan294/gh-glance/blob/main/docs/user-manual.md#install";
+const UPDATE_MAX_BYTES = 64 * 1024;
+const UPDATE_TIMEOUT_MS = 5_000;
+const UPDATE_GAP_MS = 60_000;
+const UPDATE_HELPER_TIMEOUT_MS = 3_000;
+const UPDATE_COPIED_MS = 1_500;
+// A held key starts to repeat after the first delay and then keeps the second.
+// Both are longer than the common desktop defaults.
+const UPDATE_KEY_HOLD_MS = 1_000;
+const UPDATE_KEY_REPEAT_MS = 250;
+const UPDATE_ENV = "GH_GLANCE_UPDATES";
+const UPDATE_POLICIES = ["prompt", "notify", "manual", "off"];
+// The body of a 24x10 pane: the smallest panel that can page its text and still
+// show one whole action.
+const UPDATE_MIN_WIDTH = 19;
+const UPDATE_MIN_HEIGHT = 4;
+
+// What the panel can do. An action with a `key` runs from any page of the panel,
+// and `hint` is its name in the footer.
+const UPDATE_ACTIONS = {
+  notes: { key: "L", label: "Release notes", hint: "Notes", url: UPDATE_RELEASES_URL },
+  guide: { key: "I", label: "Installation guide", hint: "Guide", url: UPDATE_GUIDE_URL },
+  retry: { key: "r", label: "Retry", hint: "Retry" },
+  copy: { label: "Copy command" },
+  "copy-only": { label: "Copy only" },
+  later: { label: "Remind me tomorrow" },
+  skip: { label: "Skip this version" },
+};
+
+// [major, minor, patch] of a published version, or null. npm's `latest` tag can
+// name a prerelease, and this value reaches the terminal, so anything except
+// three plain numbers is refused.
+function parsePublishedVersion(value) {
+  if (typeof value !== "string" || value.length > 50) return null;
+  const match = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.exec(value);
+  const parts = match?.slice(1).map(Number) ?? null;
+  return parts?.every(Number.isSafeInteger) ? parts : null;
+}
+
+// Negative, zero or positive, or null when either side cannot be compared.
+function comparePublishedVersions(left, right) {
+  const a = parsePublishedVersion(left);
+  const b = parsePublishedVersion(right);
+  if (!a || !b) return null;
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+}
+
+function updatePolicy(env = process.env) {
+  const setting = (name) => typeof env[name] === "string" ? env[name].trim() : "";
+  const value = setting(UPDATE_ENV).toLowerCase();
+  if (value === "off" || value === "0") {
+    return { policy: "off", reason: `Updates off. Set ${UPDATE_ENV}=manual and restart.` };
+  }
+  if (UPDATE_POLICIES.includes(value)) return { policy: value, reason: null };
+  if (value) {
+    return { policy: "off", reason: `Updates off. ${UPDATE_ENV} accepts ${UPDATE_POLICIES.join(", ")}.` };
+  }
+  // Someone who turned off or redirected the GitHub status check has declined
+  // public requests, and has not asked for this one.
+  return { policy: setting(GITHUB_STATUS_ENV) ? "manual" : "prompt", reason: null };
+}
+
+// Why this pane may not check for updates, or null. An unknown host is refused:
+// only a pane that shows github.com may contact a second public service.
+function updateRefusal({ env = process.env, platform = process.platform, interactive = false, host = null,
+  repository = null, setupProblem = false } = {}) {
+  const { policy, reason } = updatePolicy(env);
+  if (policy === "off") return reason;
+  if (platform !== "darwin" && platform !== "linux") return "Updates are checked on macOS and Linux only.";
+  if (env.CI || env.CONTINUOUS_INTEGRATION) return "Updates are not checked in CI.";
+  if (!interactive) return "Updates require an interactive terminal.";
+  if (host !== "github.com") return "Updates require a github.com target.";
+  if (setupProblem || !repository) return "Updates require a repository.";
+  return null;
+}
+
+// One GET with one deadline for the headers and the body. The reasons are fixed
+// text: nothing the server or the network stack says is repeated.
+async function fetchPublishedVersion({ signal = null, fetchImpl = globalThis.fetch,
+  timeoutMs = UPDATE_TIMEOUT_MS } = {}) {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), timeoutMs);
+  const combined = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+  // Raced as well as passed on, so a transport that ignores its signal cannot
+  // hold the panel past the deadline.
+  const stopped = new Promise((_resolve, reject) => {
+    const stop = () => reject(new Error("stopped"));
+    if (combined.aborted) stop();
+    else combined.addEventListener("abort", stop, { once: true });
+  });
+  const unexpected = { ok: false, reason: "npm returned an unexpected response." };
+  const request = async () => {
+    const response = await fetchImpl(UPDATE_URL, { signal: combined, headers: { accept: "application/json" },
+      credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
+    try {
+      if (combined.aborted) throw new Error("stopped");
+      if (response.status !== 200) return unexpected;
+      const manifest = JSON.parse(await readBoundedText(response, UPDATE_MAX_BYTES));
+      return isRecord(manifest) && manifest.name === "gh-glance" && parsePublishedVersion(manifest.version)
+        ? { ok: true, version: manifest.version } : unexpected;
+    } catch (error) {
+      if (error?.message === "oversize" || error instanceof SyntaxError) return unexpected;
+      throw error;
+    } finally {
+      // Refused before it was read. A body already read rejects this harmlessly.
+      response.body?.cancel().catch(() => {});
+    }
+  };
+  try {
+    return await Promise.race([request(), stopped]);
+  } catch {
+    return { ok: false, reason: deadline.signal.aborted ? `npm did not answer within ${timeoutMs / 1000} seconds.`
+      : "Could not reach registry.npmjs.org." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function realpathOrNull(path) {
+  try { return realpathSync(path); } catch { return null; }
+}
+
+// The file a shell would run for `name`. It is located, never executed.
+function firstExecutable(name, env = process.env) {
+  if (!env.PATH) return null;
+  for (const directory of env.PATH.split(":")) {
+    const path = join(isAbsolute(directory) ? directory : join(process.cwd(), directory), name);
+    try {
+      accessSync(path, fsConstants.X_OK);
+      if (statSync(path).isFile()) return path;
+    } catch { /* not here; look in the next directory */ }
+  }
+  return null;
+}
+
+// Which package manager installed the running file, proved from local paths. A
+// command is offered only when the tool it names, as this environment finds it,
+// belongs to the same installation. Everything else is unknown: a guess would
+// update a different copy, and the user would see no change.
+function detectInstallation({ entry = fileURLToPath(import.meta.url), running = version, env = process.env,
+  execPath = process.execPath } = {}) {
+  const unknown = { kind: "unknown", command: null, prefix: null };
+  const file = realpathOrNull(entry);
+  const tail = "/lib/node_modules/gh-glance/index.mjs";
+  if (!file?.endsWith(tail)) return unknown;
+  try {
+    // An upgrade can replace the files under a pane that is still running.
+    if (JSON.parse(readFileSync(join(dirname(file), "package.json"), "utf8")).version !== running) return unknown;
+  } catch {
+    return unknown;
+  }
+  const root = file.slice(0, -tail.length);
+  const inDirectory = (path, directory) => path !== null && realpathOrNull(dirname(path)) === directory;
+  if (root.split("/").includes("Cellar")) {
+    // A Homebrew tree also holds a node_modules directory, and npm must never
+    // change it. A missing or different brew therefore ends here as unknown.
+    const [, prefix, keg] = /^(.+)\/Cellar\/gh-glance\/([^/_]+)(?:_[0-9]+)?\/libexec$/.exec(root) ?? [];
+    if (keg !== running) return unknown;
+    const brew = firstExecutable("brew", env);
+    return inDirectory(brew, join(prefix, "bin")) && realpathOrNull(brew)?.startsWith(`${prefix}/`)
+      ? { kind: "homebrew", command: "brew upgrade gh-glance", prefix } : unknown;
+  }
+  const [active, node, npm] = ["gh-glance", "node", "npm"].map((name) => firstExecutable(name, env));
+  const consistent = [active, node, npm].every((path) => inDirectory(path, join(root, "bin"))) &&
+    realpathOrNull(active) === file && realpathOrNull(node) === realpathOrNull(execPath);
+  // An explicit prefix sends `npm update -g` to another tree.
+  const redirected = Object.entries(env).some(([name, value]) =>
+    (name === "PREFIX" || /^npm_config_prefix$/i.test(name)) && value && realpathOrNull(value) !== root);
+  return consistent && !redirected ? { kind: "npm", command: "npm update -g gh-glance", prefix: root } : unknown;
+}
+
+// The browser and clipboard helpers get only what a desktop program needs to
+// find the user's session: no token, no NODE_OPTIONS, no BROWSER command.
+const DESKTOP_HELPER_ENV = ["PATH", "HOME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "DISPLAY",
+  "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "DESKTOP_SESSION", "XDG_RUNTIME_DIR",
+  "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS",
+  "XDG_DATA_HOME", "XDG_DATA_DIRS", "KDE_FULL_SESSION", "KDE_SESSION_VERSION"];
+
+// Resolves when the helper accepted the request. It waits for the direct child
+// only: wl-copy and xclip leave a background process that serves the clipboard.
+function runDesktopHelper([command, ...args], { input = null, signal, env = process.env,
+  timeoutMs = UPDATE_HELPER_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const child = spawn(command, args, {
+      env: Object.fromEntries(DESKTOP_HELPER_ENV.filter((name) => env[name] !== undefined)
+        .map((name) => [name, env[name]])),
+      stdio: [input === null ? "ignore" : "pipe", "ignore", "ignore"],
+      signal, killSignal: "SIGKILL",
+    });
+    // Not spawn's own timeout and not AbortSignal.timeout: on Node 22 the first
+    // outlives a missing program, and the second can be collected before it fires.
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      // A helper that exits before it took the whole command copied nothing.
+      const delivered = input === null || child.stdin.writableFinished;
+      if (code === 0 && delivered) resolve();
+      else reject(new Error("the helper failed"));
+    });
+    // A broken pipe is reported by the exit above.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
+  });
+}
+
+function clipboardCommand({ platform = process.platform, env = process.env } = {}) {
+  if (platform === "darwin") return ["pbcopy"];
+  if (platform !== "linux") return null;
+  if (env.WAYLAND_DISPLAY) return ["wl-copy"];
+  return env.DISPLAY ? ["xclip", "-selection", "clipboard"] : null;
+}
+
+// What the panel says and offers for one state, before it is fitted to a pane.
+// `choices` are the actions Enter can run; `actions` are all enabled ones.
+function updatePanelContent({ state, running = version, latest = null, checkedAt = null, reason = null,
+  notice = null, installation = null, retryAt = null, fault = null, path = "", reminders = false, unsaved = null,
+  automatic = false } = {}) {
+  const pad = (value) => String(value).padStart(2, "0");
+  const clock = (at) => {
+    const date = new Date(at);
+    return [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join(":");
+  };
+  const text = (value, tone = null, indent = 0) => ({ text: value, tone, indent });
+  // A line that names an action also enables it, and can be clicked.
+  const action = (id) => ({ ...text(`${UPDATE_ACTIONS[id].key} ${UPDATE_ACTIONS[id].label}`), id });
+  const again = `r ${fault ? "Check from this pane only" : UPDATE_ACTIONS.retry.label}`;
+  const retry = text(retryAt === null ? again : `${again} after ${clock(Math.ceil(retryAt / 1000) * 1000)}`);
+  const actions = retryAt === null ? ["retry"] : [];
+  const said = [
+    ...(notice ? [text(notice.text, "attention"), ...(notice.url ? [text(notice.url)] : [])] : []),
+    ...(unsaved ? [text("Reminder not saved. Retry or Esc to close.", "attention")] : []),
+    ...(unsaved === "copy" ? [text("Copy only leaves the reminder unchanged.")] : []),
+  ];
+  // Without the shared file there is no automatic check, and no reminder.
+  const broken = !fault ? [] : [
+    ...(fault === "damaged" ? [text("The shared update file is damaged:", "attention"), text(path),
+      text("Close panes and move the update file aside, then restart.")]
+      : fault === "newer" ? [text("The shared update file was written by a newer gh-glance:", "attention"), text(path)]
+        : [text("The shared update file is not private or cannot be written:", "attention"), text(path),
+          text("Use a private writable config directory and restart.")]),
+    retry,
+  ];
+  const versions = `Published: v${latest}. You have v${running}.`;
+  const result = (title, tone, details, { choices = [], actions = [] } = {}) =>
+    ({ title, latest, command: installation?.command ?? null,
+      choices: choices.map((id) => ({ id, label: UPDATE_ACTIONS[id].label })),
+      actions: [...new Set([...choices, ...details.flatMap(({ id }) => id ?? []), ...actions])],
+      details: [text(title, tone), ...said, ...details] });
+  switch (state) {
+    case "refused": return result("Updates unavailable", "title", [text(reason)]);
+    case "unknown-build": return result("Cannot compare this build", "title", [
+      text(`You have ${safe(running) || "an unknown version"}.`), action("notes")]);
+    case "checking": return result("Checking for updates", "title", [
+      text(`You have v${running}.`), text("Asking registry.npmjs.org for the latest version.")]);
+    case "following": return result("Checking in another pane", "title", [
+      text(`You have v${running}.`), text("This pane shows the answer when it arrives.")]);
+    case "copied": return result("Command copied", "ok", [text(installation.command, "command", 2)]);
+    case "failed": return result("Update check unavailable", "attention", [
+      ...(reason ? [text(reason)] : []), ...(fault ? broken : [retry])], { actions });
+    default: break;
+  }
+  const stale = reason ? [text(`Checked at ${clock(checkedAt)}. The last check failed: ${reason}`, "attention")] : [];
+  if (state === "current") {
+    return result("Up to date", "ok", [text(versions), ...stale, action("notes"), ...broken], { actions });
+  }
+  const { kind, command, prefix } = installation;
+  const manager = kind === "homebrew" ? [
+    text("You installed gh-glance with Homebrew."),
+    text(command, "command", 2),
+    text("Homebrew may take time to catch up with npm."),
+  ] : kind === "npm" ? [
+    text("This is probably a global npm install."),
+    text(command, "command", 2),
+    text(`npm must use this prefix: ${prefix}`),
+  ] : [
+    text("The installer of this copy could not be confirmed."),
+    action("guide"),
+  ];
+  return result("Update available", "ok", [
+    text(versions), ...stale, action("notes"), text(""),
+    ...manager,
+    text("After upgrading, restart your panes and check gh-glance --version."),
+    ...(automatic && reminders ? [text("To see only the footer notice, set GH_GLANCE_UPDATES=notify.")] : []),
+    ...broken,
+  ], { actions, choices: [
+    ...(kind !== "unknown" ? ["copy"] : reminders ? [] : ["guide"]),
+    ...(unsaved === "copy" ? ["copy-only"] : []),
+    ...(reminders ? ["later", "skip"] : []),
+  ] });
+}
+
+// Names what else exists beside the visible lines: pages of text and choices.
+// Null when the edge of a body of `width` cells has no room for it.
+function updatePanelEdge({ page, pages, selected, choices }, width) {
+  const position = selected ? `${choices.findIndex(({ id }) => id === selected) + 1} of ${choices.length}` : null;
+  const paged = pages > 1 ? [`Page ${page + 1}/${pages}`, `${page + 1}/${pages}`]
+    .map((label) => [label, position].filter(Boolean).join(" · ")) : [];
+  return [...paged, position].find((label) => label && label.length < width) ?? null;
+}
+
+// Fits the content to a body of `width` x `height` cells. Everything is shown
+// together when it fits; otherwise the text is paged above the one selected
+// action, which stays on the last row so it is never out of sight.
+function updatePanelLayout(content, { width, height, page = 0, selected = null } = {}) {
+  if (width < UPDATE_MIN_WIDTH || height < UPDATE_MIN_HEIGHT) {
+    return { lines: ["Enlarge this pane", "Esc Back, q Quit"].flatMap((line) => wrapPanelText(line, width))
+      .slice(0, Math.max(1, height)).map((text) => ({ text, tone: null })),
+    page: 0, pages: 1, selected: null, edge: null, choices: [], actions: [], latest: null, command: null };
+  }
+  const { choices, actions, latest, command } = content;
+  const index = Math.max(0, choices.findIndex(({ id }) => id === selected));
+  const gap = width > UPDATE_MIN_WIDTH ? " " : "";
+  // A line with an `id` can be clicked, apart from the marker in front of it.
+  const choiceLine = ({ id, label }, at) => ({ id, marker: `${at === index ? ">" : " "}${gap}`, text: label,
+    tone: at === index ? "selected" : null });
+  const wrapped = content.details.flatMap(({ text, tone, indent, id }) => {
+    const margin = width >= 40 ? indent : 0;
+    return text ? wrapUnclippedText(text, width - margin).map((line) => ({ text: " ".repeat(margin) + line, tone, id }))
+      : [{ text: "", tone }];
+  });
+  const compact = wrapped.filter(({ text }) => text);
+  const layout = (lines, at = 0, pages = 1) => {
+    const fitted = { lines, page: at, pages, selected: choices[index]?.id ?? null, choices, actions, latest, command };
+    return { ...fitted, edge: updatePanelEdge(fitted, width) };
+  };
+  for (const [details, separator] of [[wrapped, [{ text: "", tone: null }]], [compact, []]]) {
+    const lines = [...details, ...(choices.length > 0 ? separator : []), ...choices.map(choiceLine)];
+    if (lines.length <= height) return layout(lines);
+  }
+  const capacity = height - (choices.length > 0 ? 1 : 0);
+  const pages = Math.ceil(compact.length / capacity);
+  const current = clampHelpPage(page, pages);
+  const shown = compact.slice(current * capacity, (current + 1) * capacity);
+  if (choices.length > 0) {
+    while (shown.length < capacity) shown.push({ text: "", tone: null });
+    shown.push(choiceLine(choices[index], index));
+  }
+  return layout(shown, current, pages);
+}
+
+const UPDATE_STATE_VERSION = 1;
+const UPDATE_STATE_MAX_BYTES = 4 * 1024;
+const UPDATE_ATTEMPT_LIVE_MS = 10_000;
+
+// Beside preferences.json: one record for this user's configuration root,
+// whatever repository, account or gh-glance version a pane uses.
+function updateStatePath(options) {
+  return join(dirname(widthPreferencesPath(options)), "updates", "state.json");
+}
+
+function emptyUpdateState() {
+  return { version: UPDATE_STATE_VERSION, attempt: null, latest: null, prompted: null, skippedVersion: null,
+    remindAfter: null };
+}
+
+function validUpdateState(doc) {
+  const time = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
+  const release = (value) => parsePublishedVersion(value) !== null;
+  const nullOr = (value, check) => value === null || check(value);
+  return exactKeys(doc, Object.keys(emptyUpdateState())) && doc.version === UPDATE_STATE_VERSION &&
+    nullOr(doc.attempt, (attempt) => exactKeys(attempt, ["uuid", "start", "state"]) &&
+      validGovernorId(attempt.uuid) && time(attempt.start) && ["pending", "ok", "failed"].includes(attempt.state)) &&
+    nullOr(doc.latest, (latest) => exactKeys(latest, ["version", "checkedAt"]) &&
+      release(latest.version) && time(latest.checkedAt)) &&
+    nullOr(doc.prompted, time) && nullOr(doc.skippedVersion, release) && nullOr(doc.remindAfter, time);
+}
+
+// The shared update record. Every pane of this user reads and writes it, so a
+// file it cannot trust is reported and left exactly as it was found: "unsafe"
+// (not a private file or directory of this user), "damaged", "newer" (written
+// by a later schema) or "unwritable".
+function createUpdateStore({ path = updateStatePath(), uuid = randomUUID, observe = null } = {}) {
+  const directory = dirname(path);
+  const owned = (stat) => typeof process.getuid !== "function" || stat.uid === process.getuid();
+
+  // lstat, so a link is refused rather than followed.
+  function directoryFault(target, forbidden) {
+    const stat = lstatSync(target, { throwIfNoEntry: false });
+    if (!stat) return "missing";
+    return stat.isDirectory() && owned(stat) && (stat.mode & forbidden) === 0 ? null : "unsafe";
+  }
+
+  // The configuration directory can be readable by others, as it is until
+  // another writer tightens it. Nobody else may be able to replace what is in it.
+  const locationFault = () => directoryFault(dirname(directory), 0o022) ?? directoryFault(directory, 0o077);
+
+  function read() {
+    const empty = { fault: null, record: emptyUpdateState() };
+    let descriptor;
+    try {
+      const fault = locationFault();
+      if (fault) return fault === "missing" ? empty : { fault, record: null };
+      descriptor = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+      const stat = fstatSync(descriptor);
+      if (!stat.isFile() || !owned(stat) || (stat.mode & 0o077) !== 0) return { fault: "unsafe", record: null };
+      if (stat.size > UPDATE_STATE_MAX_BYTES) return { fault: "damaged", record: null };
+      let doc = null;
+      try { doc = JSON.parse(readFileSync(descriptor, "utf8")); } catch { /* reported as damaged */ }
+      if (validUpdateState(doc)) return { fault: null, record: doc };
+      return { fault: Number.isSafeInteger(doc?.version) && doc.version > UPDATE_STATE_VERSION ? "newer" : "damaged",
+        record: null };
+    } catch (error) {
+      return error?.code === "ENOENT" ? empty : { fault: "unsafe", record: null };
+    } finally {
+      if (descriptor !== undefined) closeSync(descriptor);
+    }
+  }
+
+  // withFileLock reads and removes its own files by name, so everything under
+  // those names must be a small private file of this user before it starts.
+  function lockFault() {
+    const prefix = `${basename(path)}.lock`;
+    return readdirSync(directory).filter((name) => name.startsWith(prefix)).some((name) => {
+      const stat = lstatSync(join(directory, name), { throwIfNoEntry: false });
+      return stat && !(stat.isFile() && owned(stat) && (stat.mode & 0o077) === 0 && stat.size <= UPDATE_STATE_MAX_BYTES);
+    }) ? "unsafe" : null;
+  }
+
+  // Replaces the record in one step. Only the file this call created is ever
+  // removed or renamed: an entry already using the temporary name, or one that
+  // took its place, belongs to somebody else.
+  function write(record) {
+    const temporary = `${path}.${uuid()}.tmp`;
+    let descriptor = openSync(temporary, "wx", 0o600);
+    let created = null;
+    try {
+      created = fstatSync(descriptor);
+      writeFileSync(descriptor, `${JSON.stringify(record)}\n`, "utf8");
+      closeSync(descriptor);
+      descriptor = undefined;
+      observe?.(temporary);
+      const stat = lstatSync(temporary);
+      if (stat.ino !== created.ino || stat.dev !== created.dev) throw new Error("the temporary file was replaced");
+      renameSync(temporary, path);
+    } catch (error) {
+      if (descriptor !== undefined) closeSync(descriptor);
+      unlinkMatchingInode(temporary, created);
+      throw error;
+    }
+  }
+
+  // Runs `decide` on the current record under the lock, and saves the record it
+  // returns as `next`. Nothing slow may run in it. Returns status "saved",
+  // "unchanged", "busy" or "fault", with what `decide` returned.
+  function update(decide) {
+    try {
+      if (locationFault() === "missing") mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const fault = locationFault() ?? lockFault();
+      if (fault) return { status: "fault", fault };
+      // withFileLock would make a read-only directory writable again, and a
+      // rename replaces a read-only file.
+      const allows = (target, bits) => ((lstatSync(target, { throwIfNoEntry: false })?.mode ?? bits) & bits) === bits;
+      if (!allows(directory, 0o700) || !allows(path, 0o600)) return { status: "fault", fault: "unwritable" };
+    } catch {
+      return { status: "fault", fault: "unwritable" };
+    }
+    const outcome = withFileLock(`${path}.lock`, () => {
+      const { fault, record } = read();
+      if (fault) return { ok: true, status: "fault", fault };
+      const decision = decide(structuredClone(record));
+      if (decision?.next) write(decision.next);
+      return { ok: true, ...decision, status: decision?.next ? "saved" : "unchanged", record: decision?.next ?? record };
+    }, { waitMs: 0 });
+    return outcome.ok ? outcome
+      : outcome.reason === "busy" ? { status: "busy" } : { status: "fault", fault: "unwritable" };
+  }
+
+  return { path, read, update };
+}
+
+// ---------- Update record rules ----------
+//
+// Decisions on one record at one moment. Dates are the user's local calendar
+// days, worked out again each time, so a day of 23 or 25 hours needs no case of
+// its own. A clock that moved back leaves records from the future: they never
+// count as fresh, and never hold a request back.
+
+const UPDATE_WAKE_MS = 60 * 60_000;
+const UPDATE_MENU_MS = 3_000;
+
+const sameLocalDay = (left, right) => new Date(left).toDateString() === new Date(right).toDateString();
+
+function nextLocalMidnight(at) {
+  const date = new Date(at);
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
+}
+
+function releaseToday(release, at) {
+  return release && release.checkedAt <= at && sameLocalDay(release.checkedAt, at) ? release : null;
+}
+
+function updateGapLeft(record, at) {
+  const age = record?.attempt ? at - record.attempt.start : Infinity;
+  return age >= 0 && age < UPDATE_GAP_MS ? UPDATE_GAP_MS - age : 0;
+}
+
+function liveUpdateAttempt(record, at) {
+  const { attempt } = record;
+  const age = attempt ? at - attempt.start : -1;
+  return attempt?.state === "pending" && age >= 0 && age < UPDATE_ATTEMPT_LIVE_MS ? attempt : null;
+}
+
+// The automatic check has one slot for each local day, and starting it uses the
+// slot: a pane that crashes, or a day offline, does not make the next pane ask.
+function updateCheckDue(record, at) {
+  return !releaseToday(record.latest, at) && !(record.attempt && sameLocalDay(record.attempt.start, at));
+}
+
+function claimUpdateCheck(record, { asked, uuid, at }) {
+  if (updateGapLeft(record, at) > 0 || (!asked && !updateCheckDue(record, at))) return {};
+  return { next: { ...record, attempt: { uuid, start: at, state: "pending" } } };
+}
+
+function finishUpdateCheck(record, { uuid, reply, at }) {
+  if (liveUpdateAttempt(record, at)?.uuid !== uuid) return { superseded: true };
+  return { next: { ...record, attempt: { ...record.attempt, state: reply.ok ? "ok" : "failed" },
+    latest: reply.ok ? { version: reply.version, checkedAt: at } : record.latest } };
+}
+
+// A pane that wants to show the menu by itself claims it: once a day for all
+// panes, and only for a release that today's last check found.
+function claimUpdateReminder(record, { running, at }) {
+  const release = releaseToday(record.latest, at);
+  const deferred = record.remindAfter !== null && record.remindAfter > at && record.remindAfter <= nextLocalMidnight(at);
+  const due = release !== null && record.attempt?.state === "ok" && comparePublishedVersions(release.version, running) > 0 &&
+    record.skippedVersion !== release.version && !deferred &&
+    !(record.prompted !== null && sameLocalDay(record.prompted, at));
+  return due ? { next: { ...record, prompted: at } } : {};
+}
+
+function answerUpdateReminder(record, { action, version, at }) {
+  if (releaseToday(record.latest, at)?.version !== version) return { changed: true };
+  return { next: { ...record, skippedVersion: action === "skip" ? version : null,
+    remindAfter: action === "skip" ? null : nextLocalMidnight(at) } };
+}
+
+// ---------- Updates in one pane ----------
+
+// Owns the update checks and the Updates panel of one pane. It holds its state
+// outside React so that a key pressed before the next render already belongs to
+// the panel, and so that a late reply can be matched against what is open now.
+//
+// With `prompt` and `notify` a check is claimed and published in the shared
+// record. With `manual`, and while that record cannot be used, a result stays in
+// this pane and never offers a reminder choice.
+function createUpdateController({ target, status = () => ({ ready: false, fault: false }), touched = () => false,
+  onChange = () => {}, running = version, env = process.env, platform = process.platform,
+  fetchImpl = (...args) => globalThis.fetch(...args), detect = () => detectInstallation({ running, env }),
+  runHelper = runDesktopHelper, store = null, monotonic = () => performance.now(), now = Date.now,
+  setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  const { policy } = updatePolicy(env);
+  const comparable = parsePublishedVersion(running) !== null;
+  const files = policy === "prompt" || policy === "notify" ? store : null;
+  let shared = { fault: null, record: emptyUpdateState() }; // the shared record as this pane last read it
+  let session = null; // a release that only this pane knows
+  let lookup = null; // { controller, asked: by the panel, uuid }
+  let claimed = null; // the last claim of this pane in the shared record
+  let failure = null; // { uuid, reason } of this pane's last own check
+  let startedAt = -Infinity;
+  let installation = null; // detected when a newer version is shown
+  let panel = null;
+  let drawn = null; // the view of the last render
+  let painted = null; // the view that the terminal shows
+  let held = null; // the last key that the panel took, while it can still repeat
+  let menuUntil = null; // when the startup window closes, once it opened
+  let menuPossible = policy === "prompt";
+  let disposed = false;
+
+  // One timer for each purpose. None of them keeps the process alive.
+  const timers = createWakeScheduler({ now, clear: clearTimer, set(run, delay) {
+    const timer = setTimer(run, Math.max(1, delay));
+    timer?.unref?.();
+    return timer;
+  } });
+  function arm(name, delay, run) {
+    timers.clear(name); // the scheduler alone would keep an earlier time
+    timers.arm(name, now() + delay, run);
+  }
+  const armed = (name) => timers.at(name) !== Infinity;
+
+  const refusal = () => updateRefusal({ env, platform, ...target() });
+  const gapLeft = () => Math.max(0, UPDATE_GAP_MS - (monotonic() - startedAt), updateGapLeft(shared.record, now()));
+  // The attempt of another pane that is asking npm at this moment.
+  const elsewhere = () => {
+    const live = shared.record && liveUpdateAttempt(shared.record, now());
+    return live && live.uuid !== claimed ? live : null;
+  };
+
+  // The newest result of today. One that could not be shared says so.
+  function release() {
+    const common = releaseToday(shared.record?.latest, now());
+    const own = releaseToday(session, now());
+    if (own && !(common?.checkedAt >= own.checkedAt)) return { ...own, saved: false };
+    return common ? { ...common, saved: true } : null;
+  }
+  const newer = (found) => found !== null && comparePublishedVersions(found.version, running) > 0;
+
+  // The panel offers another release than before. A choice that was made for the
+  // earlier one must not wait under Enter for this one.
+  function reconsider() {
+    if (!release() || panel.copied) return;
+    Object.assign(panel, { choice: null, page: 0, unsaved: null,
+      notice: { text: `The published version changed.${newer(release()) ? " Read this again, then choose." : ""}` } });
+  }
+
+  function changed() {
+    if (disposed) return;
+    const offers = panel && release()?.version;
+    if (offers) {
+      if (panel.offers && panel.offers !== offers) reconsider();
+      panel.offers = offers;
+    }
+    // One render when a retry becomes possible, so the stated time is kept.
+    if (panel && gapLeft() > 0 && !armed("retry")) arm("retry", gapLeft(), changed);
+    onChange();
+  }
+
+  function load() {
+    shared = files.read();
+    // A record that works again replaces what this pane could not save.
+    if (releaseToday(shared.record?.latest, now())) session = null;
+    if (failure?.uuid === null) failure = null;
+  }
+
+  // One locked change to the shared record. A busy lock is retried outside the
+  // critical section, and `decide` runs again on what is stored by then. A pane
+  // that sees that it lost leaves the lock to the pane that still has to write.
+  async function transact(decide, wanted) {
+    const turn = Symbol("lock");
+    for (const delay of [0, 25, 100, 250]) {
+      if (delay > 0) await new Promise((resolve) => { arm(turn, delay, resolve); });
+      if (!wanted()) return { status: "stopped" };
+      const { record } = delay > 0 ? files.read() : {};
+      const lost = record ? decide(record) : null;
+      const outcome = lost && !lost.next ? { ...lost, status: "unchanged", record } : files.update(decide);
+      if (outcome.status === "busy") continue;
+      if (outcome.record) shared = { fault: null, record: outcome.record };
+      return outcome;
+    }
+    return { status: "busy" };
+  }
+
+  function cancelLookup() {
+    if (!lookup) return;
+    lookup.controller.abort();
+    if (!release()) failure = { uuid: lookup.uuid, reason: "The last check was stopped." };
+    lookup = null;
+  }
+
+  // Reads the answer of another pane instead of asking npm again. Returns false
+  // when no other pane is asking.
+  function follow(asked = false) {
+    const live = elsewhere();
+    if (!live) return false;
+    if (panel && asked) panel.waiting = true;
+    const next = [250, 1_000, 5_000, UPDATE_ATTEMPT_LIVE_MS].map((offset) => live.start + offset - now())
+      .find((left) => left > 0);
+    if (next !== undefined) arm("follow", next, () => {
+      if (refusal()) return;
+      load();
+      const waits = follow();
+      if (panel && !waits) panel.waiting = false;
+      if (panel || !waits) changed();
+      void remind();
+    });
+    return true;
+  }
+
+  // `asked` is a key press in the panel. Without it the check runs only while
+  // today's automatic slot is free.
+  async function check({ asked }) {
+    if (lookup || refusal() || !comparable) return;
+    const local = !files || shared.fault !== null;
+    if (!local && follow(asked)) return;
+    if (gapLeft() > 0 || (!asked && (local || !updateCheckDue(shared.record, now())))) return;
+    const own = { controller: new AbortController(), asked, uuid: randomUUID() };
+    const { uuid } = own;
+    // A closed panel, a later request or an unmounted pane owns nothing here.
+    const wanted = () => lookup === own && refusal() === null;
+    lookup = own;
+    if (!local) {
+      const claim = await transact((record) => claimUpdateCheck(record, { asked, uuid, at: now() }), wanted);
+      if (lookup !== own) return;
+      if (claim.status !== "saved") {
+        lookup = null;
+        if (claim.status === "fault") shared = { fault: claim.fault, record: null };
+        else load();
+        if (claim.status === "busy") failure = { uuid: null, reason: "Another pane is using the update file." };
+        follow(asked);
+        changed();
+        return;
+      }
+      claimed = uuid;
+    }
+    startedAt = monotonic();
+    failure = null;
+    if (panel) panel.page = 0;
+    changed();
+    const reply = await fetchPublishedVersion({ signal: own.controller.signal, fetchImpl });
+    if (lookup !== own) return;
+    if (refusal() !== null) {
+      cancelLookup();
+      changed();
+      return;
+    }
+    const checkedAt = now();
+    const published = local ? null
+      : await transact((record) => finishUpdateCheck(record, { uuid, reply, at: now() }), wanted);
+    if (lookup !== own) return;
+    lookup = null;
+    if (published?.status === "fault") shared = { fault: published.fault, record: null };
+    if (!published?.superseded) {
+      failure = reply.ok ? null : { uuid, reason: reply.reason };
+      if (reply.ok) session = published?.status === "saved" ? null : { version: reply.version, checkedAt };
+    }
+    installation = null;
+    if (panel) panel.page = 0;
+    follow(asked);
+    changed();
+    void remind();
+  }
+
+  // The daily check, and what other panes found since. It runs at the start and
+  // then at the earlier of the next local midnight or one hour, whatever
+  // happened to the last one.
+  function automatic() {
+    if (!files || refusal() || !comparable) return;
+    load();
+    const at = now();
+    const gap = shared.record && updateCheckDue(shared.record, at) ? gapLeft() : 0;
+    arm("wake", Math.min(nextLocalMidnight(at) - at, UPDATE_WAKE_MS, gap || Infinity), automatic);
+    void check({ asked: false });
+    changed();
+    void remind();
+  }
+
+  // The one automatic menu of a pane: only within three seconds of the first
+  // frame, before any input, and on a tab that already showed a confirmed answer.
+  async function remind() {
+    if (!menuPossible) return;
+    const quiet = () => !touched() && !status().fault && !panel && !disposed && monotonic() <= menuUntil;
+    if (!quiet()) menuPossible = false;
+    const suitable = () => quiet() && status().ready && refusal() === null;
+    const claim = (record) => suitable() ? claimUpdateReminder(record, { running, at: now() }) : {};
+    if (!shared.record || !claim(shared.record).next) return;
+    menuPossible = false;
+    const { status: claimed } = await transact(claim, suitable);
+    // The claim stays spent when a key arrived meanwhile. That key was for the
+    // tab, so the menu leaves it there and the footer tells the rest.
+    if (claimed === "saved" && suitable()) show({ automatic: true });
+  }
+
+  function show({ automatic: unasked = false } = {}) {
+    panel = { automatic: unasked, offers: null, choice: null, page: 0, notice: null, busy: false, saving: false, waiting: false,
+      unsaved: null, answered: null, copied: null, controller: new AbortController() };
+    held = null;
+    installation = null;
+    changed();
+  }
+
+  function close() {
+    if (!panel) return;
+    panel.controller.abort();
+    timers.clear("copied");
+    timers.clear("retry");
+    if (lookup?.asked) cancelLookup();
+    panel = null;
+    drawn = null;
+    painted = null;
+    changed();
+  }
+
+  function say(notice) {
+    panel.notice = notice;
+    panel.page = 0;
+    changed();
+  }
+
+  function content() {
+    const refused = refusal();
+    const found = release();
+    const asking = lookup !== null && (lookup.asked || found === null);
+    const following = !asking && elsewhere() !== null && (panel.waiting || found === null);
+    const state = refused ? "refused" : !comparable ? "unknown-build" : panel.copied ? "copied"
+      : asking ? "checking" : following ? "following" : found ? newer(found) ? "newer" : "current" : "failed";
+    if (state === "newer") installation ??= detect();
+    const attempt = shared.record?.attempt;
+    const today = attempt && sameLocalDay(attempt.start, now()) ? attempt.state : null;
+    const reason = failure && (!attempt || [attempt.uuid, null].includes(failure.uuid)) ? failure.reason
+      : today === "failed" ? "npm gave no usable answer."
+        : found || shared.fault ? null
+          : today === "pending" ? "The last check did not finish." : "Nothing was checked today.";
+    return updatePanelContent({ state, running, latest: found?.version ?? null, checkedAt: found?.checkedAt ?? null,
+      reason: refused ?? reason, fault: shared.fault, path: files?.path, notice: panel.notice,
+      installation: panel.copied ?? installation,
+      reminders: policy === "prompt" && found?.saved === true, unsaved: panel.unsaved, automatic: panel.automatic,
+      retryAt: gapLeft() > 0 ? now() + gapLeft() : null });
+  }
+
+  // Saves the answer to the reminder for the version that was on the screen.
+  // Returns true when it is saved.
+  async function answer(action, shown) {
+    const owner = panel;
+    owner.saving = true;
+    owner.notice = null;
+    const outcome = await transact((record) => answerUpdateReminder(record, { action, version: shown, at: now() }),
+      () => panel === owner && refusal() === null);
+    if (panel !== owner) return false;
+    owner.saving = false;
+    const saved = outcome.status === "saved";
+    owner.unsaved = saved || outcome.changed ? null : action;
+    if (saved) owner.answered = shown;
+    else if (outcome.changed) {
+      reconsider();
+      changed();
+    }
+    else {
+      owner.choice = action;
+      say(null);
+    }
+    return saved;
+  }
+
+  // Runs one helper at a time for the open panel. A panel that closed meanwhile
+  // gets neither the result nor the notice.
+  async function runFor(doing, start, { failed, done = () => {} }) {
+    const owner = panel;
+    owner.busy = true;
+    say({ text: doing });
+    let notice = null;
+    try {
+      await start(owner.controller.signal);
+    } catch {
+      notice = failed;
+    }
+    if (panel !== owner) return;
+    owner.busy = false;
+    if (!notice) done();
+    // A change of release can have replaced the progress text meanwhile.
+    say(notice ?? (owner.copied || owner.notice?.text === doing ? null : owner.notice));
+  }
+
+  // Copying the command also answers the reminder: come back to it tomorrow.
+  // That is saved first, and a clipboard that fails does not undo it.
+  async function copy({ answers }) {
+    const shown = painted.latest;
+    // After a failed save the record is known to be out of reach.
+    if (files && !shared.fault && !panel.unsaved) load();
+    const found = detect();
+    if (found.command !== installation.command) {
+      installation = found;
+      say({ text: "The installation changed. Read this again, then choose." });
+      return;
+    }
+    if (release()?.version !== shown) {
+      changed();
+      return;
+    }
+    if (answers && panel.answered !== shown && !await answer("copy", shown)) return;
+    void runFor("Copying the command", (signal) => {
+      const helper = clipboardCommand({ platform, env });
+      if (!helper) throw new Error("no clipboard");
+      return runHelper(helper, { input: found.command, signal, env });
+    }, { failed: { text: "Could not copy. Press Enter to retry, or select the command below." },
+      done: () => {
+        // Kept apart, because a check can replace the installation meanwhile.
+        panel.copied = { command: found.command };
+        arm("copied", UPDATE_COPIED_MS, close);
+      } });
+  }
+
+  function browse({ key, url }) {
+    void runFor("Opening the browser",
+      (signal) => openBrowserUrl(url, signal, { run: (argv) => runHelper(argv, { signal, env }) }),
+      { failed: { text: `Could not open a browser. Press ${key} to retry, or open:`, url } });
+  }
+
+  // An action needs to be enabled now and to be on the screen: a key that was
+  // pressed before the frame arrived must not run what the user has not seen.
+  const offered = (id, current = content()) => Boolean(painted?.actions.includes(id) && current.actions.includes(id));
+
+  function respond(id) {
+    void answer(id, painted.latest).then((saved) => { if (saved) close(); });
+  }
+
+  function act(id) {
+    const current = content();
+    if (!offered(id, current)) return;
+    if (id === "later" || id === "skip") respond(id);
+    else if (painted.latest !== current.latest || painted.command !== current.command) return;
+    else if (id === "retry") {
+      panel.notice = null;
+      if (files && !shared.fault) load();
+      void check({ asked: true });
+      changed();
+    } else if (panel.busy) return;
+    else if (id === "copy" || id === "copy-only") void copy({ answers: id === "copy" && offered("later", current) });
+    else browse(UPDATE_ACTIONS[id]);
+  }
+
+  // Esc on an unanswered reminder means tomorrow. Everywhere else, and after an
+  // answer or a failed save, it only closes.
+  function leave() {
+    if (offered("later") && !panel.unsaved && panel.answered !== painted.latest) respond("later");
+    else close();
+  }
+
+  return {
+    isOpen: () => panel !== null,
+    // The newer version that the footer tells of, or null.
+    notice() {
+      const found = release();
+      return newer(found) && !refusal() ? found.version : null;
+    },
+    open() {
+      if (panel || disposed) return;
+      menuPossible = false;
+      if (files && comparable && !refusal()) load();
+      show();
+      if (!release() && !shared.fault) void check({ asked: true });
+    },
+    close,
+    // Returns true when the key belongs to the panel. The caller keeps q and
+    // Ctrl+C, which quit from every view.
+    handleKey(input, key = {}) {
+      const token = key.escape ? "escape" : key.return ? "return" : input;
+      if (!panel) {
+        // The key that was last pressed can still be held down after the panel
+        // closed. It must not quit the dashboard or open a row underneath.
+        // Another key proves that the first one was let go.
+        if (held?.token !== token || monotonic() > held.until) {
+          held = null;
+          return false;
+        }
+        held.until = monotonic() + UPDATE_KEY_REPEAT_MS;
+        return true;
+      }
+      held = { token, until: monotonic() + UPDATE_KEY_HOLD_MS };
+      if (panel.saving) return true;
+      if (key.escape) {
+        leave();
+        return true;
+      }
+      if (!painted || panel.copied) return true;
+      const step = key.downArrow || input === "j" ? 1 : key.upArrow || input === "k" ? -1 : 0;
+      const turn = key.pageDown ? 1 : key.pageUp ? -1 : 0;
+      if (step !== 0) {
+        const { choices } = content();
+        const at = Math.max(0, choices.findIndex(({ id }) => id === panel.choice));
+        const next = clampHelpPage(at + step, choices.length);
+        panel.choice = choices[next]?.id ?? null;
+        if (next !== at) changed();
+      } else if (turn !== 0) {
+        const next = clampHelpPage(painted.page + turn, painted.pages);
+        const moved = next !== panel.page;
+        panel.page = next;
+        if (moved) changed();
+      } else if (key.return) {
+        if (painted.selected === (panel.choice ?? painted.selected)) act(painted.selected);
+      } else {
+        const [id] = Object.entries(UPDATE_ACTIONS).find(([, action]) => action.key === input) ?? [];
+        if (id) act(id);
+      }
+      return true;
+    },
+    // A click on a visible action does what its key does, and leaves a choice
+    // selected, so that Enter repeats it after a failure.
+    click(id) {
+      if (!panel || panel.saving || panel.copied || !offered(id)) return;
+      if (!panel.busy && painted.choices.some((choice) => choice.id === id)) panel.choice = id;
+      act(id);
+    },
+    // Called once after the first frame, which opens the time for the automatic
+    // menu, and then when what target() or status() reports may have changed.
+    // Repository setup has its own prompt and keys, so the panel gives way to it.
+    sync() {
+      if (disposed) return;
+      menuUntil ??= monotonic() + UPDATE_MENU_MS;
+      if (target().setupProblem) close();
+      if (refusal()) {
+        timers.clear("wake");
+        timers.clear("follow");
+        if (lookup) {
+          cancelLookup();
+          changed();
+        }
+      } else if (!armed("wake")) automatic();
+      void remind();
+    },
+    view(size) {
+      if (!panel) return null;
+      const layout = updatePanelLayout(content(), { ...size, page: panel.page, selected: panel.choice });
+      drawn = { mode: "updates", ...layout, hints: updatePanelHints(layout) };
+      return drawn;
+    },
+    // Called after a frame was written, so the panel accepts an action only once
+    // the user can see that action.
+    paint() {
+      painted = drawn;
+    },
+    dispose() {
+      disposed = true;
+      close();
+      cancelLookup();
+      timers.clearAll();
+    },
+  };
+}
+
+const UPDATE_TONES = {
+  title: { color: TITLE_COLOR, bold: true },
+  ok: { color: OK, bold: true },
+  attention: { color: ATTENTION },
+  command: { bold: true },
+  selected: { color: TITLE_COLOR, bold: true },
+};
+
+// A box as wide as the text of one update action, so that a click on it can be
+// told from a click beside it. It is a target only while it is drawn. Without
+// `targets` nothing can be clicked, and the text stays as it is.
+function UpdateTarget({ id, targets, children }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!targets) return;
+    const target = { id, box: () => ref.current && measureElement(ref.current) };
+    targets.add(target);
+    return () => { targets.delete(target); };
+  }, [id, targets]);
+  return targets ? e(Box, { ref, flexShrink: 0 }, children) : children;
+}
+
+function UpdateLine({ text, tone, id, marker = "", targets }) {
+  const drawn = (value) => e(Text, { wrap: "truncate-end", ...UPDATE_TONES[tone] }, value);
+  if (!id || !targets) return drawn(marker + text || " ");
+  return e(Box, { flexDirection: "row" }, marker && drawn(marker), e(UpdateTarget, { id, targets }, drawn(text)));
+}
+
+function updatePanelHints({ actions, choices, pages, selected }) {
+  return [
+    { label: "Back", keys: "Esc", required: true },
+    { label: "Quit", keys: "q" },
+    ...(pages > 1 ? [{ label: "Page", keys: "Pg", required: true }] : []),
+    ...(choices.length > 1 ? [{ label: "Choose", keys: "↑↓" }] : []),
+    ...(selected ? [{ label: "Select", keys: "Ent" }] : []),
+    ...Object.entries(UPDATE_ACTIONS).filter(([id, { key }]) => key && actions.includes(id))
+      .map(([, { hint, key }]) => ({ label: hint, keys: key })),
+  ];
+}
+
 function recoveryLedgerSummary(scope, resource, nowMs = Date.now()) {
   if (!scope?.path || !RATE_RESOURCES.includes(resource)) return null;
   const loaded = readGovernorState(scope.path, nowMs, { persistMigration: false });
@@ -18793,6 +19986,7 @@ function activeKeyHints({
   canResize = false,
 }) {
   if (!interactive) return [{ label: "Quit", keys: "^C" }];
+  if (feature?.mode === "updates") return feature.hints;
   if (remoteSetup === "ambiguous-remote") return AMBIGUOUS_REMOTE_HINTS;
   if (remoteSetup) return REMOTE_SETUP_HINTS;
   if(feature?.mode==='attention')return feature.semantic?.consent?[{label:'Send',keys:'Ent'},{label:'Cancel',keys:'Esc'},{label:'Review',keys:'Pg'}]:[{label:'Details',keys:'m'},{label:'Refresh',keys:'r'},{label:'Badges',keys:'J'},{label:'Unknown',keys:'u'},{label:'Back',keys:'Esc'}];
@@ -18881,7 +20075,7 @@ const REFRESH_STATUS_GLYPHS = Object.freeze({
 });
 
 function isMandatoryHint(hint) {
-  return hint?.label === "Refresh" || hint?.label === "Quit" || hint?.label === "Help";
+  return hint?.required === true || hint?.label === "Refresh" || hint?.label === "Quit" || hint?.label === "Help";
 }
 
 function refreshStatus({
@@ -18979,16 +20173,30 @@ function statusBarLayout({
   stale = null,
   nowMs = Date.now(),
   version: currentVersion = "",
+  update = false,
 } = {}) {
-  const width = Number.isSafeInteger(cols) ? Math.max(0, cols) : 0;
+  const full = Number.isSafeInteger(cols) ? Math.max(0, cols) : 0;
   const hints = Array.isArray(availableHints) ? availableHints : [];
   const mandatory = hints.filter(isMandatoryHint);
   const optional = hints.filter((hint) => !isMandatoryHint(hint));
-  const stateWidth = width >= 70 && typeof detail?.cause === "string"
-    ? Math.min(width, 32)
-    : width >= WIDE_STATE_MIN_COLS
-      ? Math.min(width, WIDE_STATE_WIDTH)
-    : Math.min(width, REFRESH_STATUS_WIDTH);
+  const stateWidth = full >= 70 && typeof detail?.cause === "string"
+    ? Math.min(full, 32)
+    : full >= WIDE_STATE_MIN_COLS
+      ? Math.min(full, WIDE_STATE_WIDTH)
+    : Math.min(full, REFRESH_STATUS_WIDTH);
+  const versionText = String(currentVersion ?? "");
+  // The update notice takes the place of the version. It gives way to the status
+  // and to every essential key: with their labels for its long form, bare for
+  // the short ones. What it takes is no longer there for the hints below.
+  const before = (text) => mandatory.reduce((total, hint) => total + [...text(hint)].length + 1, stateWidth);
+  const bare = before(({ keys }) => keys);
+  const labelled = before(({ label, keys }) => `${label}: ${keys}`);
+  const notice = !update ? null : [
+    { text: "U Update available", version: `v${versionText}`, before: labelled },
+    ...["U Update available", "U Update", "U new"].map((text) => ({ text, version: null, before: bare })),
+  ].map((variant) => ({ ...variant, size: [variant.text, variant.version].filter(Boolean).join(" ").length }))
+    .find(({ before, size }) => before + size <= full) ?? null;
+  const width = notice ? full - 1 - notice.size : full;
   let used = stateWidth;
   const selectedHints = [];
   const separatorWidth = () => selectedHints.length > 0 ? 1 : 0;
@@ -19035,8 +20243,7 @@ function statusBarLayout({
     if (!addHint(hint, true)) addHint(hint, false);
   }
 
-  const versionText = String(currentVersion ?? "");
-  const showVersion = versionText.length > 0 && used + 1 + versionText.length <= width;
+  const showVersion = !notice && versionText.length > 0 && used + 1 + versionText.length <= width;
   return {
     stateWidth,
     hints: selectedHints,
@@ -19045,6 +20252,7 @@ function statusBarLayout({
     detail: selectedDetail,
     stale: selectedStale,
     version: showVersion ? versionText : null,
+    ...(notice ? { notice: { text: notice.text, version: notice.version } } : {}),
     interactive: Boolean(interactive),
   };
 }
@@ -19172,6 +20380,8 @@ function StatusBar({
   canMove = false,
   canOpen = false,
   canResize = false,
+  update = false,
+  updateTargets,
 }) {
   // Width mode owns the whole bar, so coordination detail is deliberately not
   // shown here. This state is transient and explicitly entered; the active-tab
@@ -19206,6 +20416,7 @@ function StatusBar({
     stale,
     nowMs,
     version,
+    update,
   });
   const profile = ICON_PROFILE === "ascii" ? "ascii" : "unicode";
   const glyphs = REFRESH_STATUS_GLYPHS[profile];
@@ -19248,8 +20459,12 @@ function StatusBar({
     ),
     ...layout.mandatoryHints.flatMap((hint, index) => renderHint(hint, index, "mandatory")),
     ...layout.optionalHints.flatMap((hint, index) => renderHint(hint, index, "optional")),
-    layout.version && e(Box, { flexGrow: 1 }),
+    (layout.version || layout.notice) && e(Box, { flexGrow: 1 }),
     layout.version && e(Text, { key: "version", dimColor: true, wrap: "truncate-end" }, layout.version),
+    layout.notice && e(UpdateTarget, { key: "update", id: "open", targets: updateTargets },
+      e(Text, { color: OK }, layout.notice.text)),
+    layout.notice?.version && e(Box, { key: "update-version", marginLeft: 1, flexShrink: 0 },
+      e(Text, { dimColor: true }, layout.notice.version)),
   );
 }
 
@@ -20323,6 +21538,12 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const [errors, setErrors] = useState({ actions: null, issues: null, prs: null, security: null });
   const [failureContext, setFailureContext] = useState(null);
   const [loading, setLoading] = useState({ actions: false, issues: false, prs: false, security: false });
+  // Tabs whose current rows, also none, are an accepted answer of this session.
+  // Cached rows and an empty error map prove nothing.
+  const [confirmedTabs, setConfirmedTabs] = useState({});
+  const confirmTab = (key, confirmed = true) => setConfirmedTabs((current) =>
+    (current[key] === true) === confirmed ? current : { ...current, [key]: confirmed });
+  const collectorLostRef = useRef(false);
   const [waiting, setWaiting] = useState({ actions: true, issues: true, prs: true, security: true });
   const [governorDecisions, setGovernorDecisions] = useState(probingGovernorDecisions);
   const [acquisitionFailures, setAcquisitionFailures] = useState({});
@@ -20600,7 +21821,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   // Tab strip, divider, frame edges, footer and terminal guard use six rows.
   // Table headers alone need two more. The same budget drives navigation.
   const bodyRows = Math.max(1, rows - 6 - (tableVisible && !showHelp ? 2 : 0) - extraLines);
-  const notificationRows = Math.max(1, rows - 6);
+  const panelRows = Math.max(1, rows - 6);
   const notificationStatusLine = notificationsOpen ? githubStatusLine(githubStatus, now.getTime()) : "";
   let notificationView = null;
   if (notificationsOpen) {
@@ -20615,7 +21836,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
     }
     notificationView = notificationViewLines({
       entries: notificationLogRef.current.list(), statusLine: notificationStatusLine, nowMs: now.getTime(),
-      capacity: notificationRows, offset: notificationsOffset, liveRetry,
+      capacity: panelRows, offset: notificationsOffset, liveRetry,
     });
   }
   notificationPageRef.current = { pageRows: notificationView?.pageRows ?? 1,
@@ -20703,6 +21924,43 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   showHelpRef.current = showHelp;
   const remoteSetupRef = useRef(false);
   remoteSetupRef.current = remoteSetup;
+  // The Updates panel covers the active tab and owns every key except quit. The
+  // tab underneath keeps its cursor, scroll position and polling.
+  const [, setUpdateVersion] = useState(0);
+  const updateStatusRef = useRef({ ready: false, fault: false });
+  const [updates] = useState(() => createUpdateController({
+    target: () => ({ interactive, host: effectiveRuntimeHost(), repository: effectiveRuntimeRepository(),
+      setupProblem: Boolean(remoteSetupRef.current) }),
+    // The login is looked up again, because it can change after the last render.
+    status: () => runtime.connect === null && !runtimeIdentityCoordinator?.current()
+      ? { ...updateStatusRef.current, ready: false } : updateStatusRef.current,
+    touched: () => terminalReports.touched === true,
+    store: createUpdateStore(),
+    onChange: () => setUpdateVersion((current) => current + 1),
+  }));
+  const updateView = updates.view({ width: cols - 5, height: panelRows });
+  useEffect(() => {
+    terminalReports.on("paint", updates.paint);
+    return () => terminalReports.off("paint", updates.paint);
+  }, [terminalReports, updates]);
+  // Null when clicks are off, which is settled at the start. Nothing is then
+  // drawn, measured or heard for them.
+  const updateSceneRef = useRef(null);
+  const [updateClicks] = useState(() => interactive && !screenReader && updateMouseEnabled() ? createUpdateClicks({
+    scene: () => updateSceneRef.current,
+    run: (id) => id === "open" ? inOrdinaryTab() && updates.open() : updates.click(id),
+  }) : null);
+  // What a click depends on. Animation in the frame is not part of it.
+  updateSceneRef.current = updateClicks && JSON.stringify([cols, rows, updateView ?? updates.notice()]);
+  useEffect(() => {
+    if (!updateClicks) return;
+    terminalReports.on("paint", updateClicks.paint);
+    terminalReports.on("read", updateClicks.read);
+    return () => {
+      terminalReports.off("paint", updateClicks.paint);
+      terminalReports.off("read", updateClicks.read);
+    };
+  }, [terminalReports, updateClicks]);
   function handleTerminalFocusIn() {
     const revalidate = focusRevalidateRef.current;
     if (!revalidate || notificationsOpenRef.current || remoteSetupRef.current) return;
@@ -20730,17 +21988,14 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
     fullHeaderVisible: false,
   });
 
+  // Width mode needs the mouse, and so does a visible update target. Which one
+  // of them does can change in one step, so this follows every commit and the
+  // lifecycle writes only when the answer changes.
   useEffect(() => {
-    if (!shouldEnableMouseReporting({ interactive, widthMode })) {
-      disableMouseReporting();
-      return;
-    }
-    enableMouseReporting();
-    return () => {
-      dragRef.current = null;
-      disableMouseReporting();
-    };
-  }, [interactive, widthMode]);
+    if (shouldEnableMouseReporting({ interactive, widthMode, updateTarget: updateClicks?.targets.size > 0 })) enableMouseReporting();
+    else disableMouseReporting();
+  });
+  useEffect(() => () => { disableMouseReporting(); }, []);
 
   // Focus reporting stays on for the whole interactive session; width mode and
   // every view consume the tokens before any key binding sees them.
@@ -21028,12 +22283,22 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   // Reports arrive from the tap on the input stream, outside useInput. The ref
   // gives the one listener the handlers of the current render.
   const terminalReportRef = useRef(null);
+  const pasteRef = useRef({ open: false, reading: false });
   terminalReportRef.current = (report) => {
-    if (report.type === "mouse") {
+    if (report.type === "paste") {
+      // Ink handles this read before any microtask runs. While the paste is
+      // open it can also deliver an Escape from it later, from a timer.
+      pasteRef.current = { open: report.open, reading: true };
+      queueMicrotask(() => { pasteRef.current.reading = false; });
+    } else if (report.type === "mouse" && updateClicks && !resizeRef.current.active) {
+      updateClicks.report(report.input);
+    } else if (report.type === "mouse") {
       const mouse = parseSgrMouse(report.input);
       if (mouse) handleSgrMouse(mouse);
     } else if (report.type === "focus-in") {
       handleTerminalFocusIn();
+    } else if (report.type === "focus-out") {
+      updateClicks?.cancel();
     }
   };
   useEffect(() => {
@@ -21041,6 +22306,30 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
     terminalReports.on("report", onReport);
     return () => terminalReports.off("report", onReport);
   }, [terminalReports]);
+
+  // A tab without another view, prompt or editor over it. Read through the refs,
+  // so that a key pressed before the next render already sees the change.
+  const inOrdinaryTab = () => !(showHelpRef.current || notificationsOpenRef.current || resizeRef.current.active ||
+    remoteSetupRef.current || featureRef.current);
+
+  // The one automatic menu waits for a tab that works: an answer of this session
+  // is on the screen, and there is no fault, also not one whose text is still
+  // held back. A fault ends the wait for good. A pane that did not look up its
+  // login yet reports that in the same way, but it is part of an ordinary start.
+  const updateStarting = noticeReason === "identity-unavailable" && confirmedTabs[tab.key] !== true;
+  const updateFault = Boolean(remoteSetup || tabError || collectorLostRef.current ||
+    (!updateStarting && (activeFailure || activeRecovery || activeGovernorDecision?.mode === "paused")));
+  const updateReady = confirmedTabs[tab.key] === true && !loading[tab.key] && !statusDisconnected &&
+    inOrdinaryTab() && cols - 5 >= UPDATE_MIN_WIDTH && panelRows >= UPDATE_MIN_HEIGHT;
+  updateStatusRef.current = { ready: updateReady, fault: updateFault };
+  useEffect(() => () => updates.dispose(), [updates]);
+  useEffect(() => { updates.sync(); },
+    [updates, updateReady, updateFault, remoteSetup, selectedTarget.host, selectedTarget.repository]);
+
+  // Pasted text never acts as keys in an ordinary tab or the Updates panel.
+  // The Focus and line-range editors keep Ink's plain delivery and validate it.
+  // Other views, for example help and Events, still read a paste as keys.
+  usePaste(() => {}, { isActive: interactive && (updateView !== null || inOrdinaryTab()) });
 
   useInput(
     (input, key) => {
@@ -21087,12 +22376,16 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         }
         return;
       }
+      // Ink misses a paste whose first delimiter arrives in slow pieces.
+      if ((pasteRef.current.open || pasteRef.current.reading) && !(input === "c" && key.ctrl)) return;
       if (input === "q" || (input === "c" && key.ctrl)) {
         ciControllerRef.current?.abort();attentionControllerRef.current?.abort();
         jevOperationRef.current=null;runtimeJevSession?.clear();
         openRequests.abortAll();
         flushWidthPreferences();
         exit();
+      } else if (updates.handleKey(input, key)) {
+        return;
       } else if (resizeRef.current.active) {
         if (input === "w" || key.return || key.escape) {
           leaveWidthMode();
@@ -21238,6 +22531,8 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         startFocusJevRef.current(false,input==='m');
       } else if (featureRef.current?.semantic?.consent && key.return) {
         startFocusJevRef.current(true);
+      } else if (input === "U" && inOrdinaryTab()) {
+        updates.open();
       } else if (input === "?") {
         setHelpPage(0);
         setShowHelp(true);
@@ -21798,6 +23093,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
             pauseCoordination(key, publication.reason, null, true);
             return;
           }
+          confirmTab(key);
           if (completedAt >= keyDue[key]) delete keyDue[key];
           if (key === "issues" || key === "prs") listTotalsRef.current[key] = result.totalCount ?? null;
           unchangedPolls[key] = publicationView.unchangedCount;
@@ -22080,6 +23376,8 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         requestedTabs.delete(key);
         if (runtime.background === "on-demand" && key !== "actions") pollDueAt[key] = Infinity;
       }
+      // A stale snapshot can be a fallback while another pane asks GitHub.
+      if (runtime.connect === null && !snapshot.hold && snapshot.nextDueAt > Date.now()) confirmTab(key);
       if (runtime.connect === null && Number.isFinite(snapshot.nextDueAt)) {
         sharedSnapshotDueAt = { ...sharedSnapshotDueAt, [key]: snapshot.nextDueAt };
         if (pollDeadlinesOpen && key === TABS[activeIndexRef.current].key &&
@@ -22188,7 +23486,11 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         onReady(ready) {
           if (cancelled) return;
           collectorReady = ready;
-          if (!ready) receivedSnapshots.clear();
+          if (!ready) {
+            receivedSnapshots.clear();
+            setConfirmedTabs({});
+            collectorLostRef.current = true;
+          }
           setGovernorDecisions(Object.fromEntries(TAB_KEYS.map((key) => [key,
             collectorDisplayDecision({ connected: ready, hasSnapshot: receivedSnapshots.has(key) })])));
         },
@@ -22215,6 +23517,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
               const sourceAdvanced = collectorSourceAdvanced(
                 collectorSourceSuccessRef.current[key], snapshot.lastSuccessAt);
               adoptAcquisitionSnapshot(key, snapshot, receipt);
+              confirmTab(key, collectorReady && !snapshot.hold);
               if (Number.isFinite(snapshot.lastSuccessAt) &&
                   (!Number.isFinite(collectorSourceSuccessRef.current[key]) ||
                     snapshot.lastSuccessAt > collectorSourceSuccessRef.current[key])) {
@@ -22232,6 +23535,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
             },
             onHold: (hold) => {
               if (hold === "app-auth") recordRuntimeRecovery(key, "app-auth", { origin: "source" });
+              if (hold) confirmTab(key, false);
               setGovernorDecisions((current) => ({ ...current, [key]:
                 collectorDisplayDecision({ connected: collectorReady,
                   hasSnapshot: receivedSnapshots.has(key), hold }) }));
@@ -22621,6 +23925,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         pageStateRef.current = {};
         setData(Object.fromEntries(TAB_KEYS.map((key) => [key, null])));
         setMeta({});
+        setConfirmedTabs({});
         setSecurityNotes([]);
         setSecurityBlind(false);
         retainedAccessKey = null;
@@ -22710,6 +24015,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         // in time -- so a session that has rows on disk can start with none.
         // Now that the partition is proven, take them. Guarded on having
         // published nothing yet, so this can never overwrite live rows.
+        if (nextTarget !== dashboardCacheTargetRef.current) setConfirmedTabs({});
         if (nextTarget !== dashboardCacheTargetRef.current && retainedAccessKey === null &&
             Object.values(dataRef.current).every((rows) => rows === null)) {
           const warm = pick(dashboardCacheRef.current, nextTarget, null);
@@ -23909,7 +25215,8 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   // Bottom-right of the frame, lazygit style: how much of the tab you can
   // currently see out of how much there is.
   const notificationSummary = notificationsOpen ? notificationLogRef.current.summary() : null;
-  const countLabel = notificationSummary
+  const countLabel = updateView ? updateView.edge
+    : notificationSummary
     ? notificationSummary.truncated ? `Showing the latest ${NOTIFICATION_LOG_MAX} events`
       : `${notificationSummary.size} ${notificationSummary.size === 1 ? "event" : "events"}`
     : !tableVisible
@@ -23928,9 +25235,9 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
 
   // The existing resolver also supplies inferred targets without another lookup.
   // Complete target and host remain reachable in help when this edge is short.
-  const viewLabel = notificationsOpen ? NOTIFICATIONS_LABEL.full : tab.label;
+  const viewLabel = updateView ? "Updates" : notificationsOpen ? NOTIFICATIONS_LABEL.full : tab.label;
   const withTarget = `${viewLabel} · ${selectedTarget.label}`;
-  const topLabel = frameCols - 3 - withTarget.length >= 0 ? withTarget : viewLabel;
+  const topLabel = !updateView && frameCols - 3 - withTarget.length >= 0 ? withTarget : viewLabel;
 
   // Fixed columns deliberately do not shrink, so BRANCH and TIME stay readable
   // at ordinary widths. Narrow panes drop columns instead, which keeps the
@@ -23960,7 +25267,9 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   // sits after usableSize(), which substitutes DEFAULT_COLS for a 0 reported
   // mid-resize, so a transient zero cannot be mistaken for a genuinely tiny pane.
   const tooNarrow = tableVisible && frameCols < MIN_COMPACT_WIDTH;
-  const fullHeaderVisible = tableVisible && !compact && !showHelp && !tooNarrow && !remoteSetup;
+  // Help and Updates replace the whole body, so nothing else is drawn in it.
+  const covered = showHelp || updateView !== null;
+  const fullHeaderVisible = tableVisible && !compact && !covered && !tooNarrow && !remoteSetup;
   const selectedWidthKey = selectedWidthKeyByTab[tab.key] ?? null;
   const selectedWidthColumn = effectiveHeader?.find(
     (column) => column.key === selectedWidthKey,
@@ -24029,7 +25338,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   });
   shortTabLabelsRef.current = tabEntries[0].tier !== "full";
 
-  const drawnRows = tooNarrow || showHelp || notificationsOpen || remoteSetup || ciView || attentionView
+  const drawnRows = covered || tooNarrow || notificationsOpen || remoteSetup || ciView || attentionView
     ? [] : visibleItems;
   const runningAction = (item) => item.status === "in_progress";
   const checkingGlyph = semanticStatus.animate && ICON_PROFILE !== "ascii" && !resizeRef.current.active;
@@ -24083,19 +25392,21 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
       showHelp &&
         (helpPages[visibleHelpPage] ?? [])
           .map((line, i) => e(Text, { key: `help${i}`, wrap: "truncate-end" }, line)),
-      !showHelp && notificationView &&
+      updateView && updateView.lines.map((line, index) =>
+        e(UpdateLine, { key: `update:${index}`, ...line, targets: updateClicks?.targets })),
+      !covered && notificationView &&
         notificationView.lines.map((line, index) => e(Text, {
           key: `notification:${index}`, wrap: "truncate-end", dimColor: line.dim,
           color: line.level === "status" ? TITLE_COLOR : line.dim ? undefined
             : line.level === "wait" ? ATTENTION : ["action", "problem"].includes(line.level) ? ERROR_TEXT : undefined,
         }, line.text)),
-      !showHelp &&
+      !covered &&
         !notificationsOpen &&
         tooNarrow &&
         e(Text, { dimColor: true, wrap: "truncate-end" }, "too narrow"),
-      ...(showHelp || notificationsOpen || !tableVisible ? [] : noticeLines).map((line, index) =>
+      ...(covered || notificationsOpen || !tableVisible ? [] : noticeLines).map((line, index) =>
         e(Text, { key: `recovery:${index}`, color: noticeTone, wrap: "truncate-end" }, line)),
-      !showHelp &&
+      !covered &&
         !notificationsOpen &&
         !tooNarrow &&
         remoteSetup &&
@@ -24115,7 +25426,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
               line,
             ),
         ),
-      !showHelp &&
+      !covered &&
         !notificationsOpen &&
         !tooNarrow &&
         !remoteSetup &&
@@ -24146,7 +25457,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
           }),
         );
       }),
-      !showHelp && !notificationsOpen && !remoteSetup && !tableVisible &&
+      !covered && !notificationsOpen && !remoteSetup && !tableVisible &&
         panelLines.map((line, index) => e(Text, {
           key: `context:${index}`, wrap: "truncate-end",
           bold: index === 0, color: index === 0 ? TITLE_COLOR : undefined,
@@ -24168,7 +25479,9 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
       cols: frameCols,
       // Keeps the setup kind, not just whether there is one.
       remoteSetup: notificationsOpen ? false : remoteSetup,
-      feature: notificationsOpen ? null : attentionView ?? ciView ?? focus,
+      feature: updateView ?? (notificationsOpen ? null : attentionView ?? ciView ?? focus),
+      update: updateView === null && inOrdinaryTab() && updates.notice() !== null,
+      updateTargets: updateClicks?.targets,
       widthMode: resizeRef.current.active,
       widthColumn: selectedWidthColumn,
       widthSaveError,
@@ -24425,7 +25738,12 @@ if (IS_MAIN && !runtime.headlessMode) {
   const terminalReports = new EventEmitter();
   app = render(e(App, { onCreateRemote: createRemote, terminalReports }), {
     incrementalRendering: true,
-    stdin: observeTerminalReports(process.stdin, (report) => terminalReports.emit("report", report)),
+    onRender: () => terminalReports.emit("paint"),
+    stdin: observeTerminalReports(process.stdin, (report) => terminalReports.emit("report", report), undefined,
+      (held) => {
+        if (held.active) terminalReports.touched = true;
+        terminalReports.emit("read", held);
+      }),
   });
   // Ink's q/Esc/Ctrl+C exit unmounts directly rather than calling unmountApp.
   // Only close the identity coordinator after that actual application exit,
@@ -24491,6 +25809,12 @@ export {
   TERMINAL_FOCUS_MIN_AGE_MS,
   TERMINAL_FOCUS_THROTTLE_MS,
   terminalFocusRevalidation,
+  parsePublishedVersion, comparePublishedVersions, updatePolicy, updateRefusal, fetchPublishedVersion,
+  emptyUpdateState, createUpdateStore, nextLocalMidnight, updateCheckDue, claimUpdateCheck,
+  finishUpdateCheck, claimUpdateReminder, answerUpdateReminder, detectInstallation, runDesktopHelper, clipboardCommand, updatePanelContent, updatePanelLayout, updatePanelHints,
+  createUpdateController,
+  createUpdateClicks,
+  updateMouseEnabled,
   focusDisclosureLines, focusSemanticRows, focusSemanticCoverage,
   JEV_MODEL, JEV_QUESTION_VERSION, withoutJevCredential, classifyJevProbability, validateJevResponse, buildFocusJevRequest, createJevSession,
   CI_QUESTION_VERSION, CI_OBSERVATION_CATEGORIES, prepareCiSpans, buildCiQuestions, validateCiObservations,

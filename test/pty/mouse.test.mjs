@@ -309,6 +309,8 @@ test("remote setup disables mouse reporting before handing the terminal to gh", 
   if (handoff.focus1004Enter > 0) {
     assert.equal(handoff.focusDisableBeforeAltExit, true, "remote setup: focus reporting disabled too late");
   }
+  // The same holds for bracketed paste, which the prompt itself does not use.
+  assert.notEqual([...handoff.raw.matchAll(/\[\?2004([hl])/g)].at(-1)?.[1], "h", "remote setup: bracketed paste left on");
   assert.deepEqual(
     handoff.fixtureCalls.filter((call) => call === "repo create"),
     ["repo create"],

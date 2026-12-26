@@ -137,6 +137,8 @@ asserts one stable title both positively for the same target and negatively for
 a different target; without that pair it would not prove persistence or
 isolation. Do not use that exception for ordinary rendering or copy tests.
 
+Captures never contact npm: `test/pty/run.sh` sets `GH_GLANCE_UPDATES=off` for every launch. A test of the Updates panel loads `test/pty/fixtures/update-io.mjs`, which replaces `fetch` with a stub that refuses unknown addresses, replaces the browser and clipboard helpers, and only then turns the check on. Do not add an endpoint, path or installation override to `index.mjs` for a test.
+
 Each capture gets an isolated temporary config root by default. A test that
 must cross a process boundary can pass one caller-owned `configHome` to several
 captures. Create it with `mkdtempSync`, keep the exact returned path, and remove
@@ -164,11 +166,13 @@ last-good snapshot untouched and retain any cost that lacks proof. Keep `lastSuc
 `--doctor` must stay local-only; live endpoint checks belong behind the explicit
 `--doctor --probe` admission path.
 
-Direct SGR mouse tests must enter width mode before sending reports, then send
+Direct SGR mouse tests must enter width mode before sending reports, or set
+`GH_GLANCE_UPDATE_MOUSE=1` and wait for a visible update target. Then send
 each logical report through the foreground pty as its own timed write, plus one
 intentionally split report that exercises the pending token boundary. Assert
 that reporting is disabled before width mode, balanced while it is active, and
-disabled before the alternate screen exits. When a path intentionally writes on
+disabled before the alternate screen exits. Take the coordinates of an update
+click from the text on the replayed screen, not from the program's geometry. When a path intentionally writes on
 the primary buffer -- a crash diagnostic or an interactive child handoff --
 that transcript is not dashboard frame geometry; assert its after-restore tail
 separately. For an interactive child, synchronize input with an explicit
