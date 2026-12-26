@@ -316,7 +316,7 @@ stdout isn't a terminal rather than streaming redraw frames into a pipe.
 Once a day, one pane asks `https://registry.npmjs.org/gh-glance/latest` for the latest published version, and all your panes on this computer share the answer. gh-glance never installs anything. When a newer version is published:
 
 - The footer shows `U Update available` and the version you are **running**. A narrow pane shows `U Update` or `U new`. The notice gives way to the status and to the keys you need.
-- A pane that you just started can open the Updates panel by itself. This happens at most once a day for all panes together, only within three seconds after the start, only when the first list has loaded, and never after you pressed a key. gh-glance spreads the first requests of its panes over up to five seconds, so about half of new panes, also a single one, are too late and show only the notice. The chance then stays open for the next pane that you start.
+- A pane that you just started can open the Updates panel by itself. This happens at most once a day for all panes together, only within eight seconds after the start, only when the first list has loaded, and never after you pressed a key. gh-glance spreads the first requests of its panes over up to five seconds, so the panel can take some seconds to appear. If the first list loads later than that, the pane shows only the notice, and the chance stays open for the next pane that you start.
 
 Press `U` on Actions, Issues, Pull requests or Security to open the Updates panel at any time. It shows the published version beside the one you are running. Without a result of today it asks npm first.
 

@@ -68,24 +68,27 @@ function scenario(t, options) {
   return finish(capture(settings));
 }
 
+// The automatic menu can open this long after the first frame.
+const MENU_MS = 8_000;
 // A cold pane asks GitHub in a slot that depends on its random ID, up to five
-// seconds after its start. The automatic menu waits three. These IDs come early.
+// seconds after its start. These IDs have a slot between `from` and `to`.
 // The slot also depends on the reset time, and panes that share a configuration
 // directory share the budget, so all of them get the same one.
 const RESET_MS = Math.ceil(Date.now() / 1000) * 1000 + 3_600_000;
-function earlyIds(epoch) {
+function slotIds(epoch, [from, to]) {
   assert.ok(epoch, "without an epoch the slots would be those of another budget");
   const ids = [];
   while (ids.length < 32) {
     const id = randomUUID();
-    if (governorPhaseOffset(id, epoch) < 100) ids.push(id);
+    const slot = governorPhaseOffset(id, epoch);
+    if (slot >= from && slot < to) ids.push(id);
   }
   return ids;
 }
 
 function prepare(t, {
   program, cols = 80, rows = 24, install = "homebrew", policy = "manual", replies = [{ version: NEWER }],
-  helper = {}, githubStatus = false, state = {}, env = {}, args = "--repo acme/widget", refresh = 300, exitCode = 0, afterExit = /^$/, ...options
+  helper = {}, githubStatus = false, state = {}, env = {}, args = "--repo acme/widget", refresh = 300, slot = [0, 100], exitCode = 0, afterExit = /^$/, ...options
 }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gh-glance-updates-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -96,7 +99,7 @@ function prepare(t, {
   const now = Date.now();
   const budget = { limit: 5000, used: 0, remaining: 5000, resetMs: RESET_MS };
   writeFileSync(io, JSON.stringify({ log, policy, replies: replies.map(held), helper, githubStatus,
-    crash: join(root, "crash"), ids: earlyIds(budgetEpoch({ ...budget, observedAt: now })) }));
+    crash: join(root, "crash"), ids: slotIds(budgetEpoch({ ...budget, observedAt: now }), slot) }));
   writeFileSync(join(root, "state.json"), JSON.stringify({ createdAt: now, core: budget, graphql: budget, events: [], ...state }));
   const driver = join(root, "driver.mjs");
   writeFileSync(driver, `import assert from "node:assert/strict";
@@ -407,7 +410,7 @@ await ready();
 send("U"); await until(() => text().includes("Update check unavailable"));
 assert.match(text(), /npm returned an unexpected response\\. r Retry after \\d\\d:\\d\\d:\\d\\d/);
 assert.ok(!text().includes("secret"));
-send("r"); send(ENTER); await pause(300);
+send("r"); await pause(150); send(ENTER); await pause(300);
 assert.equal(requests().length, 1);
 ` });
   const { io } = scenario(t, { helper: [{ missing: true }, { exit: 1 }, {}], program: `
@@ -545,6 +548,16 @@ send(ENTER); await until(() => opened().length === 1);
   assert.ok(remindAfter > Date.now(), "Esc postponed the reminder");
 });
 
+test("a pane whose first request comes last still opens the menu", (t) => {
+  const { read } = scenario(t, { policy: "prompt", slot: [4_500, 5_000], program: `
+await until(() => frame().length > 5);
+const from = performance.now();
+await until(panel, ${MENU_MS + 2_000}); mark("waited", String(performance.now() - from));
+send(ESC); await until(() => !panel()); assert.match(screen(), /ci: pin/);
+` });
+  assert.ok(Number(read("waited")) > 3_500, `the slot was not late: ${read("waited")} ms`);
+});
+
 test("a key that came first keeps the keyboard, and the selected row still opens", (t) => {
   const configHome = sharedConfig(t);
   const { io } = scenario(t, { policy: "prompt", configHome, replies: [{ version: NEWER, hold: "reply" }], program: `${FOOTER}
@@ -564,13 +577,19 @@ send(ENTER); await until(() => opened().length === 1);
   assert.equal(savedState(configHome).prompted, null);
 });
 
-test("a late answer, a late tab and lost focus leave only the notice", (t) => {
-  const late = scenario(t, { policy: "prompt", replies: [{ version: NEWER, hold: "reply" }], program: `${FOOTER}
-await until(() => requests().length === 1); await pause(3300);
-release("reply"); await ready(); await noticed(); await pause(300); assert.ok(!panel());
+// An answer cannot be too late in a real pane, because a request ends after five
+// seconds. The unit tests cover the limit with a clock of their own.
+test("an answer that takes some seconds still opens the menu", (t) => {
+  const { io } = scenario(t, { policy: "prompt", replies: [{ version: NEWER, hold: "reply" }], program: `
+await ready(); await until(() => requests().length === 1); await pause(3500);
+assert.ok(!panel()); release("reply"); await until(panel);
+send(ESC); await until(() => !panel());
 ` });
-  assert.equal(shown(late.io, "registry-request").length, 1);
-  scenario(t, { policy: "prompt", state: { delayByCommand: { actions: 4000 } }, program: `${FOOTER}
+  assert.equal(shown(io, "registry-request").length, 1);
+});
+
+test("a late tab and lost focus leave only the notice", (t) => {
+  scenario(t, { policy: "prompt", state: { delayByCommand: { actions: MENU_MS + 1_000 } }, program: `${FOOTER}
 await noticed(); assert.ok(!/ci: pin/.test(screen()));
 await until(() => /ci: pin/.test(screen())); await pause(500); assert.ok(!panel());
 ` });
@@ -603,7 +622,7 @@ test("a slow repository lookup moves the start of the window, and a key typed me
   execFileSync("git", ["-C", folder, "remote", "add", "origin", "https://github.com/acme/widget.git"]);
   const bin = join(folder, "bin");
   mkdirSync(bin);
-  writeFileSync(join(bin, "git"), `#!/bin/sh\ntouch '${folder}/asked'\nsleep 3.5\nexec /usr/bin/git "$@"\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "git"), `#!/bin/sh\n[ -e '${folder}/asked' ] || { touch '${folder}/asked'; sleep ${MENU_MS / 1_000 + 0.5}; }\nexec /usr/bin/git "$@"\n`, { mode: 0o755 });
   for (const early of [false, true]) {
     rmSync(join(folder, "asked"), { force: true });
     const { settings, finish } = prepare(t, { policy: "prompt", args: "", env: { GH_GLANCE_CAPTURE_CWD: folder, GH_REPO: "" }, program: `${FOOTER}
@@ -621,7 +640,8 @@ if (panel()) { send(ESC); await until(() => !panel()); }
 test("without any setting the menu opens by itself, also after the pane gained focus", (t) => {
   const configHome = sharedConfig(t);
   const { io } = scenario(t, { policy: null, githubStatus: true, configHome, program: `
-await until(() => frame().length > 5);
+// A terminal reports focus only after it was asked to, and before that it echoes.
+await until(() => frame().length > 5 && raw().includes("[?1004h") && raw().includes("[?2004h"));
 send(ESC + "[I");
 await until(panel);
 send(DOWN_KEY); send(DOWN_KEY); await until(() => text().includes("> Skip this version"));
@@ -741,8 +761,9 @@ async function connectedPane(t, connection, serve, program, { policy = "prompt",
       targets: [{ host: "github.com", repo: "acme/widget", provider: "personal" }] }),
     pathOptions: { env: { XDG_CONFIG_HOME: collectorRoot }, platform: process.platform },
     runtime: { close() {}, subscribe({ resource, onSnapshot }) {
-      let open = true;
-      const send = (rows = [], hold = null) => open && onSnapshot({ generation: 1, rows,
+      let open = true, generation = 0;
+      // A pane ignores a snapshot with a generation that it already has.
+      const send = (rows = [], hold = null) => open && onSnapshot({ generation: ++generation, rows,
         pageInfo: { loadedPages: 1, hasNextPage: false }, lastSuccessAt: Date.now(), lastChangedAt: Date.now(),
         nextDueAt: Date.now() + 60_000, hold, meta: { at: Date.now(), truncated: false }, securityNotes: [],
         securityBlind: false, capabilities: {} });
@@ -779,8 +800,8 @@ for (const connection of ["local", "ssh:studio"]) {
 await until(panel); mark("opened", String(Date.now()));
 mark("remove-row", "yes"); await until(() => existsSync(root + "/row-removed")); await pause(300);
 assert.ok(panel()); send(ESC); await until(() => !panel());
-await until(() => /No open issues|0 of 0|\\(0\\)/.test(screen()));
-send("j"); send(ENTER); await pause(300);
+await until(() => /Issues \\(0\\)/.test(frame()[0]) && !screen().includes("Synthetic issue"));
+send("j"); await pause(150); send(ENTER); await pause(300);
 assert.deepEqual(opened(), [], "a row that is gone cannot be opened"); assert.equal(cursorRow(), "");
 `);
     assert.ok(Number(read("opened")) >= delivered, "the menu opened before the tab had an answer");
@@ -789,7 +810,7 @@ assert.deepEqual(opened(), [], "a row that is gone cannot be opened"); assert.eq
 
   test(`a hold or a lost connection through ${connection} ends the chance for the menu`, async (t) => {
     await connectedPane(t, connection, ({ resource, send }) => send([], resource === "issues" ? "app-auth" : null), `${FOOTER}
-await until(() => footer().includes("U Update")); await pause(3500); assert.ok(!panel());
+await until(() => footer().includes("U Update")); await pause(${MENU_MS + 500}); assert.ok(!panel());
 `);
     let connections = 0;
     await connectedPane(t, connection, async ({ resource, send, restart }) => {
@@ -830,9 +851,9 @@ test("rows from an earlier session are not an answer", async (t) => {
   const configHome = sharedConfig(t);
   scenario(t, { policy: "off", configHome, refresh: 2, program: "await ready();" });
   await wait(3_000);
-  scenario(t, { policy: "prompt", configHome, refresh: 2, state: { delayByCommand: { actions: 4_000 } }, program: `${FOOTER}
+  scenario(t, { policy: "prompt", configHome, refresh: 2, state: { delayByCommand: { actions: MENU_MS + 1_000 } }, program: `${FOOTER}
 await until(() => /ci: pin/.test(screen()));
-await noticed(); await pause(4500); assert.ok(!panel());
+await noticed(); await pause(${MENU_MS + 1_500}); assert.ok(!panel());
 ` });
 });
 
@@ -868,14 +889,14 @@ test("a pane without a usable repository, or with an empty quota, opens no menu"
   execFileSync("git", ["init", "-q", folder]);
   const configHome = sharedConfig(t);
   const setup = scenario(t, { policy: "prompt", configHome, args: "", env: { GH_GLANCE_CAPTURE_CWD: folder, GH_REPO: "" }, program: `
-await until(() => /No GitHub remote found/.test(screen())); await pause(3200); assert.ok(!panel());
+await until(() => /No GitHub remote found/.test(screen())); await pause(${MENU_MS + 200}); assert.ok(!panel());
 assert.ok(!frame().at(-1).includes("U "));
 ` });
   assert.deepEqual(setup.io, []);
   assert.equal(existsSync(dirname(stateFile(configHome))), false);
   const empty = { limit: 5000, used: 5000, remaining: 0, resetMs: Math.ceil(Date.now() / 1000) * 1000 + 3_600_000 };
   scenario(t, { policy: "prompt", state: { core: empty }, program: `
-await until(() => /Paused/.test(frame().at(-1)) && /U (Update|new)/.test(frame().at(-1))); await pause(3200); assert.ok(!panel());
+await until(() => /Paused/.test(frame().at(-1)) && /U (Update|new)/.test(frame().at(-1))); await pause(${MENU_MS + 200}); assert.ok(!panel());
 ` });
 });
 
@@ -901,7 +922,8 @@ test("a check adds no GitHub request, comes after the first frame and leaves oth
     mkdirSync(join(configHome, "gh-glance"), { recursive: true, mode: 0o700 });
     writeFileSync(join(configHome, "gh-glance/preferences.json"), widths, { mode: 0o600 });
     const { io, result } = scenario(t, { policy, configHome, program: policy === "off" ? "await ready(); await pause(1200);" : `
-await until(panel); send("j"); send("j"); await until(() => text().includes("> Skip this version"));
+await until(panel); send("j"); await until(() => text().includes("> Remind me tomorrow"));
+send("j"); await until(() => text().includes("> Skip this version"));
 send(ENTER); await until(() => !panel()); await pause(300);
 ` });
     assert.equal(readFileSync(join(configHome, "gh-glance/preferences.json"), "utf8"), widths);
@@ -1181,7 +1203,7 @@ mark("state.json", { ...JSON.parse(readFileSync(root + "/state.json", "utf8")),
 send("r"); await until(() => /No GitHub remote found/.test(screen()), 40000); await pause(200);
 assert.equal(modes(), "hl");
 send(ENTER); await until(() => existsSync("${started}")); await pause(200);
-send("confirm\\n"); await until(() => raw().includes("accepted confirm"));
+send("confirm\\n"); await until(() => raw().includes("accepted confirm") && raw().includes("EXITCODE="));
 ` });
   balanced(result, 1);
   assert.deepEqual(result.fixtureCalls.filter((call) => call.startsWith("repo create")), ["repo create"]);
