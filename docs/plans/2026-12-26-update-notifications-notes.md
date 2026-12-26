@@ -243,6 +243,12 @@ Candidate `index.mjs` SHA-256 `6b8bf584141f80a6f5573ec98ae4b9ef6a4f966e9c4368741
 
 The skipped test is the same one as in phase 1.
 
+## Integration
+
+Merged into local `develop` as `09242b1`. The merge differs from the tested branch only by `docs/research/2026-12-26-runtime-and-outage-audit.md`, and `index.mjs` has the same hash. Lint, the syntax check and all 1,324 unit tests passed on the merged tree.
+
+The cleanup after the merge found that each run of `test/updates.test.mjs` left three empty `gh-glance-updates-unit-*` folders in the temporary directory. Three tests end while a pane still waits for a reply. The real five-second request limit then ended after the folder was removed, and the open pane saved its failed check as designed. The test helper now closes every pane. The suite passes on Node 24.23.0 and 22.22.2 (115 tests each) and leaves nothing. `index.mjs` did not change.
+
 ## Deviations
 
 | Plan | Discovery | Choice and reason |

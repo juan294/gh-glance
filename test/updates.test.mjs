@@ -1182,6 +1182,9 @@ function panes(t, { at = NOON, seed = null, reply = async () => "0.24.0" } = {})
       setTimer: (callback, delay) => { clock.timers.set(++clock.id, { callback, due: clock.at + delay }); return clock.id; },
       clearTimer: (id) => clock.timers.delete(id),
     });
+    // The request limit is real time. A pane left open would save its failed
+    // check after the folder of the test is gone, and create that folder again.
+    t.after(() => updates.dispose());
     const size = { width: 75, height: 18 };
     const view = () => updates.view(size);
     const paint = () => { view(); updates.paint(); };
