@@ -102,7 +102,7 @@ One fresh independent reviewer for this phase. It approved the third pass, and t
 | ID | Finding | Disposition |
 | --- | --- | --- |
 | P2-1 | High. The terminal tests of the automatic menu were random. The fixture chose pane IDs for a budget epoch that was `null`, so the IDs did not start early. | Fixed. The epoch now includes the observation time, and the fixture asserts that it exists. |
-| P2-2 | Medium. Without a chosen ID, a new pane is too late for the three-second window in about half of the starts. | Left open for the owner, see Deviations. The code follows the approved contract, and the manual states the share. |
+| P2-2 | Medium. Without a chosen ID, a new pane is too late for the three-second window in about half of the starts. | Decided by the owner after the merge: the limit is eight seconds now. See "The menu window after the merge". |
 | P2-3 | Medium. An open panel that learned of another release kept the earlier choice, so `Enter` could skip a version that the user had not chosen to skip. | Fixed. The panel drops the choice and says that the published version changed. |
 | P2-4 | Low. The manual did not say that a later `Esc` replaces a skip. | Fixed. |
 | P2-5 | Low. A reply that arrived while the target was refused left the panel on "Checking". | Fixed. |
@@ -128,7 +128,7 @@ Simplify pass, four read-only reviewers. **Applied:** the existing wake schedule
 | The lock name is not checked | "a live lock is reported as busy, and the lock of a dead process is recovered" and three more |
 | An earlier key does not count | "a fault or a key during startup ends the chance for good" and two more |
 | A changed login is not looked up again | "a login that changed after the rows arrived keeps the menu closed" |
-| No three-second limit | "the menu waits for a confirmed tab, but not longer than three seconds" and one more |
+| No limit for the menu | "the menu waits for a confirmed tab and an answer, but not longer than eight seconds" and two more |
 | A superseded check publishes | "only the attempt that is still live can publish, and nothing else changes" and one more |
 | A pane that lost the claim takes the lock again | "a pane that lost the claim while the lock was busy follows without taking the lock" |
 | Rows from an earlier session count as an answer | "rows from an earlier session are not an answer" and "rows kept from an earlier SSH connection wait until the same rows arrive" |
@@ -249,11 +249,40 @@ Merged into local `develop` as `09242b1`. The merge differs from the tested bran
 
 The cleanup after the merge found that each run of `test/updates.test.mjs` left three empty `gh-glance-updates-unit-*` folders in the temporary directory. Three tests end while a pane still waits for a reply. The real five-second request limit then ended after the folder was removed, and the open pane saved its failed check as designed. The test helper now closes every pane. The suite passes on Node 24.23.0 and 22.22.2 (115 tests each) and leaves nothing. `index.mjs` did not change.
 
+## The menu window after the merge
+
+On 26 December 2026 the owner changed the limit for the automatic menu from three to eight seconds. gh-glance can hold back the first request of a pane for up to five seconds, and GitHub then needs time to answer. Only `UPDATE_MENU_MS` changed in the executable, with two comments. A key, a paste, lost focus or a fault still ends the chance.
+
+Measured with random pane IDs, ten cold panes for each cell:
+
+| Limit | GitHub answers at once | GitHub answers after 1.5 seconds |
+| --- | --- | --- |
+| Three seconds | 4 of 10 opened the menu | 0 of 10 |
+| Eight seconds | 10 of 10 | 10 of 10, the last one after 6.8 seconds |
+
+Two terminal tests are new: "a pane whose first request comes last still opens the menu" and "an answer that takes some seconds still opens the menu". Both fail with the old limit. The npm request ends after five seconds, so in a real pane the answer cannot arrive after the window. That case moved from the terminal test to the unit test, which has a clock of its own. The other tests that wait for the end of the window now wait for eight seconds. Without any limit, the unit test, "a late tab and lost focus leave only the notice" and "rows from an earlier session are not an answer" fail.
+
+The terminal suite ran in the four CI shards side by side, on a computer with a load average between 45 and 72 from other work. That exposed faults in the update tests, not in the executable:
+
+- Two keys written without a pause reach the app as one read, which it ignores. One test failed because of this, and two checks could pass without proof. They now wait between the keys.
+- "a row that is gone cannot be opened" had never removed the row, because the fake collector repeated its generation number and a pane ignores a repeated one. The number now rises, the row disappears, and `Enter` opens nothing.
+- A focus report was sent before the pane had asked for one, and `Ctrl+C` could arrive while a finished setup was still closing. Both tests now wait for the event itself.
+
+| Gate, `index.mjs` SHA-256 `0f726d99a6660156b8909397a94b95177b9cc9a8291abb9553d06db552cb818b` | Result |
+| --- | --- |
+| `npm run lint`, `node --check index.mjs` | exit 0 |
+| `npm test` | 1,324 passed, 0 failed |
+| `npm run test:efficiency` | 19 passed, 0 failed |
+| Update tests, Node 24.23.0 and 22.22.2 | 115 fast and 54 terminal tests passed on each |
+| The other terminal tests, with updates off | All passed. Four failed once under the load and passed when they ran alone: HL-03, TF-15, "a split press stops resizing after an outside-header release" and "a timed walk that misses page two keeps the scrolled rows until the next complete walk". |
+
+The author checked this change without a second reviewer.
+
 ## Deviations
 
 | Plan | Discovery | Choice and reason |
 | --- | --- | --- |
-| Phase 2: the menu may open only in the first three seconds. The master plan expects that an untouched new pane shows it. | gh-glance spreads the first GitHub request of each pane over up to five seconds. A single new pane therefore misses the window in about half of the starts and shows only the footer notice. The reviewer measured 4 of 8 starts without a menu. | The limit stays at three seconds, because the approved contract states it. The day's chance stays open for the next new pane, and the manual states the share. A longer window is an owner decision. |
+| Phase 2: the menu may open only in the first three seconds. The master plan expects that an untouched new pane shows it. | gh-glance spreads the first GitHub request of each pane over up to five seconds. A single new pane therefore misses the window in about half of the starts and shows only the footer notice. The reviewer measured 4 of 8 starts without a menu. | First kept at three seconds, because the approved contract stated it. The owner then chose eight seconds. See "The menu window after the merge". |
 | Phase 1: owned test files. | Bracketed paste is on in every ordinary view, so two existing readers needed proof: the line-range editor of CI details, and the handoff to repository setup. | One test was added to `test/pty/ci-details.test.mjs` and one assertion to `test/pty/mouse.test.mjs`. No existing assertion changed. |
 | Phase 2: owned test files. | A terminal test has to know the budget epoch in advance to choose a pane ID that starts early. | `test/pty/fixtures/gh` accepts a fixed reset time from the test. The default is unchanged. |
 | Phase 3: owned test files. | The fixture `gh` answered `repo create` from its state file, so no test could hand the terminal to setup after a pane had data. | `test/pty/fixtures/gh` sends `repo create` to its interactive branch in every case. |

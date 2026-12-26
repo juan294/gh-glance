@@ -56,7 +56,7 @@ In shared modes, read again on menu entry and before applying an action on a sha
 @ maybeRemind(startup, release, state) -> menu or footer only
 pre: prompt mode, version newer than this process, current-day result and last attempt ok
 do:
-  1. Start a single window at first dashboard commit. Expire it after 3 seconds of monotonic time. Track observed activity from the first input read, even before the first React effect.
+  1. Start a single window at first dashboard commit. Expire it after 8 seconds of monotonic time (owner decision after the merge, 26 December 2026; first planned as 3 seconds). Track observed activity from the first input read, even before the first React effect.
   2. Retire permanently on any typed key, paste, reported button or scroll, focus loss, user navigation, handoff, setup, active fault or competing panel. A focus-in report alone is not typing. Do not reset on tab change, remount of a child, midnight, retry or wake.
   3. Wait inside that window for resolved bootstrap, a usable ordinary tab with a confirmed response (an empty result counts), valid dimensions and no setup, pending consent, active error, disconnected state, pause or recovery. A cache alone is insufficient. Check raw fault state before notice debounce.
   4. Under the update lock recheck readiness, time, activity, latest, attempt status, skip, deferral and today's claim. If any condition fails, do not claim. Otherwise save the current time in prompted for the whole day. Release the lock.

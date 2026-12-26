@@ -1248,13 +1248,13 @@ test("no menu opens after a key, and an equal release shows nothing", async (t) 
   const typed = [busy.pane({ start: false }), busy.pane({ start: false })];
   for (const one of typed) { one.state.touched = true; one.updates.sync(); }
   await flush();
-  await busy.advance(3_000);
+  await busy.advance(8_000);
   assert.deepEqual(typed.map((one) => [one.open(), one.notice()]), [[false, "0.24.0"], [false, "0.24.0"]]);
   assert.equal(busy.saved().prompted, null, "nothing was claimed");
   const equal = panes(t, { reply: async () => "0.23.0" });
   const quiet = [equal.pane(), equal.pane()];
   await flush();
-  await equal.advance(3_000);
+  await equal.advance(8_000);
   assert.deepEqual(quiet.map((one) => [one.open(), one.notice()]), [[false, null], [false, null]]);
   assert.equal(equal.requests.length, 1);
 });
@@ -1267,12 +1267,12 @@ test("separate configuration roots do not hold each other back", async (t) => {
   assert.deepEqual(shown.map((pane) => pane.open()), [true, true]);
 });
 
-test("the menu waits for a confirmed tab, but not longer than three seconds", async (t) => {
+test("the menu waits for a confirmed tab and an answer, but not longer than eight seconds", async (t) => {
   const late = panes(t);
   const slow = late.pane({ ready: false });
   await flush();
   assert.equal(slow.open(), false);
-  await late.advance(2_999);
+  await late.advance(7_999);
   slow.state.ready = true;
   slow.updates.sync();
   await flush();
@@ -1280,7 +1280,7 @@ test("the menu waits for a confirmed tab, but not longer than three seconds", as
 
   const over = panes(t);
   const missed = over.pane({ ready: false });
-  await over.advance(3_001);
+  await over.advance(8_001);
   missed.state.ready = true;
   missed.updates.sync();
   await flush();
@@ -1288,6 +1288,18 @@ test("the menu waits for a confirmed tab, but not longer than three seconds", as
   assert.equal(missed.open(), false);
   assert.equal(over.saved().prompted, null);
   assert.equal(missed.notice(), "0.24.0");
+
+  for (const [after, opens] of [[7_999, true], [8_001, false]]) {
+    const door = gate();
+    const box = panes(t, { reply: () => door.wait });
+    const one = box.pane();
+    await box.advance(after);
+    door.open("0.24.0");
+    await flush();
+    assert.equal(one.open(), opens, `an answer after ${after} ms`);
+    assert.equal(box.saved().prompted !== null, opens);
+    assert.equal(one.notice(), "0.24.0");
+  }
 });
 
 test("a fault or a key during startup ends the chance for good", async (t) => {
