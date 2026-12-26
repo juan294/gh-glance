@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `U` opens an Updates panel from a data tab. It asks npm for the latest published version, shows it beside the running one, and offers the matching upgrade command to copy: Homebrew, a global npm install, or a link to the installation guide when the installer cannot be confirmed. gh-glance never runs the command. The check needs an interactive terminal on macOS or Linux and a `github.com` target. `GH_GLANCE_UPDATES=off` turns it off.
+
+### Changed
+
+- On a terminal with bracketed paste, text pasted into Actions, Issues, Pull requests or Security no longer acts as keys. Before, a pasted `q` there quit the dashboard. The Focus and line-range editors still accept pasted text. Other views, for example help and Events, still read a paste as keys.
+
 ## [0.23.0] - 2026-12-21
 
 ### Changed

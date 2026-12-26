@@ -1,6 +1,6 @@
 # Update notifications for gh-glance
 
-**Proposed for approval, 26 December 2026.** A user who starts gh-glance with a newer version available can read the release notes, copy the right command, defer the reminder until tomorrow or skip that release. A user who has started working keeps control of the keyboard. The notice stays available after dismissal.
+**Approved, 26 December 2026.** A user who starts gh-glance with a newer version available can read the release notes, copy the right command, defer the reminder until tomorrow or skip that release. A user who has started working keeps control of the keyboard. The notice stays available after dismissal.
 
 [Research and terminal evidence](../research/2026-12-26-lazygit-update-notifications.md) · [Phase 1](2026-12-26-update-notifications-phases/phase-1.md) · [Phase 2](2026-12-26-update-notifications-phases/phase-2.md) · [Phase 3](2026-12-26-update-notifications-phases/phase-3.md)
 
@@ -31,6 +31,8 @@ This is sample copy. The real panel uses the dashboard frame. The notice is gree
 **Owner decisions, 26 December.** Show the menu once if the user has not started typing. Otherwise show only the footer. Share the reminder across panes. Keep ordinary text selection by default and offer opt-in clicks. These decisions govern the plan. The exact timing, keys, settings and provider rules below are proposed implementation choices.
 
 ## Delivery order
+
+**Status, 26 December 2026.** Phase 1 is implemented. The owner asked for all phases without a stop between them. Evidence and deviations are in the [implementation notes](2026-12-26-update-notifications-notes.md).
 
 | Phase | Visible result and trade-off | Acceptance boundary |
 | --- | --- | --- |

@@ -1,0 +1,100 @@
+# Notes for the update notifications plan
+
+Implementation record for `docs/plans/2026-12-26-update-notifications.md` and its phase files. One section for each phase. Line numbers are left out on purpose, because later phases move them. Names of functions and tests stay valid.
+
+## Authority, base and workspace
+
+- **Approval.** On 26 December 2026 the owner asked for all phases without a stop between them, a merge into `develop` and removal of the worktree. That replaces the acceptance stop after each phase. Each phase still had to pass its gates before the next one started. The request does not authorize a push.
+- **Base.** `1a6970ccc54a8de6693227fc6993e0f9a7395e4e` on local `develop`. The executable is identical to `226485c098117019c65636a0f2938e5147e355ee`. `origin/develop` was `c6352f98b725562510e8cbd9dfc602c791f8f466`.
+- **Workspace.** Worktree `/Users/juan/code/gh-glance-worktrees/update-notifications` on branch `feat/update-notifications`, never published. Baseline worktree `/Users/juan/code/gh-glance-worktrees/update-baseline`, detached at `226485c`. One integration owner. No database, container or task service was allocated.
+- **Overlay.** `.rpi/project/rpi-implement.md` is absent. No declared override was applied.
+- **Host.** macOS arm64, Node 24.23.0. The Node 22 runs used 22.22.2. The machine carried other work, with a load average between 10 and 15.
+
+## Phase 1. Check for an update on request
+
+### Decisions that explain the code
+
+- **One action table.** `UPDATE_ACTIONS` names each action with its key. The content, the key dispatch, the hints and the error text read it. A detail line that is built with an action also enables that action, so a visible key always works and a hidden key never does.
+- **Painted, not drawn.** `createUpdateController` acts only on what `terminalReports` reported as written to the terminal. A key that arrives before the first frame, or between a new result and its frame, has no effect.
+- **A held key belongs to the panel.** After the panel closes, repeats of the last key are consumed until another key arrives or the repeat stops. Without this, a held `Esc` closed the panel and then quit the dashboard.
+- **A plain timer for the helper deadline.** `spawn`'s own `timeout` keeps the process alive after a missing program on Node 22. `AbortSignal.timeout` combined with `AbortSignal.any` can be collected before it fires on Node 22.12.0.
+- **Desktop helpers get an allowlist of variables.** No token, `NODE_OPTIONS` or `BROWSER` command reaches them.
+
+### Consumer sweep
+
+The three searches of the plan returned 134, 343 and 129 lines on the base, and 139, 353 and 139 on the candidate. Every new line in `index.mjs` belongs to this feature: one `readBoundedText` call, one `openBrowserUrl` call with an injected runner, one `usePaste` call, one `StatusBar` view and the new help row. No other reader appeared. `withFileLock` and the path resolver are unused in this phase.
+
+### Review findings
+
+First independent review of the complete phase, with a repeat until approval. Second independent review of the restructured code.
+
+| ID | Finding | Disposition |
+| --- | --- | --- |
+| P1-1 | The changelog claimed that pasted text never acts as keys. Help, Events and other views still read a paste as keys. | Fixed. The text and the comment name the ordinary tabs and the panel. |
+| P1-2 | Input-guard and wiring tests passed with the feature broken. | Fixed with tests that failed against each wrong edit. |
+| P1-3 | Copy could send a command that the user had not seen, after a change of installation. | Fixed. Copy detects again, shows the new command and needs a new choice. |
+| P1-4 | A held `Esc` could still quit the dashboard. | Fixed with the held-key rule. |
+| P1-5 | `r Retry` could be shown and do nothing. | Fixed. The view renders once when the retry becomes possible. |
+| P1-6 | A very long npm prefix was cut. | Fixed. Long tokens wrap without loss. |
+| P1-7 | Two statements in the manual were wrong. | Fixed. |
+| P1-8 | Setup that closes the panel did not claim a held key. | Fixed. |
+| P1-9 | A deliberate `Esc` was ignored after another key. | Fixed. Another key ends the hold. |
+| P1-10 | Wrapping could cut one character in half. | Fixed. |
+| P1-11 | High. A retry that ended while Copy was running replaced the installation, and the confirmation then read a missing command. The dashboard crashed. Introduced by the simplify pass. | Fixed. The panel keeps the copied command. Test: "a check that ends around a copy leaves the confirmation as it is". It failed first with the reported `TypeError`. The reviewer's probe and about 120,000 random operations then ran without an error. |
+| P1-12 | Medium. The three-second helper deadline could disappear on Node 22.12.0. Introduced by the simplify pass. | Fixed with a plain timer. Checked with forced garbage collection on 22.12.0, 22.22.2 and 24.23.0: rejected after 603 to 604 ms with a 600 ms limit. |
+| P1-13 | Low. The streamed size test used an invalid body, so it could not fail. | Fixed. The body is valid JSON padded to 64 KiB and to 64 KiB + 1. |
+
+Simplify pass, four read-only reviewers. **Applied:** the action table, one ordinary-tab predicate, the frame edge and hints inside the view, the split of copy and browse, removal of two relay refs, one held-key variable, a shorter Homebrew path rule, reuse of `clampHelpPage` and of the panel height, no render for a key that moves nothing, detection only when it is needed, one duplicate terminal test and unused fixture branches removed. **Skipped:** reuse of `untilJevAbort`, a shared clock formatter, a shared environment filter and shared terminal-driver scaffolding, because each one changes code outside this feature. Renaming `clampHelpPage` breaks an existing import. **Tried and reverted:** a scanner that returns paste reports. An existing test fixes the scanner's contract, "terminal report scanner reports nothing for keys, pastes and malformed reports".
+
+### Wrong edits that must fail
+
+Each edit was applied to a disposable copy, one at a time. The unmodified code passes the same command.
+
+| Wrong edit | Command | Failure |
+| --- | --- | --- |
+| Homebrew branch never chosen | `node --test --test-name-pattern='Homebrew' test/updates.test.mjs` | "a Homebrew keg offers brew only when the first brew on PATH owns it" |
+| `U` without the ordinary-tab guard | `node --test --test-name-pattern='every view with its own keys' test/pty/updates.test.mjs` | "every view with its own keys keeps U for itself" |
+| Panel keys also reach the tab | `node --test --test-name-pattern='U shows the lookup first' test/pty/updates.test.mjs` | the panel never closes |
+| Keys act before the first frame | `node --test test/updates.test.mjs` | "a key acts only on what the terminal already shows" |
+| Confirmation reads the current installation | `node --test --test-name-pattern='a check that ends around a copy' test/updates.test.mjs` | the reported `TypeError` |
+| No size limit | `node --test --test-name-pattern='limited to 64 KiB' test/updates.test.mjs` | the oversized body is accepted |
+| No helper deadline | `node --test --test-name-pattern='helper' test/updates.test.mjs` | "a helper that hangs or is cancelled is stopped" |
+| Setup does not reach the panel | `node --test --test-name-pattern='repository setup keeps U out' test/pty/updates.test.mjs` | the panel stays open over the setup view |
+| No cleanup on exit | `node --test --test-name-pattern='q quits at once' test/pty/updates.test.mjs` | "quit took 4992 ms" |
+| Pasted text reaches the tab | `node --test --test-name-pattern='a text chunk or a paste' test/pty/updates.test.mjs` | the pasted `q` quits |
+
+### Gates
+
+Candidate `index.mjs` SHA-256 `d07eae94c0ec2982334fc0deeb1d19d2abe0ac6cfd16dd4c57ed6ece07e34716`. All gates ran one after another on 26 December 2026 between 10:50 and 12:17, on an unchanged worktree.
+
+| Gate | Result |
+| --- | --- |
+| `npm run lint`, `node --check index.mjs` | exit 0 |
+| `npm test` | 1,257 passed, 0 failed |
+| `npm run test:efficiency` | 19 passed, 0 failed |
+| Update tests, Node 24.23.0 | 50 fast and 16 terminal tests passed |
+| Update tests, Node 22.22.2 | 50 fast and 16 terminal tests passed |
+| Packed product | 16 passed, 0 failed |
+| First paint against the baseline | baseline 142 to 154 ms, candidate 138 to 155 ms |
+| Ordinary screens against the baseline | 20 of 20 identical |
+| `npm run test:pty` | 329 passed, 1 failed, 1 skipped |
+
+The skipped test needs an installed 0.15.2 and is skipped on the baseline too. The failed test was "aged v6 packed CLI renders queued, running, and completed Actions values". It installs the packed product with `--prefer-offline`, and the npm cache of this computer has old metadata without `cacheable@^2.6.0`. The unchanged baseline fails in the same way. With a private npm cache the baseline passes, and all 13 tests of `test/pty/governor.test.mjs` pass on the candidate. The user's cache was not changed. The gates of the later phases use a private cache.
+
+## Deviations
+
+| Plan | Discovery | Choice and reason |
+| --- | --- | --- |
+| Phase 1: owned test files. | Bracketed paste is on in every ordinary view, so two existing readers needed proof: the line-range editor of CI details, and the handoff to repository setup. | One test was added to `test/pty/ci-details.test.mjs` and one assertion to `test/pty/mouse.test.mjs`. No existing assertion changed. |
+
+## Limits that remain
+
+- A paste starts with an `ESC` byte. If a terminal sends that byte alone and the rest more than 20 ms later, Ink reports an `Esc` key.
+- A paste that never ends makes Ink hold all later input, including `Ctrl+C`. Only a terminal that breaks the paste protocol can cause this.
+- The held-key rule covers repeats that follow each other within one second.
+
+## Incidents during the work
+
+- **One file written to the real user configuration, removed.** At 10:43 on 26 December 2026 a scratch test used the default path and created `~/Library/Application Support/gh-glance/updates/state.json` with synthetic data. No released gh-glance uses that folder. Exactly that file and its new folder were removed, and later checks confirmed that they are gone. The other files of that directory were not changed. Tests now always name a private path.
+- **Fourteen temporary directories of another session deleted.** The phase 1 reviewer removed `/var/folders/h7/*/T/rv-*` with a wildcard and deleted 14 directories that it had not created (seven `rv-bin-*`, seven `rv-probe-*`). They cannot be restored. INFERRED from names and dates: leftovers of a test run in the `summon` project on 8 December 2026. Later reviewers were told to delete nothing outside their own folder.
+- **One unplanned registry access.** The same reviewer ran `test/package-boundary.test.mjs`, which installs the packed product and sent 40 GET requests to registry.npmjs.org. Nothing was published.

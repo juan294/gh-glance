@@ -137,6 +137,8 @@ asserts one stable title both positively for the same target and negatively for
 a different target; without that pair it would not prove persistence or
 isolation. Do not use that exception for ordinary rendering or copy tests.
 
+Captures never contact npm: `test/pty/run.sh` sets `GH_GLANCE_UPDATES=off` for every launch. A test of the Updates panel loads `test/pty/fixtures/update-io.mjs`, which replaces `fetch` with a stub that refuses unknown addresses, replaces the browser and clipboard helpers, and only then turns the check on. Do not add an endpoint, path or installation override to `index.mjs` for a test.
+
 Each capture gets an isolated temporary config root by default. A test that
 must cross a process boundary can pass one caller-owned `configHome` to several
 captures. Create it with `mkdtempSync`, keep the exact returned path, and remove

@@ -1,5 +1,7 @@
 # Phase 1. Check for an update on request
 
+**Implemented, 26 December 2026.** Evidence, review findings and deviations: [implementation notes](../2026-12-26-update-notifications-notes.md).
+
 [Master plan](../2026-12-26-update-notifications.md) · First increment. Start from the approved planning tip. Apply the master decisions, recovery table and verification gates. There is no scheduled check, shared update state, automatic notice or reminder in this phase.
 
 **Outcome.** From an ordinary tab, `U` opens a keyboard panel, shows the running and published versions, and lets the user open release notes or copy a command. An unsupported installation gets instructions. No change to ordinary footer layout.

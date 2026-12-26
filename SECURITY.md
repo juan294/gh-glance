@@ -109,6 +109,8 @@ This is the application's own guarantee, made at its own boundary. It does not
 rely on the rendering library's behaviour, which is documented to preserve some
 escape sequences on purpose so that callers can pass styled strings through.
 
+The [Updates panel](docs/user-manual.md#checking-for-updates) makes one request, when you press `U`, to the fixed address `https://registry.npmjs.org/gh-glance/latest`. It sends no account, repository, token, npm setting or gh-glance version, follows no redirect, and reads at most 64 KiB within five seconds. Only a plain `major.minor.patch` version is used from the reply. Links and commands in the reply are ignored: the browser opens two addresses that are fixed in the program, and the upgrade command is chosen from local file paths. gh-glance never runs that command. The clipboard and browser helpers are started with fixed arguments and a short list of environment variables, which excludes every token and `NODE_OPTIONS`.
+
 Values arriving from the API are also read through an own-property check before
 being used as lookup keys, so a field whose value happens to be `constructor` or
 `__proto__` cannot return an unexpected object into the render path.

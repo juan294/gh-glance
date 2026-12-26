@@ -307,8 +307,33 @@ stdout isn't a terminal rather than streaming redraw frames into a pipe.
 | `l` / `e` | In CI details, load the selected failed/timed-out job log / edit its excerpt range |
 | `x` | Revoke the current scope's Jev permission and clear its semantic results; in CI, also clear the active log and excerpt |
 | `w` | Adjust table column widths |
+| `U` | From an ordinary data tab, check npm for a newer gh-glance and copy the matching upgrade command. See [Checking for updates](#checking-for-updates). |
 | `?` | Open or close contextual help; `n` / `p` moves through its pages |
 | `q` / `Esc` / `Ctrl+C` | Quit from ordinary navigation; `Esc` leaves feature views, editors and width mode. While editing a query or range, `q` is text and `Ctrl+C` quits. |
+
+### Checking for updates
+
+Press `U` on Actions, Issues, Pull requests or Security to open the Updates panel. gh-glance asks `https://registry.npmjs.org/gh-glance/latest` for the latest published version, then shows that version beside the one you are running. It never installs anything.
+
+If the published version is newer, the panel shows the command for your installation:
+
+- **Homebrew:** `brew upgrade gh-glance`. The tap can take some time to catch up with npm.
+- **Global npm install:** `npm update -g gh-glance`. gh-glance recognizes this case from the location of the running files, so npm must still use the prefix that the panel shows.
+- **Anything else,** for example a clone, `npm link`, a project dependency, or an environment where `brew` or `npm` belongs to a different installation: the panel offers this manual's [Install](#install) section and no command.
+
+| Key in the panel | Action |
+|---|---|
+| `Enter` | Run the selected action, for example Copy command |
+| `L` | Open the [release notes](https://github.com/juan294/gh-glance/releases) in your browser |
+| `I` | Open the installation guide, when no command is offered |
+| `r` | Check again, at most once every 60 seconds per pane |
+| `PgUp` / `PgDn` | Read the rest of the text in a small pane |
+| `↑` / `↓` or `j` / `k` | Choose an action, when there are several |
+| `Esc` | Return to the tab as you left it |
+
+Copy uses `pbcopy` on macOS, `wl-copy` on Wayland and `xclip` on X11, always on the machine that runs gh-glance. Without one of them, or when you work over SSH, select the command in the panel. After you upgrade, restart your panes and run `gh-glance --version`: a running pane keeps the version it started with.
+
+The check needs an interactive terminal on macOS or Linux and a `github.com` target. It is not made in CI, by `--doctor`, by the collector or by its bridge. The request sends no account, repository, token, npm setting or gh-glance version. Like the GitHub status check, it uses Node's built-in `fetch`, which does not read `HTTPS_PROXY`. `GH_GLANCE_UPDATES=off` turns it off.
 
 ### Events
 
@@ -663,6 +688,7 @@ Environment variables work too, and the flags take precedence:
 | `GH_CONFIG_DIR` | Selects `gh`'s account configuration and contributes its normalized identity to the cache and governor namespaces. Separate values can isolate simultaneous panes on different accounts; see [No account pinning](#limitations). |
 | `GH_GLANCE_REFRESH=<seconds>` | Sets the minimum interval for ordinary timed polls in every pane in the shell, from 2 to 3600 seconds. `--refresh` takes precedence. See [Rate limit](#rate-limit). |
 | `GH_GLANCE_GITHUB_STATUS=off` | Turn off the GitHub platform status check in Events. An `http(s)` URL instead points it at another Statuspage `summary.json` endpoint. Any other value also turns it off and says so in the view. |
+| `GH_GLANCE_UPDATES=off` | Never ask npm for the latest version. Without it, gh-glance asks only when you press `U`. See [Checking for updates](#checking-for-updates). |
 | `GH_GLANCE_ICONS=unicode` | Unicode status glyphs and single-cell text substitutes for Nerd Font row icons |
 | `GH_GLANCE_ICONS=ascii` | ASCII-only status and row icons |
 | `GH_GLANCE_NO_ANIMATION=1` | Stop status and run-state motion. Semantic words such as Watching, Checking, and Paused still report what is happening. |

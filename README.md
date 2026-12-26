@@ -20,7 +20,7 @@ brew install juan294/tap/gh-glance
 gh auth status
 ```
 
-If needed, sign in with `gh auth login`. From a local checkout, run `gh-glance`. Use the number keys to switch tabs, `r` to check again, `?` for help, and Enter to open the selected item.
+If needed, sign in with `gh auth login`. From a local checkout, run `gh-glance`. Use the number keys to switch tabs, `r` to check again, `?` for help, and Enter to open the selected item. Press `U` to [check for a newer version](docs/user-manual.md#checking-for-updates) and copy the upgrade command.
 
 ## Documentation
 
