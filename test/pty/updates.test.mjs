@@ -158,6 +158,8 @@ const ready = async () => {
   await pause(100);
 };
 const panel = () => /^╭─ Updates ─/m.test(screen());
+// A menu that opens by itself ignores the keys of its first half second.
+const menu = async () => { await until(panel); await pause(600); };
 try { ${program}
   mark("complete", "yes");
 } catch (error) { mark("driver-error", String(error?.stack ?? error)); }
@@ -646,7 +648,7 @@ test("without any setting the menu opens by itself, also after the pane gained f
 // A terminal reports focus only after it was asked to, and before that it echoes.
 await until(() => frame().length > 5 && raw().includes("[?1004h") && raw().includes("[?2004h"));
 send(ESC + "[I");
-await until(panel);
+await menu();
 send(DOWN_KEY); send(DOWN_KEY); await until(() => text().includes("> Skip this version"));
 send(ENTER); await until(() => !panel());
 `.replaceAll("DOWN_KEY", `ESC + "[B"`) });
@@ -925,7 +927,7 @@ test("a check adds no GitHub request, comes after the first frame and leaves oth
     mkdirSync(join(configHome, "gh-glance"), { recursive: true, mode: 0o700 });
     writeFileSync(join(configHome, "gh-glance/preferences.json"), widths, { mode: 0o600 });
     const { io, result } = scenario(t, { policy, configHome, program: policy === "off" ? "await ready(); await pause(1200);" : `
-await until(panel); send("j"); await until(() => text().includes("> Remind me tomorrow"));
+await menu(); send("j"); await until(() => text().includes("> Remind me tomorrow"));
 send("j"); await until(() => text().includes("> Skip this version"));
 send(ENTER); await until(() => !panel()); await pause(300);
 ` });

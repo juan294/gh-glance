@@ -1023,6 +1023,26 @@ test("a first login that another pane is checking is a wait, not a failed check"
   assert.equal(calls, 1);
 });
 
+test("a rejected login keeps its remedy while another pane checks it again", async (t) => {
+  const { pathOptions } = box(t);
+  let at = NOW, waiting = null;
+  const pane = () => createIdentityCoordinator({ host: "github.com", pathOptions, env: { GH_TOKEN: "denied" },
+    now: () => at, requestIdentity: () => waiting ? waiting.asked : Promise.resolve({ status: 401 }) });
+  const [first, second] = [pane(), pane()];
+  assert.equal((await first.refresh()).reason, "credential-unavailable");
+  at = NOW + 60_000;
+  waiting = {};
+  waiting.asked = new Promise((resolve) => { waiting.answer = resolve; });
+  const pending = second.refresh();
+  while (Object.values(inspectIdentityRegistry(first.root, { now: at }).value.attempts).length < 2) await new Promise((resolve) => setImmediate(resolve));
+  const held = await first.refresh();
+  assert.deepEqual([held.reason, held.retryAt], ["credential-unavailable", at + 1000]);
+  waiting.answer(proof());
+  assert.equal((await pending).ok, true);
+  assert.equal((await first.refresh()).ok, true);
+  assert.equal(first.inspect(), null);
+});
+
 test("a deferred 401 keeps its login remedy when the registry becomes writable", async (t) => {
   const { pathOptions } = box(t);
   let tick = 0;

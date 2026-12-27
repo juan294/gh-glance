@@ -1486,7 +1486,9 @@ test("a key meant for the tab does not answer a menu that just opened by itself"
     return { box, one, send: async (name) => { assert.equal(one.updates.handleKey(...key[name]), true); await flush(); } };
   };
   const { box, one, send } = await start();
-  await box.advance(300); // The time counts from the first frame, not from the opening.
+  // The time counts from the first frame of the menu, not from its opening or an earlier frame.
+  one.updates.paint();
+  await box.advance(300);
   one.paint();
   const before = one.text();
   for (const wait of [0, 250, 249]) {

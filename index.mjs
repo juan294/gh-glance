@@ -4294,7 +4294,8 @@ function createIdentityCoordinator({ host, pathOptions = {}, env = process.env, 
       const isCurrent = () => !closed && resolveHost() === selectedHost && credentialConfigurationRevision(selectedHost, env) === proofRevision;
       const rememberFailure = (result) => {
         if (result.reason === "throttle-paused") pausedBootstrap = { host: selectedHost, credentialKey, isCurrent, retryAt: result.retryAt };
-        failure = result.reason === "identity-backoff"
+        const waiting = result.reason === "identity-backoff" || deniedCredential && result.reason === "identity-busy";
+        failure = waiting
           ? { ...result, reason: deniedCredential ? "credential-unavailable" : "identity-check-wait" } : result;
         return failure;
       };
