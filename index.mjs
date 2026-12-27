@@ -10975,15 +10975,15 @@ function createCollectorAcquisitionRuntime({
 
   // Identifies one delivered generation for one engine subscription and
   // binding. A rebind or a new subscription (a new connection) changes it.
-  function collectorDeliveryKey(subscriptionId, bindingRevision, snapshot) {
-    return Number.isSafeInteger(snapshot?.generation)
-      ? `${subscriptionId}\0${bindingRevision}\0${snapshot.generation}` : null;
+  function collectorDeliveryKey(subscriptionId, bindingRevision, generation) {
+    return Number.isSafeInteger(generation)
+      ? `${subscriptionId}\0${bindingRevision}\0${generation}` : null;
   }
 
   function deliverCollectorSnapshot(item, snapshot, bindingRevision, { publication = false } = {}) {
     if (bindingRevision !== item.bindingRevision) return false;
     item.nextDueAt = snapshot.nextDueAt;
-    item.lastDeliveryKey = collectorDeliveryKey(item.id, bindingRevision, snapshot);
+    item.lastDeliveryKey = collectorDeliveryKey(item.id, bindingRevision, snapshot.generation);
     if (Number.isSafeInteger(snapshot.generation)) item.lastDeliveredGeneration = snapshot.generation;
     if (Number.isFinite(snapshot.lastSuccessAt)) item.lastDeliveredSuccessAt = snapshot.lastSuccessAt;
     if (publication && item.requestedAt !== null && snapshot.lastSuccessAt >= item.requestedAt) {
@@ -11011,7 +11011,7 @@ function createCollectorAcquisitionRuntime({
     return true;
   }
 
-  function startPoll(item, { manual = false, force = false } = {}) {
+  function startPoll(item, { manual = false, force = false, timedDemand = null } = {}) {
     if (closed || item.closed) return null;
     if (manual && !demandEnabled(item.demand)) item.requestedAt ??= now();
     if (!item.id) {
@@ -11023,7 +11023,7 @@ function createCollectorAcquisitionRuntime({
       return item.pollPromise;
     }
     if (!demandEnabled(item.demand) && item.requestedAt === null) return null;
-    item.pollPromise = poll(item, { manual, force }).finally(() => {
+    item.pollPromise = poll(item, { manual, force, timedDemand }).finally(() => {
       item.pollPromise = null;
       if (item.promotionGeneration !== null) {
         if (item.demand.active && ((item.lastDeliveredGeneration ?? 0) <= item.promotionGeneration ||
@@ -11050,7 +11050,7 @@ function createCollectorAcquisitionRuntime({
     item.timer?.unref?.();
   }
 
-  async function poll(item, { manual = false, force = false } = {}) {
+  async function poll(item, { manual, force, timedDemand }) {
     if (closed || item.closed || !item.id || item.polling) return;
     if (item.timer !== null) {
       clearTimeout_(item.timer);
@@ -11078,13 +11078,24 @@ function createCollectorAcquisitionRuntime({
       }
       const provider = refreshedProvider;
       item.provider = provider;
-      const ownership = await engine.refresh(subscriptionId, { force: manual });
+      // Only a routine timer can reuse delivery evidence. Demand can change while the provider resolves.
+      const generation = item.lastDeliveredGeneration;
+      const delivered = timedDemand === item.demand && demandEnabled(item.demand) && item.demand.pages === 1 &&
+        !manual && !force && !item.queuedRefresh && item.requestedAt === null && item.promotionGeneration === null &&
+        !item.invalidations.size && item.id === subscriptionId && item.bindingRevision === bindingRevision &&
+        item.lastDeliveryKey && item.lastDeliveryKey === collectorDeliveryKey(subscriptionId, bindingRevision, generation)
+        ? { generation, lastSuccessAt: item.lastDeliveredSuccessAt, nextDueAt: item.nextDueAt } : null;
+      const ownership = await engine.refresh(subscriptionId, { force: manual, delivered });
       if (!ownership.ok) { item.onHold?.("disconnected"); retryIn = 1_000; return; }
+      if (ownership.value.role === "unchanged") {
+        if (item.id === subscriptionId && item.bindingRevision === bindingRevision) {
+          retryIn = ownership.value.nextDueAt - now();
+        }
+        return;
+      }
       if (ownership.value.role !== "producer") {
-        // A follower wake re-reads the shared record; re-send only a
-        // generation this subscription has not already delivered.
         if (ownership.value.snapshot && item.lastDeliveryKey !==
-            collectorDeliveryKey(subscriptionId, bindingRevision, ownership.value.snapshot)) {
+            collectorDeliveryKey(subscriptionId, bindingRevision, ownership.value.snapshot.generation)) {
           deliverCollectorSnapshot(item, ownership.value.snapshot, bindingRevision);
         }
         if (ownership.value.reason !== "fresh") {
@@ -11211,8 +11222,9 @@ function createCollectorAcquisitionRuntime({
     } finally {
       item.polling = false;
       item.pollPhase = null;
+      const timedDemand = item.demand;
       schedule(item, retryIn, item.id
-        ? () => startPoll(item, { manual: item.requestedAt !== null })
+        ? () => startPoll(item, { manual: item.requestedAt !== null, timedDemand })
         : () => startInitialize(item));
     }
   }
@@ -15966,6 +15978,7 @@ function createAcquisitionEngine({
     const loaded = loadRecordSnapshot(record);
     if (!loaded.ok) return loaded;
     item.generation = loaded.value.generation;
+    item.deliveredQueryKey = item.queryKey;
     try { item.callback?.(loaded.value); } catch { /* subscriber callback is isolated */ }
     return { ok: true, value: true, snapshot: loaded.value };
   }
@@ -15974,6 +15987,7 @@ function createAcquisitionEngine({
     for (const [id, item] of local) {
       if (item.queryKey !== queryKey || item.detached || item.generation === snapshot.generation) continue;
       item.generation = snapshot.generation;
+      item.deliveredQueryKey = queryKey;
       try { item.callback?.(snapshot); } catch { /* subscriber callback is isolated */ }
       releaseDetachedLocal(id, item);
     }
@@ -16206,6 +16220,7 @@ function createAcquisitionEngine({
       result.value.queryKey = shared.queryKey;
       result.value.snapshot = loadedSnapshot.value;
       item.generation = loadedSnapshot.value?.generation ?? record.generation;
+      item.deliveredQueryKey = loadedSnapshot.value ? shared.queryKey : null;
       return result;
     }
     unsubscribe(id);
@@ -16467,7 +16482,7 @@ function createAcquisitionEngine({
   }
 
   async function refresh(id, { force = false, newerThan, backgroundList = false, acquire = null, claim = null, publish: publication,
-    cancel: cancellation = null, failure = null, started = null } = {}) {
+    cancel: cancellation = null, failure = null, started = null, delivered = null } = {}) {
     const item = local.get(id);
     if (!item && cancellation !== null && isRecord(cancellation)) {
       return { ok: false, reason: "stale" };
@@ -16483,6 +16498,7 @@ function createAcquisitionEngine({
     if (started !== null) return markStarted(id, started);
     if (item.detached || closing) return { ok: false, reason: closing ? "closed" : "invalid" };
     if (item.pending) {
+      delivered = null;
       const pending = item.pending;
       const retried = retryPending(id, item);
       if (!retried.ok || pending.kind === "publish") return retried;
@@ -16525,6 +16541,14 @@ function createAcquisitionEngine({
           covered = pageInfo?.loadedPages >= pages || pageInfo?.hasNextPage === false;
         }
         if (covered) {
+          // A timing result confirms no rows. Remapping a query cannot transfer its delivery evidence.
+          if (delivered && !storage && !force && newerThan === undefined && !backgroundList && !acquire && !transport &&
+              pages === 1 && snapshot?.artifact && !record.claim && !record.hold && item.claimNonce === null &&
+              subscription.waitingGeneration === null && item.deliveredQueryKey === queryKey &&
+              item.generation === record.generation && delivered.generation === record.generation &&
+              delivered.lastSuccessAt === snapshot.lastSuccessAt && delivered.nextDueAt === snapshot.nextDueAt) {
+            return { changed: reaped > 0, value: { role: "unchanged", queryKey, nextDueAt: snapshot.nextDueAt } };
+          }
           return { changed: reaped > 0 || demandChanged,
             value: { role: "follower", reason: "fresh", queryKey, snapshot,
               sharingCount: acquisitionSharingCount(state, queryKey) } };
@@ -16566,7 +16590,8 @@ function createAcquisitionEngine({
         leaseUntil: now() + ACQUISITION_CLAIM_TTL_MS,
         started: false,
       };
-      record.hold = null;
+      // A file-backed claim still has to read its previous rows. Publication clears the hold.
+      if (!snapshot?.artifact) record.hold = null;
       subscription.waitingGeneration = null;
       subscription.waitingSinceAt = null;
       record.lastUsedAt = now();
@@ -16575,18 +16600,24 @@ function createAcquisitionEngine({
         demand: aggregateAcquisitionDemand(state, queryKey),
         sharingCount: acquisitionSharingCount(state, queryKey) } };
     });
-    if (claimed.ok && claimed.value?.queryKey) item.queryKey = claimed.value.queryKey;
-    if (claimed.ok && claimed.value?.snapshot && !Array.isArray(claimed.value.snapshot.rows)) {
+    if (!claimed.ok) return claimed;
+    item.queryKey = claimed.value.queryKey;
+    const producer = claimed.value.role === "producer";
+    if (producer) item.claimNonce = claimed.value.nonce;
+    if (claimed.value.snapshot && !Array.isArray(claimed.value.snapshot.rows)) {
       const record = claimed.state.queries[claimed.value.queryKey];
       const loadedSnapshot = loadRecordSnapshot(record);
-      if (!loadedSnapshot.ok) return loadedSnapshot;
+      if (!loadedSnapshot.ok) {
+        // The claim is durable but transport has not started. A busy cancellation retries at heartbeat.
+        if (producer) cancel(id, { nonce: claimed.value.nonce, generation: claimed.value.generation });
+        return loadedSnapshot;
+      }
       claimed.value.snapshot = loadedSnapshot.value;
     }
-    if (!claimed.ok || claimed.value.role !== "producer") {
+    if (!producer) {
       if (claimed.value?.snapshot) deliver(id, { generation: claimed.value.snapshot.generation, snapshot: claimed.value.snapshot });
       return claimed;
     }
-    item.claimNonce = claimed.value.nonce;
     const acquire_ = acquire ?? transport;
     if (acquire_ === null) return claimed;
     let produced;
