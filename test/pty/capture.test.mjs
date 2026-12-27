@@ -229,6 +229,12 @@ test("terminal replay excludes contextual Checking panels from footer counts", (
 // whole, so these readers must come from the replayed screen.
 const EOF_ECHO = "^D\b\b";
 
+test("the PTY EOF echo after the exit is not output of the app", () => {
+  const after = (tail) => parseCapture(ALT_ENTER + "[1:Actions]\r\n" + ALT_EXIT + tail, { cols: 45, rows: 20 }).afterRestore.visible;
+  assert.equal(after(`${EOF_ECHO}\r\nEXITCODE=0\r\n`), "");
+  assert.equal(after(`left ^D over\r\n${EOF_ECHO}EXITCODE=0\r\n`), "left ^D over");
+});
+
 function compactTabBarCapture(firstLine) {
   // 45x20: the first frame follows the PTY EOF echo, and the count arrives as
   // a partial write at column 3.
