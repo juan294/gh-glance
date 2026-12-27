@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import fs from "node:fs";
 import {
   chmodSync,
   mkdirSync,
@@ -14,6 +17,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 
 import {
+  adoptPersistedSnapshot,
   dashboardCachePath,
   dashboardCacheTarget,
   loadDashboardCache,
@@ -502,3 +506,236 @@ test("a blocked dashboard cache parent is nonfatal and preserves the caller snap
     assert.deepEqual(readdirSync(root), ["not-a-directory"]);
   });
 });
+
+test("a stale directory at the lock path cannot hang a real save", () => {
+  withTemporaryRoot((root) => {
+    const path = cachePath(root);
+    const lock = path + ".lock";
+    mkdirSync(lock, { recursive: true });
+    fs.utimesSync(lock, new Date(0), new Date(Date.now() - 60_000));
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e",
+      `import { saveDashboardCache } from "${new URL("../index.mjs", import.meta.url).href}";
+      const started = performance.now();
+      const result = saveDashboardCache(process.argv[1], {});
+      if (performance.now() - started > 1500) process.exitCode = 2;
+      if (result.ok || result.busy || !result.error) process.exitCode = 1;`, path],
+    // Ends a hang only. A busy computer can need more than a second to start Node.
+    { timeout: 20_000, killSignal: "SIGKILL", encoding: "utf8" });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(statSync(lock).isDirectory(), true);
+    assert.deepEqual(readdirSync(dirname(path)), ["dashboard-cache.json.lock"]);
+    fs.rmdirSync(lock);
+    assert.equal(saveDashboardCache(path, {}).ok, true);
+    assert.deepEqual(readdirSync(dirname(path)), ["dashboard-cache.json"]);
+  });
+});
+
+test("persistence rejects links and reclaims only stale regular files", { skip: process.platform === "win32" }, () => {
+  withTemporaryRoot((root) => {
+    const path = cachePath(root);
+    const lock = path + ".lock";
+    const target = join(root, "unrelated");
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(target, "keep");
+    fs.utimesSync(target, 0, 0);
+    fs.symlinkSync(target, lock);
+    assert.equal(saveDashboardCache(path, {}).ok, false);
+    assert.equal(fs.readlinkSync(lock), target);
+    assert.equal(readFileSync(target, "utf8"), "keep");
+    fs.unlinkSync(lock);
+    writeFileSync(lock, "");
+    fs.utimesSync(lock, 0, 0);
+    assert.equal(saveDashboardCache(path, {}).ok, true);
+    assert.deepEqual(readdirSync(dirname(path)), ["dashboard-cache.json"]);
+  });
+});
+
+test("inspection errors, unlink failures and repeated races share one persistence deadline", (t) => {
+  withTemporaryRoot((root) => {
+    const path = cachePath(root);
+    const lock = path + ".lock";
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(lock, "");
+    const stat = fs.lstatSync, remove = fs.unlinkSync, rename = fs.renameSync;
+    const wall = Date.now();
+    let elapsed = 0, writes = 0, fault;
+    const error = (code) => Object.assign(new Error(code), { code });
+    try {
+      t.mock.method(performance, "now", () => elapsed);
+      t.mock.method(Date, "now", () => wall - elapsed);
+      t.mock.method(Atomics, "wait", (_cell, _index, _expected, ms) => {
+        assert.ok(ms > 0 && ms <= 10 && elapsed + ms <= 250);
+        elapsed += ms;
+        if (fault === "release") remove(lock);
+      });
+      t.mock.method(fs, "lstatSync", (file, ...args) => {
+        if (file === lock) {
+          if (fault === "stat") throw error("EACCES");
+          if (fault === "race") {
+            if (elapsed === 0) elapsed = 3;
+            throw error("ENOENT");
+          }
+        }
+        return stat(file, ...args);
+      });
+      t.mock.method(fs, "unlinkSync", (file) => {
+        if (file === lock && fault === "unlink") throw error("EPERM");
+        if (file === lock && fault === "slow reclaim") elapsed = 251;
+        return remove(file);
+      });
+      t.mock.method(fs, "renameSync", (...args) => { writes++; return rename(...args); });
+      syncBuiltinESMExports();
+      fault = "stat";
+      assert.equal(saveDashboardCache(path, {}).error.code, "EACCES");
+      for (fault of ["busy", "race"]) {
+        elapsed = 0;
+        assert.equal(saveDashboardCache(path, {}).busy, true);
+        assert.equal(elapsed, 250);
+      }
+      elapsed = 0;
+      fs.utimesSync(lock, 0, 0);
+      fault = "unlink";
+      assert.equal(saveDashboardCache(path, {}).error.code, "EPERM");
+      fault = "slow reclaim";
+      assert.equal(saveDashboardCache(path, {}).busy, true);
+      assert.equal(writes, 0);
+      elapsed = 0;
+      writeFileSync(lock, "");
+      fault = "release";
+      assert.equal(saveDashboardCache(path, {}).ok, true);
+      assert.equal(writes, 1);
+      assert.equal(elapsed, 10);
+      assert.deepEqual(readdirSync(dirname(path)), ["dashboard-cache.json"]);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });
+});
+
+test("normalized stale writers merge independent changes without aliasing the inputs", () => {
+  withTemporaryRoot((root) => {
+    const path = cachePath(root);
+    const save = (next, base) => saveDashboardCache(path, next, { normalized: true, base });
+    const checkpoint = { kind: "ssh", collector: sshCollectorCacheIdentity("studio"),
+      serverEpoch: "11111111-1111-4111-8111-111111111111", lastSuccessAt: NOW,
+      lastChangedAt: NOW - 1000, ageMs: 2000, clientCheckpointAt: NOW + 2000 };
+    const initial = { ...cacheFor("shared", { actions: actionsTab(), issues: issuesTab(), security: securityTab() }),
+      ...cacheFor("remove"), ...cacheFor("untouched") };
+    assert.equal(saveDashboardCache(path, initial).ok, true);
+    const baseA = loadDashboardCache(path, "").cache;
+    const baseB = loadDashboardCache(path, "").cache;
+    const empty = { ...issuesTab(), data: [] };
+    const fromA = { ...baseA, ...cacheFor("other"), ...cacheFor("shared", {
+      ...baseA.shared.tabs, actions: actionsTab("earlier"), issues: empty,
+    }, { securityNotes: ["partial"], securityBlind: true, updatedAt: NOW + 1 }) };
+    assert.equal(save(fromA, baseA).ok, true);
+    const fromB = { ...cacheFor("shared", {
+      actions: { ...actionsTab("latest"), source: { ...checkpoint } }, issues: baseB.shared.tabs.issues,
+    }, { updatedAt: NOW + 2 }), untouched: baseB.untouched };
+    const result = save(fromB, baseB);
+    assert.equal(result.ok, true);
+    fromB.shared.tabs.actions.data[0].displayTitle = "changed after save";
+    fromB.shared.tabs.actions.source.ageMs = 0;
+    baseB.untouched.tabs.actions.data.length = 0;
+    const expected = { ...cacheFor("shared", { actions: { ...actionsTab("latest"), source: checkpoint },
+      issues: { ...issuesTab(), data: [] } }, { securityNotes: ["partial"], securityBlind: true, updatedAt: NOW + 2 }),
+    ...cacheFor("untouched"), ...cacheFor("other") };
+    assert.deepEqual(result.persisted, expected);
+    assert.deepEqual(loadDashboardCache(path, "").cache, expected);
+  });
+});
+
+test("normalized saves commit only valid bounded tabs and retain tie order", () => {
+  withTemporaryRoot((root) => {
+    const path = cachePath(root);
+    const entries = Array.from({ length: 33 }, (_, i) => cacheFor("repo" + i));
+    const input = Object.assign({}, ...entries);
+    const rows = Array.from({ length: 61 }, (_, i) => actionsTab(String(i)).data[0]);
+    input.repo0.tabs.actions.data = rows;
+    input.repo0.tabs.issues = { ...issuesTab(), data: [{}] };
+    const result = saveDashboardCache(path, input, { base: {}, normalized: true });
+    assert.equal(result.ok, true);
+    const expected = Array.from({ length: 32 }, (_, i) => "repo" + i);
+    const disk = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(disk.version, 3);
+    for (const targets of [disk.targets, result.persisted, loadDashboardCache(path, "").cache]) {
+      assert.deepEqual(Object.keys(targets), expected);
+      assert.equal(Object.hasOwn(targets.repo0.tabs, "issues"), false);
+      assert.equal(targets.repo0.tabs.actions.meta.truncated, true);
+      assert.deepEqual(targets.repo0.tabs.actions.data, rows.slice(0, 60));
+    }
+  });
+});
+
+// Nothing in these files can be kept, and nobody would remove them by hand.
+for (const [name, bytes] of [["an empty file", ""], ["damaged JSON", "{not json"], ["a document without targets", '{"version":3}'],
+  ["no version", '{"targets":{}}'], ["an older format", '{"version":2,"targets":{"old":{}}}']]) {
+  test(`a normalized save replaces ${name} and keeps saving`, () => {
+    withTemporaryRoot((root) => {
+      const path = cachePath(root);
+      assert.equal(saveDashboardCache(path, {}).ok, true);
+      writeFileSync(path, bytes);
+      assert.notEqual(loadDashboardCache(path, "").error, null);
+      const first = saveDashboardCache(path, cacheFor("first"), { normalized: true, base: {} });
+      assert.equal(first.ok, true);
+      assert.deepEqual(loadDashboardCache(path, "").cache, cacheFor("first"));
+      const next = { ...first.persisted, ...cacheFor("second") };
+      assert.equal(saveDashboardCache(path, next, { normalized: true, base: first.persisted }).ok, true);
+      assert.deepEqual(loadDashboardCache(path, "").cache, { ...cacheFor("first"), ...cacheFor("second") });
+    });
+  });
+}
+
+test("a file that is damaged while a pane runs gets back the rows that the pane saved before", () => {
+  withTemporaryRoot((root) => {
+    const path = cachePath(root);
+    const base = { ...cacheFor("one"), ...cacheFor("two") };
+    const persisted = saveDashboardCache(path, base).persisted;
+    writeFileSync(path, "{");
+    const result = saveDashboardCache(path, { ...persisted, ...cacheFor("three") }, { normalized: true, base: persisted });
+    const expected = { ...base, ...cacheFor("three") };
+    assert.deepEqual(result.persisted, expected);
+    assert.deepEqual(loadDashboardCache(path, "").cache, expected);
+  });
+});
+
+for (const fault of ["readFileSync", "renameSync", "future version"]) {
+  test(`a failed normalized save preserves the file and both refs after ${fault}`, (t) => {
+    withTemporaryRoot((root) => {
+      const path = cachePath(root);
+      const base = cacheFor("old");
+      const next = { ...base, ...cacheFor("new") };
+      const persisted = { current: base }, live = { current: next };
+      const save = () => adoptPersistedSnapshot(saveDashboardCache(path, live.current, {
+        normalized: true, base: persisted.current,
+      }), persisted, live);
+      assert.equal(saveDashboardCache(path, { ...base, ...cacheFor("other") }).ok, true);
+      const current = readFileSync(path, "utf8");
+      const blocked = fault === "future version" ? current.replace('"version":3', '"version":4') : current;
+      if (fault === "future version") writeFileSync(path, blocked);
+      try {
+        if (fault !== "future version") {
+          t.mock.method(fs, fault, () => { throw Object.assign(new Error(fault), { code: "EIO" }); });
+          syncBuiltinESMExports();
+        }
+        assert.equal(save(), false);
+        if (fault !== "future version") assert.equal(fs[fault].mock.callCount(), 1);
+      } finally {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      }
+      assert.equal(persisted.current, base);
+      assert.equal(live.current, next);
+      assert.deepEqual(readdirSync(dirname(path)), ["dashboard-cache.json"]);
+      assert.equal(readFileSync(path, "utf8"), blocked);
+      if (fault === "future version") writeFileSync(path, current);
+      assert.equal(save(), true);
+      assert.equal(persisted.current, live.current);
+      const expected = { ...cacheFor("old"), ...cacheFor("new"), ...cacheFor("other") };
+      assert.deepEqual(persisted.current, expected);
+      assert.deepEqual(loadDashboardCache(path, "").cache, expected);
+    });
+  });
+}

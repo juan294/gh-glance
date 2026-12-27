@@ -51,7 +51,7 @@ const NODE_VERSION = /^v\d+\.\d+\.\d+$/;
 // Job ids in ci.yml. Legacy required context names stay on the jobs that now
 // carry the real selected work: Lint, Test (Node N), Smoke (Node N), PTY.
 export const CI_JOBS = ["lint", "test", "smoke", "pack", "terminal-smoke", "sustained",
-  "pty-governor", "pty-rest", "pty", "promotion", "candidate"];
+  "pty-governor", "pty-lists", "pty-panes", "pty-rest", "pty", "promotion", "candidate"];
 
 // While main still requires the legacy Test/Smoke/PTY contexts, every profile
 // that can reach main runs real work behind each of them, so docs routes like
@@ -60,7 +60,7 @@ const QUICK_JOBS = ["lint", "smoke", "test", "terminal-smoke"];
 const PROFILE_JOBS = {
   docs: QUICK_JOBS,
   ordinary: QUICK_JOBS,
-  broad: [...QUICK_JOBS, "sustained", "pty-governor", "pty-rest"],
+  broad: [...QUICK_JOBS, "sustained", "pty-governor", "pty-lists", "pty-panes", "pty-rest"],
 };
 
 // `releasePrOpen`: a develop push while the develop -> main PR is open is

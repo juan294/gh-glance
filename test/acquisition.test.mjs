@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -2716,4 +2717,102 @@ test("staggered keyed panes share four quiet maximum-age row fetches per hour", 
     assert.equal(result.ok, true, result.reason);
   }
   assert.deepEqual(fetchTimes, [0, 900_000, 1_800_000, 2_700_000, 3_600_000]);
+});
+
+test("snapshot read failure leaves an already started producer intact", async (t) => {
+  const box = fixture(t);
+  const engine = createAcquisitionEngine(box);
+  t.after(() => engine.close());
+  const subscribe = () => engine.subscribe(query(), { active: true, floorMs: 5_000 }).value;
+  const owner = subscribe();
+  await engine.refresh(owner.id, { acquire: async () => snapshot("previous") });
+  const reader = subscribe();
+  const claim = (await engine.refresh(owner.id, { force: true })).value;
+  assert.equal((await engine.refresh(owner.id, { started: claim })).ok, true);
+  const record = () => JSON.parse(readFileSync(engine.path)).queries[owner.queryKey];
+  const artifact = join(`${engine.path}.snapshots`, record().snapshot.artifact);
+  const saved = readFileSync(artifact);
+  unlinkSync(artifact);
+  assert.equal((await engine.refresh(reader.id)).reason, "corrupt");
+  assert.equal(record().claim.nonce, claim.nonce);
+  assert.equal(record().claim.started, true);
+  writeFileSync(artifact, saved);
+  assert.equal((await engine.refresh(owner.id, { claim: { ...claim, accessKey: ACCESS },
+    publish: snapshot("published") })).ok, true);
+  assert.equal(engine.inspect(reader.id).value.snapshot.rows[0].displayTitle, "published");
+});
+
+for (const replace of [false, true]) {
+  test(`failed snapshot cleanup retries at heartbeat and fences replacement=${replace}`, async (t) => {
+    const box = fixture(t);
+    let tick;
+    const engine = createAcquisitionEngine({ ...box,
+      setInterval(run) { tick = run; return { unref() {} }; }, clearInterval() {} });
+    t.after(() => engine.close());
+    const { id, queryKey } = engine.subscribe(query(), { active: true, floorMs: 5_000 }).value;
+    await engine.refresh(id, { acquire: async () => snapshot("previous") });
+    const metadata = () => JSON.parse(readFileSync(engine.path));
+    assert.equal(engine.setHold(id, "secondary").ok, true);
+    const hold = metadata().queries[queryKey].hold;
+    const artifact = join(`${engine.path}.snapshots`, metadata().queries[queryKey].snapshot.artifact);
+    const lock = `${engine.path}.lock`;
+    const read = fs.readFileSync;
+    const intercept = t.mock.method(fs, "readFileSync", (path, ...args) => {
+      if (path === artifact) writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce: randomUUID() }));
+      return read(path, ...args);
+    });
+    writeFileSync(artifact, "{");
+    syncBuiltinESMExports();
+    try {
+      assert.equal((await engine.refresh(id, { force: true })).reason, "corrupt");
+    } finally {
+      intercept.mock.restore();
+      syncBuiltinESMExports();
+    }
+    unlinkSync(lock);
+    const state = metadata();
+    assert.equal(state.queries[queryKey].claim.started, false);
+    assert.deepEqual(state.queries[queryKey].hold, hold, "a failed read cannot clear the hold");
+    const successor = randomUUID();
+    if (replace) {
+      state.queries[queryKey].claim.nonce = successor;
+      state.queries[queryKey].hold = { reason: "disconnected", at: NOW + 1 };
+      writeFileSync(engine.path, JSON.stringify(state));
+    }
+    box.setNow(NOW + ACQUISITION_HEARTBEAT_MS + 1);
+    tick();
+    assert.equal(metadata().queries[queryKey].claim?.nonce, replace ? successor : undefined);
+    assert.deepEqual(metadata().queries[queryKey].hold, state.queries[queryKey].hold);
+  });
+}
+
+test("timer evidence is specific to the delivered query, time, deadline and generation", async (t) => {
+  const box = fixture(t);
+  const engine = createAcquisitionEngine(box);
+  t.after(() => engine.close());
+  const subscribe = (repo) => engine.subscribe(query(repo), { active: true, floorMs: 5_000 }).value;
+  const first = subscribe("R_widget");
+  const second = subscribe("R_other");
+  const { id } = first;
+  await engine.refresh(id, { acquire: async () => snapshot("first") });
+  await engine.refresh(second.id, { acquire: async () => snapshot("second") });
+  const delivered = { generation: 1, lastSuccessAt: NOW, nextDueAt: NOW + 5_000 };
+  const poll = async (evidence) => (await engine.refresh(id, { delivered: evidence })).value;
+  assert.equal((await poll(delivered)).role, "unchanged");
+  for (const change of [{ generation: 2 }, { lastSuccessAt: NOW - 1 }, { nextDueAt: NOW + 1_000 }]) {
+    assert.equal((await poll({ ...delivered, ...change })).snapshot.rows[0].displayTitle, "first");
+  }
+  assert.equal((await poll()).snapshot.rows[0].displayTitle, "first");
+  const other = subscribe("R_widget");
+  const claim = (await engine.refresh(other.id, { force: true })).value;
+  assert.equal((await poll(delivered)).snapshot.rows[0].displayTitle, "first", "a live claim needs full validation");
+  assert.equal((await engine.refresh(other.id, { cancel: claim })).ok, true);
+  assert.equal(engine.setHold(id, "disconnected").ok, true);
+  assert.equal((await poll(delivered)).snapshot.rows[0].displayTitle, "first", "do not bypass a hold");
+  const state = JSON.parse(readFileSync(engine.path));
+  state.subscriptions[id].queryKey = second.queryKey;
+  writeFileSync(engine.path, JSON.stringify(state));
+  assert.equal(engine.inspect().ok, true);
+  assert.equal((await poll(delivered)).snapshot.rows[0].displayTitle, "second",
+    "a remap to the same generation does not establish a delivery");
 });

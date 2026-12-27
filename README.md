@@ -20,7 +20,7 @@ brew install juan294/tap/gh-glance
 gh auth status
 ```
 
-If needed, sign in with `gh auth login`. From a local checkout, run `gh-glance`. Use the number keys to switch tabs, `r` to check again, `?` for help, and Enter to open the selected item.
+If needed, sign in with `gh auth login`. From a local checkout, run `gh-glance`. Use the number keys to switch tabs, `r` to check again, `?` for help, and Enter to open the selected item. gh-glance checks npm once a day for a newer version and says so in the footer. Press `U` to [read about it and copy the upgrade command](docs/user-manual.md#checking-for-updates), or set `GH_GLANCE_UPDATES=off` to turn the check off.
 
 ## Documentation
 

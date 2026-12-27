@@ -390,8 +390,10 @@ export function parseCapture(raw, dimensions = null) {
   // BSD script can echo its synthetic EOF as `^D` followed by two backspaces.
   // This byte sequence is produced by the harness after its stdin writer
   // closes, not by the app (remote text is sanitized before rendering). Drop
-  // it from terminal replay so it cannot occupy the reserved guard row.
-  const replayRaw = raw.replaceAll("^D\b\b", "");
+  // it from terminal replay so it cannot occupy the reserved guard row, and from
+  // the text after the exit, where a busy computer can put it.
+  const withoutEofEcho = (text) => text.replaceAll("^D\b\b", "");
+  const replayRaw = withoutEofEcho(raw);
   const visibleRaw = stripEscapes(raw);
   const altExitPositions = positionsOf(raw, ALT_EXIT);
   const mouse1002EnterPositions = positionsOf(raw, MOUSE_1002_ENTER);
@@ -451,7 +453,7 @@ export function parseCapture(raw, dimensions = null) {
   // (index.mjs:8237) and ink's unmount can then repaint onto it.
   const exitIndex = raw.indexOf(ALT_EXIT);
   const tail = exitIndex === -1 ? "" : raw.slice(exitIndex + ALT_EXIT.length);
-  const afterRestoreVisible = visibleLines(tail)
+  const afterRestoreVisible = visibleLines(withoutEofEcho(tail))
     .join(" ")
     .replace(/EXITCODE=\d+/g, "")
     .replace(/\s+/g, " ")

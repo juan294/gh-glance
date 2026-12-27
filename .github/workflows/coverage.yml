@@ -18,10 +18,8 @@ jobs:
   coverage:
     name: Coverage report
     runs-on: ubuntu-latest
-    # Scheduled runs add the serialized PTY runtime-coverage suite, measured at
-    # 20-21 minutes without instrumentation. Instrumented, it did not finish in
-    # the 28 minutes a 35-minute limit left it, so this limit is deliberately wide.
-    timeout-minutes: 60
+    # Measured at 5 to 7 minutes.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -49,8 +47,53 @@ jobs:
           COVERAGE_WORKFLOW_REF: ${{ github.workflow_ref }}
           SOURCE_TARGET_BRANCH: develop
         run: bash scripts/report-coverage.sh
+
+  # The serialized terminal suite outgrew one job, so each PTY_SHARDS entry of
+  # scripts/test-select.mjs is measured on its own runner, as in ci.yml.
+  runtime-shard:
+    name: PTY runtime coverage (${{ matrix.selection }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        selection: ["pty:governor", "pty:lists", "pty:panes", "pty:rest"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
       - name: Measure PTY child-process coverage
-        shell: bash
+        env:
+          SELECTION: ${{ matrix.selection }}
+          OUTPUT: runtime-coverage-${{ strategy.job-index }}.json
+        run: node test/runtime-coverage.mjs shard "$SELECTION" "$OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-coverage-${{ strategy.job-index }}
+          path: runtime-coverage-${{ strategy.job-index }}.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  runtime:
+    name: PTY runtime coverage report
+    needs: runtime-shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: runtime-coverage-*
+          path: runtime-coverage
+          merge-multiple: true
+      - name: Merge the shard results
         run: |
-          RUNTIME_COVERAGE_SUMMARY=runtime-coverage.md npm run test:coverage:runtime
+          RUNTIME_COVERAGE_SUMMARY=runtime-coverage.md node test/runtime-coverage.mjs merge runtime-coverage
           cat runtime-coverage.md >> "$GITHUB_STEP_SUMMARY"

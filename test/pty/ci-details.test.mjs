@@ -34,9 +34,11 @@ for(const cols of [100,40])test(`CI exact selected attempt/job/log and return at
   const events=readFileSync(join(root,'native.jsonl'),'utf8').trim().split('\n').map(JSON.parse);assert.deepEqual(events.map(e=>[e.stage,e.authorization]),[['api',true],['storage',false]]);
 });
 test('CI partial attempt page discloses incomplete coverage',t=>scenario(t,{partial:true,program:`await until(()=>screen().includes('Watching')&&screen().includes('ci: pin actions'));send('j');await pause(150);send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('restore')));send('d');await until(()=>screen().includes('1/3 jobs loaded'));assert.ok(screen().includes('partial coverage'));save('partial');`}));
-test('connected CI details never acquire local GitHub or Jev evidence',t=>{const {result}=scenario(t,{connected:true,program:`await until(()=>/Disconnec|collector|Restore/.test(screen()));send('d');await until(()=>screen().includes('standalone only'));save('connected');assert.equal(calls().filter(c=>c.startsWith('api ')).length,0);`});assert.equal(result.fixtureCalls.some(c=>c.startsWith('api ')),false);});
+test('connected CI details never acquire local GitHub or Jev evidence',t=>{const {result}=scenario(t,{connected:true,program:`await until(()=>/Disconnec|collector|Restore/.test(screen()));send('d');await until(()=>screen().includes('standalone only'));save('connected');send('\\r');await until(()=>screen().includes('No page available'));assert.ok(!calls().some(c=>c.startsWith('open ')));assert.equal(calls().filter(c=>c.startsWith('api ')).length,0);`});assert.equal(result.fixtureCalls.some(c=>c.startsWith('api ')),false);});
 
-test('late actual closure permits explicit log retry and clears the held-charge UI',t=>scenario(t,{env:{GH_GLANCE_CI_MODE:'late-close-once'},program:`await until(()=>screen().includes('Watching')&&screen().includes('ci: pin actions'));send('j');await pause(150);send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('restore')));send('d');await admittedStage('2/2 jobs loaded','d');send('l');await admittedStage('Quota charge held','l');await pause(2500);send('l');await admittedStage('Log complete','l');assert.ok(!/Quota charge held|closure unverified|uncertainty window/.test(screen()));`}));
+test('a paste in the CI range editor stays text, including q',t=>scenario(t,{program:`await until(()=>screen().includes('Watching')&&screen().includes('ci: pin actions'));send('j');await pause(150);send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('restore')));send('d');await admittedStage('2/2 jobs loaded','d');send('l');await admittedStage('Log complete','l');send('e');await until(()=>screen().includes('CI range >'));send('\\u001b[200~1-1q\\u001b[201~');await until(()=>screen().includes('CI range > 1-1q'));send('\\u007f');await until(()=>/CI range > 1-1(?!q)/.test(screen()));send('\\r');await until(()=>!screen().includes('CI range >'));`}));
+
+test('late actual closure permits explicit log retry and clears the held-charge UI',t=>scenario(t,{env:{GH_GLANCE_CI_MODE:'late-close-once'},program:`await until(()=>screen().includes('Watching')&&screen().includes('ci: pin actions'));send('j');await pause(150);send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('restore')));send('d');await admittedStage('2/2 jobs loaded','d');send('l');await admittedStage('Quota charge held','l');send('e');await until(()=>screen().includes('Load a job log'));assert.match(screen(),/Quota charge held|Closure hold resolved/);await until(()=>screen().includes('Closure hold resolved'),6000);send('l');await admittedStage('Log complete','l');assert.ok(!/Quota charge held|closure unverified|uncertainty window/.test(screen()));`}));
 
 test('Escape cancels CI acquisition and preserves ordinary navigation for a fresh selection',t=>scenario(t,{fixtureOverrides:{delayByCommand:{'ci-run':600}},program:`await until(()=>screen().includes('Watching')&&screen().includes('ci: pin actions'));send('j');await pause(150);send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('restore')));send('d');await until(()=>screen().includes('Loading exact run'));send('\\u001b');await until(()=>!screen().includes('CI evidence'));await pause(900);assert.ok(!screen().includes('CI evidence'));send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('bump dependencies')));send('d');await until(()=>screen().includes('Run 103; attempt 1'));assert.ok(!screen().includes('Run 102;'));`}));
 test('source generation change retires pending CI facts before late metadata can publish', t => {
@@ -81,3 +83,61 @@ test('job navigation before metadata arrives leaves the pending evidence request
 test('CI source refresh requests a fresh conditional observation instead of accepting its fresh cache',t=>scenario(t,{program:`await until(()=>screen().includes('Watching')&&screen().includes('ci: pin actions'));send('j');await pause(150);send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('restore')));send('d');await until(()=>screen().includes('2/2 jobs loaded'));const listCalls=()=>calls().filter(call=>call.includes('/actions/runs?'));assert.equal(listCalls().length,1);send('r');await until(()=>listCalls().length===2,3000);assert.ok(listCalls()[1].includes('If-None-Match'));await until(()=>screen().includes('Watching')&&!screen().includes('CI evidence'));`}));
 
 for(const stage of ['run','jobs'])test(`CI forced ${stage} admission hold requires an explicit metadata and log retry`,t=>scenario(t,{quotaWindowMs:3600000,fixtureOverrides:stage==='jobs'?{delayByCommand:{'ci-run':800}}:{},program:`await until(()=>screen().includes('Watching')&&screen().includes('ci: pin actions'));send('j');await pause(150);send('j');await until(()=>screen().split('\\n').some(line=>line.includes('>')&&line.includes('restore')));if(${stage==='run'})holdCiAdmission(root);send('d');if(${stage==='jobs'}){await until(()=>calls().some(call=>call.includes('/actions/runs/102?')));holdCiAdmission(root);}const metadata=await admittedStage('2/2 jobs loaded','d');assert.equal(metadata.retried,true);assert.equal(metadata.runBefore,${stage==='jobs'?1:0});assert.equal(metadata.jobsBefore,0);assert.equal(calls().filter(call=>call.includes('/actions/runs/102?')).length,metadata.runBefore+1);assert.equal(calls().filter(call=>call.includes('/attempts/1/jobs?')).length,1);holdCiAdmission(root);send('l');const log=await admittedStage('Log complete','l');assert.equal(log.retried,true);assert.equal(readFileSync(root+'/native.jsonl','utf8').trim().split('\\n').length,2);`}));
+
+test('CI browser failure keeps the selected job and Enter retries only the open', t => {
+  const env = {};
+  const {result} = scenario(t, {env, prepare(root) {
+    env.GH_GLANCE_FIXTURE_OPEN_DELAY = '0.6';
+    env.GH_GLANCE_CI_LOG_FILE = join(root, 'log.txt');
+    writeFileSync(env.GH_GLANCE_CI_LOG_FILE, 'test failed\n'.repeat(16));
+    env.GH_GLANCE_FIXTURE_OPEN_FAILURE_FILE = join(root, 'fail-open');
+    writeFileSync(env.GH_GLANCE_FIXTURE_OPEN_FAILURE_FILE, '');
+  }, program: String.raw`
+await until(() => screen().includes('ci: pin actions') && screen().includes('Watching'));
+send('j'); await pause(150); send('j');
+await until(() => screen().split('\n').some(line => line.includes('>') && line.includes('restore')));
+send('d'); await admittedStage('2/2 jobs loaded', 'd');
+send('l'); await admittedStage('Log complete', 'l');
+const requests = () => calls().filter(line => line.startsWith('api '));
+const opens = () => calls().filter(line => line.startsWith('open '));
+const before = requests();
+send('\r');
+await until(() => opens().length === 1);
+send('\u001b[6~');
+await until(() => screen().includes('lines 9-16'));
+await until(() => screen().includes('Could not open GitHub'), 3000);
+assert.match(screen(), /Enter retries/);
+assert.match(screen(), /unit tests/);
+assert.doesNotMatch(screen(), /fixture browser unavailable|https:|Error:/);
+assert.equal(opens().length, 1);
+renameSync(root+'/fail-open', root+'/failed-once');
+send('\r');
+await until(() => opens().length === 2);
+send('\u001b[5~');
+await until(() => !screen().includes('Could not open GitHub') && screen().includes('lines 1-8'), 3000);
+assert.deepEqual(opens(), Array(2).fill('open https://github.com/acme/widget/actions/runs/102/job/1021'));
+assert.deepEqual(requests(), before);
+assert.match(screen(), /unit tests/);
+`});
+  assert.equal(result.fixtureCalls.filter(call => call.startsWith('open ')).length, 2);
+});
+
+test('leaving CI cancels a pending open and repeat Enter starts it only once', t => {
+  const env = {GH_GLANCE_FIXTURE_STALL_VIEW: '1'};
+  scenario(t, {env, prepare(root) { env.GH_GLANCE_FIXTURE_OPEN_PID = join(root, 'pid'); }, program: String.raw`
+await until(() => screen().includes('ci: pin actions') && screen().includes('Watching'));
+send('j'); await pause(150); send('j');
+await until(() => screen().split('\n').some(line => line.includes('>') && line.includes('restore')));
+send('d'); await admittedStage('2/2 jobs loaded', 'd');
+send('\r');
+await until(() => existsSync(root + '/pid'));
+const pid = Number(readFileSync(root + '/pid', 'utf8'));
+process.kill(pid, 0);
+send('\r'); await pause(150);
+send('\u001b');
+await until(() => !screen().includes('CI evidence'));
+await until(() => { try { process.kill(pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } }, 2500);
+assert.equal(calls().filter(call => call.startsWith('open ')).length, 1);
+assert.ok(!screen().includes('Could not open GitHub'));
+`});
+});

@@ -108,7 +108,8 @@ when a live check is justified and its limits.
 `npm run test:coverage:runtime` repeats the PTY suite under V8 coverage and
 summarizes observed `index.mjs` functions. It is an informational scheduled or
 manual signal, not a threshold or release gate. The coverage workflow runs on a
-schedule or by hand, never on push, and no release waits for it.
+schedule or by hand, never on push, and no release waits for it. It measures each
+`PTY_SHARDS` entry in its own job and merges the results only when all are present.
 
 `npm run test:efficiency` advances an injected clock through the versioned
 60-minute workload while exercising the production acquisition and governor
@@ -135,6 +136,8 @@ whose subject is the fixture value itself. The restart-cache test, for example,
 asserts one stable title both positively for the same target and negatively for
 a different target; without that pair it would not prove persistence or
 isolation. Do not use that exception for ordinary rendering or copy tests.
+
+Captures never contact npm: `test/pty/run.sh` sets `GH_GLANCE_UPDATES=off` for every launch. A test of the Updates panel loads `test/pty/fixtures/update-io.mjs`, which replaces `fetch` with a stub that refuses unknown addresses, replaces the browser and clipboard helpers, and only then turns the check on. Do not add an endpoint, path or installation override to `index.mjs` for a test.
 
 Each capture gets an isolated temporary config root by default. A test that
 must cross a process boundary can pass one caller-owned `configHome` to several
@@ -163,11 +166,13 @@ last-good snapshot untouched and retain any cost that lacks proof. Keep `lastSuc
 `--doctor` must stay local-only; live endpoint checks belong behind the explicit
 `--doctor --probe` admission path.
 
-Direct SGR mouse tests must enter width mode before sending reports, then send
+Direct SGR mouse tests must enter width mode before sending reports, or set
+`GH_GLANCE_UPDATE_MOUSE=1` and wait for a visible update target. Then send
 each logical report through the foreground pty as its own timed write, plus one
 intentionally split report that exercises the pending token boundary. Assert
 that reporting is disabled before width mode, balanced while it is active, and
-disabled before the alternate screen exits. When a path intentionally writes on
+disabled before the alternate screen exits. Take the coordinates of an update
+click from the text on the replayed screen, not from the program's geometry. When a path intentionally writes on
 the primary buffer -- a crash diagnostic or an interactive child handoff --
 that transcript is not dashboard frame geometry; assert its after-restore tail
 separately. For an interactive child, synchronize input with an explicit
@@ -366,6 +371,10 @@ Two consequences worth knowing before adding PTY coverage:
 - A file approaching the ceiling should be split rather than have the ceiling
   raised again. Files are serialized, so splitting costs no wall time and
   halves the blast radius of one slow case.
+- CI runs the suite as four jobs, one for each `PTY_SHARDS` entry in
+  `scripts/test-select.mjs`, each on its own runner. A new file runs in
+  `pty:rest`. Each of the three jobs outside the governor has a 40-minute limit.
+  When one approaches it, move files between the shard lists.
 
 ## Security
 

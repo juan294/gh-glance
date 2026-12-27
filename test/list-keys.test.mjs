@@ -286,3 +286,19 @@ test("a far-future shared deferral retains its deadline and schedules a represen
   assert.ok(next - options.now() <= 2 ** 31 - 1);
   assert.equal(app.readListKeys(scope).nextDueAt, retryAt);
 });
+
+test("a list key claim distinguishes busy and invalid locks and recovers", (t) => {
+  const { scope, options, path } = keyStore(t);
+  const lock = path + ".lock";
+  writeFileSync(lock, "");
+  assert.equal(app.claimListKeys(scope, options).reason, "busy");
+  fs.unlinkSync(lock);
+  fs.mkdirSync(lock);
+  assert.equal(app.claimListKeys(scope, options).reason, "unwritable");
+  assert.equal(app.readListKeys(scope).status, "missing");
+  fs.rmdirSync(lock);
+  const claim = app.claimListKeys(scope, options);
+  assert.equal(claim.ok, true);
+  assert.equal(app.publishListKeys(scope, claim.nonce, { outcome: "ok", repositories: repoKeys }, options).ok, true);
+  assert.deepEqual(app.readListKeys(scope).repositories, repoKeys);
+});

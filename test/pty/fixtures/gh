@@ -69,7 +69,9 @@ if [ "$gh_command" = "api" ]; then
   parse_api_args "$@"
 fi
 
-if [ -n "${GH_GLANCE_FIXTURE_STATE:-}" ] || [ -n "${GH_GLANCE_REQUEST_ORACLE:-}" ]; then
+# `gh repo create` talks to the user and uses no quota, so it has no state.
+if [ "${1:-} ${2:-}" != "repo create" ] &&
+   { [ -n "${GH_GLANCE_FIXTURE_STATE:-}" ] || [ -n "${GH_GLANCE_REQUEST_ORACLE:-}" ]; }; then
   exec node "$FIXTURE_DIR/gh-state.mjs" "$@"
 fi
 
@@ -174,7 +176,8 @@ fi
 
 emit_api_headers() {
   entity_tag=$1
-  reset=$(( $(date +%s) + 3600 ))
+  # A test that has to know the budget epoch in advance names the reset itself.
+  reset=${GH_GLANCE_FIXTURE_RESET:-$(( $(date +%s) + 3600 ))}
   if [ "$api_include" -eq 1 ] && [ "$api_if_none_match" = "$entity_tag" ]; then
     printf 'HTTP/2 304 Not Modified\r\netag: %s\r\nx-ratelimit-limit: 5000\r\nx-ratelimit-used: 1\r\nx-ratelimit-remaining: 4999\r\nx-ratelimit-reset: %s\r\nx-ratelimit-resource: core\r\n\r\n' "$entity_tag" "$reset"
     exit 1

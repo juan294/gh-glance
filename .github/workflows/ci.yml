@@ -393,11 +393,12 @@ jobs:
       - run: npm ci
       - run: node scripts/test-select.mjs run recovery efficiency
 
-  # Full terminal suite in two shards (scripts/test-select.mjs pty:governor and
-  # pty:rest, which together must equal the full selection), files serial
-  # within each: individual files already create concurrent panes. The governor
-  # file exceeded the old 10-minute per-file runner timeout on 2026-09-23;
-  # isolated runners avoid a timed-out file disrupting later PTY fixtures.
+  # Full terminal suite in four shards (scripts/test-select.mjs PTY_SHARDS,
+  # which together must equal the full selection), files serial within each:
+  # individual files already create concurrent panes. The governor file exceeded
+  # the old 10-minute per-file runner timeout on 2026-09-23; isolated runners
+  # avoid a timed-out file disrupting later PTY fixtures. The rest needs about
+  # an hour in one job, past the 40-minute limit, so three jobs share it.
   # Exercises the GNU branch of run.sh.
   pty-governor:
     name: PTY governor
@@ -440,6 +441,96 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pty-governor-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  pty-lists:
+    name: PTY hidden lists
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'pty-lists')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # Immutable checkout proof is uploaded before any candidate-owned command.
+      - name: Record native checkout before verification
+        env:
+          SUTURA_NATIVE_JOB_KEY: PTY hidden lists
+          SUTURA_NATIVE_RECORD: ${{ runner.temp }}/native-checkout-${{ github.job }}-${{ strategy.job-index || 0 }}.json
+        run: |
+          node --input-type=commonjs <<'NODE'
+          const fs = require('node:fs');
+          const cp = require('node:child_process');
+          const testedSha = cp.execFileSync('git', ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+          if (!/^[a-f0-9]{40}$/.test(testedSha)) throw new Error('Exact native checkout unavailable');
+          fs.writeFileSync(process.env.SUTURA_NATIVE_RECORD, JSON.stringify({ schemaVersion: 'sutura-native-checkout-v1', runId: Number(process.env.GITHUB_RUN_ID), attempt: Number(process.env.GITHUB_RUN_ATTEMPT), jobKey: process.env.SUTURA_NATIVE_JOB_KEY, testedSha }) + '\n', { flag: 'wx', mode: 0o600 });
+          NODE
+      - name: Retain immutable pre-verification checkout
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sutura-checkout-${{ github.job }}-${{ strategy.job-index || 0 }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-checkout-${{ github.job }}-${{ strategy.job-index || 0 }}.json
+          overwrite: false
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - env:
+          GH_GLANCE_TEST_EVIDENCE_DIR: ${{ runner.temp }}/evidence
+        run: node scripts/test-select.mjs run pty:lists
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pty-lists-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  pty-panes:
+    name: PTY panes and input
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'pty-panes')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # Immutable checkout proof is uploaded before any candidate-owned command.
+      - name: Record native checkout before verification
+        env:
+          SUTURA_NATIVE_JOB_KEY: PTY panes and input
+          SUTURA_NATIVE_RECORD: ${{ runner.temp }}/native-checkout-${{ github.job }}-${{ strategy.job-index || 0 }}.json
+        run: |
+          node --input-type=commonjs <<'NODE'
+          const fs = require('node:fs');
+          const cp = require('node:child_process');
+          const testedSha = cp.execFileSync('git', ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+          if (!/^[a-f0-9]{40}$/.test(testedSha)) throw new Error('Exact native checkout unavailable');
+          fs.writeFileSync(process.env.SUTURA_NATIVE_RECORD, JSON.stringify({ schemaVersion: 'sutura-native-checkout-v1', runId: Number(process.env.GITHUB_RUN_ID), attempt: Number(process.env.GITHUB_RUN_ATTEMPT), jobKey: process.env.SUTURA_NATIVE_JOB_KEY, testedSha }) + '\n', { flag: 'wx', mode: 0o600 });
+          NODE
+      - name: Retain immutable pre-verification checkout
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sutura-checkout-${{ github.job }}-${{ strategy.job-index || 0 }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-checkout-${{ github.job }}-${{ strategy.job-index || 0 }}.json
+          overwrite: false
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - env:
+          GH_GLANCE_TEST_EVIDENCE_DIR: ${{ runner.temp }}/evidence
+        run: node scripts/test-select.mjs run pty:panes
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pty-panes-evidence-${{ github.run_attempt }}
           path: ${{ runner.temp }}/evidence
           retention-days: 7
           if-no-files-found: ignore
@@ -499,7 +590,7 @@ jobs:
   # posts a check run, so push runs name it "PTY (push)".
   pty:
     name: ${{ github.event_name == 'pull_request' && 'PTY' || 'PTY (push)' }}
-    needs: [plan, terminal-smoke, pty-governor, pty-rest]
+    needs: [plan, terminal-smoke, pty-governor, pty-lists, pty-panes, pty-rest]
     if: always() && (github.event_name == 'pull_request' || fromJSON(needs.plan.outputs.plan).repairIntegration == true)
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -534,7 +625,7 @@ jobs:
       - env:
           CI_PLAN: ${{ needs.plan.outputs.plan }}
           CI_NEEDS: ${{ toJSON(needs) }}
-          CI_ONLY: terminal-smoke,pty-governor,pty-rest
+          CI_ONLY: terminal-smoke,pty-governor,pty-lists,pty-panes,pty-rest
         run: node scripts/release-candidate.mjs aggregate
 
   promotion:
@@ -579,7 +670,7 @@ jobs:
 
   candidate:
     name: ${{ github.event_name == 'pull_request' && 'Release candidate' || 'Push checks' }}
-    needs: [plan, lint, pack, test, smoke, terminal-smoke, sustained, pty-governor, pty-rest, pty, promotion]
+    needs: [plan, lint, pack, test, smoke, terminal-smoke, sustained, pty-governor, pty-lists, pty-panes, pty-rest, pty, promotion]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -618,7 +709,7 @@ jobs:
 
   native-receipt:
     name: Native proof receipt
-    needs: [plan, lint, pack, test, smoke, terminal-smoke, sustained, pty-governor, pty-rest, pty, promotion, candidate]
+    needs: [plan, lint, pack, test, smoke, terminal-smoke, sustained, pty-governor, pty-lists, pty-panes, pty-rest, pty, promotion, candidate]
     if: >-
       always() && (fromJSON(needs.plan.outputs.plan).repairIntegration == true ||
       (github.event_name == 'pull_request' && github.base_ref == 'develop' &&

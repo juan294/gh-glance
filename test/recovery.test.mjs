@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -186,6 +186,11 @@ test("D6: recovery journal is bounded, payload-free, survives handoff and clears
   const handoff = readRecoveryTransitions(scope);
   assert.equal(handoff.current.core.code, "unwritable");
   assert.equal(handoff.current.core.firstAt, at);
+  const lock = scope.path + ".recovery.json.lock";
+  mkdirSync(lock);
+  assert.equal(recordRecoveryTransition(scope, { resource: "core", clear: true, at: at + 500 }).ok, false);
+  assert.equal(readRecoveryTransitions(scope).current.core.code, "unwritable");
+  rmSync(lock, { recursive: true });
   assert.equal(recordRecoveryTransition(scope, { ...first, at: at + 1000 }).ok, true);
   assert.equal(readRecoveryTransitions(scope).current.core.firstAt, at);
   for (let index = 0; index < 200; index += 1) {

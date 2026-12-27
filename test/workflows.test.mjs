@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { CANDIDATE_JOBS, CI_JOBS, NPM_UPGRADE, PINS, REPOSITORY, planCi } from "../scripts/release-candidate.mjs";
+import { PTY_SHARDS } from "../scripts/test-select.mjs";
 import { readWorkflow, renderJobName } from "./fixtures/workflow.mjs";
 
 const REPO = REPOSITORY;
@@ -116,17 +117,36 @@ test("WF-12 the pinned npm installs itself, and artifact paths are absolute", ()
     assert.doesNotMatch(text, /\/\.\.\//, `${file} builds a path through '..'`);
   }
   const ci = readWorkflow("ci.yml");
-  for (const id of ["terminal-smoke", "pty-governor", "pty-rest"]) {
+  for (const id of ["terminal-smoke", "pty-governor", "pty-lists", "pty-panes", "pty-rest"]) {
     const { body } = ci.jobs[id];
     assert.match(body, /GH_GLANCE_TEST_EVIDENCE_DIR: \$\{\{ runner\.temp \}\}\/evidence/, `${id} writes evidence`);
     assert.match(body, /path: \$\{\{ runner\.temp \}\}\/evidence/, `${id} uploads that evidence`);
   }
 });
 
+test("WF-15 every PTY shard is a job, reports to both aggregates and is a native obligation", () => {
+  const ci = readWorkflow("ci.yml");
+  const policy = JSON.parse(readFileSync(new URL("../.github/native-policy.json", import.meta.url), "utf8"));
+  const only = ci.jobs.pty.body.match(/CI_ONLY: (\S+)/)[1].split(",");
+  for (const shard of PTY_SHARDS) {
+    const id = shard.replace(":", "-");
+    const job = ci.jobs[id];
+    assert.ok(job, `${id} exists`);
+    assert.ok(job.body.includes(`test-select.mjs run ${shard}\n`), `${id} runs its own shard`);
+    assert.ok(job.body.includes(`SUTURA_NATIVE_JOB_KEY: ${job.name}\n`), `${id} records its own name`);
+    assert.ok(only.includes(id), `the PTY context checks ${id}`);
+    assert.ok(ci.jobs.pty.needs.includes(id), `the PTY context waits for ${id}`);
+    for (const [stage, { requiredJobs }] of Object.entries(policy.obligations.stages)) {
+      assert.equal(requiredJobs.filter(({ jobKey }) => jobKey === job.name).length, 1, `${stage} requires ${job.name}`);
+    }
+  }
+});
+
 // Count full-suite invocations per event by combining the real routing code
 // with the job bodies that run each suite.
 const FULL_SUITES = { sustained: /test-select\.mjs run recovery efficiency/,
-  "pty-governor": /test-select\.mjs run pty:governor/, "pty-rest": /test-select\.mjs run pty:rest/ };
+  "pty-governor": /test-select\.mjs run pty:governor/, "pty-lists": /test-select\.mjs run pty:lists/,
+  "pty-panes": /test-select\.mjs run pty:panes/, "pty-rest": /test-select\.mjs run pty:rest/ };
 
 test("WF-04 simulated events: one authoritative selection, zero full suites on develop, main and publish", () => {
   const ci = readWorkflow("ci.yml");

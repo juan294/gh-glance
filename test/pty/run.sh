@@ -108,8 +108,12 @@ else
   ANIMATION_COMMAND="export GH_GLANCE_NO_ANIMATION=1;"
 fi
 ICON_PROFILE="${GH_GLANCE_CAPTURE_ICONS:-unicode}"
+# GH_GLANCE_UPDATES=off keeps every capture away from the npm registry, whoever
+# calls this script. Only fixtures/update-io.mjs turns checks on again, inside
+# the child, after it has replaced fetch.
 ENV_PREFIX="export PATH=\"$HERE/fixtures:\$PATH\";
   export GH_GLANCE_FIXTURE_LOG=\"$LOG\";
+  export GH_GLANCE_UPDATES=off;
   $ANIMATION_COMMAND
   export GH_GLANCE_ICONS=\"$ICON_PROFILE\";"
 

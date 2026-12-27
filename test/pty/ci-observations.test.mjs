@@ -7,7 +7,7 @@ import {capture} from './capture.mjs';
 
 const reader=new URL('./capture.mjs',import.meta.url).href;
 const admissionHelper=new URL('./ci-admission.mjs',import.meta.url).href;
-function scenario(t,{cols=100,log='setup done\nAssertionError: expected true, actual false\ncompleted with exit 1',config={},program}={}){
+function scenario(t,{cols=100,rows=24,resize=null,log='setup done\nAssertionError: expected true, actual false\ncompleted with exit 1',config={},program}={}){
   const root=mkdtempSync(join(tmpdir(),'glance-ci-jev-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
   for(const name of ['calls','imports','native'])writeFileSync(join(root,name),'');
   writeFileSync(join(root,'log.txt'),log);writeFileSync(join(root,'config.json'),JSON.stringify(config));
@@ -29,7 +29,7 @@ const openLog=async()=>{await until(()=>screen().includes('ci: pin actions')&&sc
 try{${program}
 writeFileSync(root+'/complete','yes');}catch(error){writeFileSync(root+'/failure',String(error));}finally{send('\u0003');}`);
   const preloads=['ci-https.mjs','jev-fetch.mjs','jev-child-guard.mjs'].map(name=>`--import=${new URL('./fixtures/'+name,import.meta.url).pathname}`).join(' ');
-  const result=capture({cols,rows:24,signal:'none',settle:100,configHome:root,args:'--repo acme/widget --refresh 300 --background off --jev',
+  const result=capture({cols,rows,resize,signal:'none',settle:100,configHome:root,args:'--repo acme/widget --refresh 300 --background off --jev',
     env:{GH_GLANCE_CAPTURE_LIVE_FLUSH:'1',TYPESAFE_API_KEY:'synthetic-jev-key',GH_GLANCE_FIXTURE_STATE:join(root,'state.json'),
       GH_GLANCE_CI_LOG_FILE:join(root,'log.txt'),GH_GLANCE_CI_EVENTS:join(root,'native'),GH_GLANCE_TEST_JEV_CALLS:join(root,'calls'),
       GH_GLANCE_TEST_JEV_CONFIG:join(root,'config.json'),GH_GLANCE_TEST_JEV_IMPORTS:join(root,'imports'),NODE_OPTIONS:preloads},stdin:`node '${driver}'`});
@@ -105,4 +105,66 @@ const state=JSON.parse(readFileSync(root+'/state.json','utf8'));const runs=JSON.
 runs[1].updatedAt=new Date(Date.now()+1000).toISOString();state.apiEntities={...(state.apiEntities??{}),['repos/acme/widget/actions/runs?exclude_pull_requests=true&per_page=60']:{body:JSON.stringify(runs)}};writeFileSync(root+'/state.json',JSON.stringify(state));
 send('R');await until(()=>screen().includes('Run changed;'));assert.ok(!screen().includes('Assertion mismatch'));assert.ok(!screen().includes('AssertionError: expected true'));
 send('J');await pause(200);assert.equal(jevCalls().length,1);assert.ok(!screen().includes('Assertion mismatch'));
+`}));
+
+for (const [cols, log] of [
+  ...[80, 50, 150, 500].map(width => [width, 'Error: ' + 'word '.repeat(70) + 'ENDPROBE']),
+  [50, '✅'.repeat(15) + 'ENDPROBE'],
+]) test(`CI preview includes the submitted tail at ${cols} columns (${log.length} characters)`, t => {
+  const {root} = scenario(t, {cols, log, program: String.raw`
+await openLog();
+send('J');
+await until(() => screen().includes('TypeSafe preview'));
+let seen = false;
+for (let page = 0; page < 30; page++) {
+  const at = screen().match(/View (\d+)-(\d+)\/(\d+)/);
+  assert.ok(at, screen());
+  seen ||= screen().replace(/[│\s]/g, '').includes('ENDPROBE');
+  if (at[2] === at[3]) break;
+  send('\u001b[6~');
+  await until(() => !screen().includes(at[0]));
+}
+assert.ok(seen, 'missing end of submitted state on every page');
+assert.equal(jevCalls().length, 0);
+for (let page = 0; page < 30 && !screen().includes('TypeSafe preview'); page++) {
+  const at = screen().match(/View (\d+)-(\d+)\/(\d+)/)[0];
+  send('\u001b[5~');
+  await until(() => !screen().includes(at));
+}
+assert.ok(screen().includes('TypeSafe preview'));
+send('\r');
+await until(() => jevCalls().length === 1);
+`});
+  const requests = readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(requests.map(call => call.request.state), [
+    { excerpt: { s1: { lineStart: 1, lineEnd: 1, text: log } }, failedSteps: [] },
+  ]);
+});
+
+test('shrinking a CI preview without room for content blocks Enter and permits Escape', t =>
+  scenario(t, {resize: {cols: 100, rows: 10, afterSeconds: 12}, program: String.raw`
+await openLog();
+send('J');
+await until(() => screen().includes('TypeSafe preview'));
+await until(() => screen().includes('Resize to review'));
+send('\r');
+await pause(300);
+assert.ok(screen().includes('Resize to review'));
+send('\u001b');
+await until(() => screen().includes('CI evidence') && !screen().includes('Resize to review'));
+assert.equal(jevCalls().length, 0);
+assert.ok(!ghCalls().some(call => call.startsWith('open ')));
+`}));
+
+test('growing the pane restores the same CI preview before a single send', t =>
+  scenario(t, {cols: 40, rows: 13, resize: {cols: 40, rows: 24, afterSeconds: 12}, program: String.raw`
+await openLog(); send('J');
+await until(() => screen().includes('Resize to review'));
+send('\r'); await pause(200);
+assert.ok(screen().includes('Resize to review'));
+await until(() => screen().includes('TypeSafe preview'));
+assert.equal(jevCalls().length, 0);
+send('\r');
+await until(() => jevCalls().length === 1);
+assert.equal(jevCalls()[0].request.state.excerpt.s2.text, 'AssertionError: expected true, actual false');
 `}));
