@@ -22,11 +22,11 @@ const ACTION_CODES = [
   "unwritable", "corrupt", "capacity", "accounting-overflow", "reservations-invalid",
   "external-factor-invalid", "pacing-invalid", "budget-resource", "legacy-unresolved",
   "legacy-corrupt", "restart-required", "throttle-paused", "credential-unavailable",
-  "identity-unavailable", "disconnected", "app-auth", "auth-problem", "unavailable",
+  "identity-unavailable", "disconnected", "target-not-allowed", "app-auth", "auth-problem", "unavailable",
   "backup-conflict", "version-mismatch", "unsafe-permissions", "disk-full",
 ];
 
-test("noticeLevel: every recovery code has exactly one level; 22 action and 34 wait", () => {
+test("noticeLevel: every recovery code has exactly one level; 23 action and 35 wait", () => {
   // The table itself must list every code: the unknown-code fallback would
   // otherwise hide a new RECOVERY_COPY key that nobody classified.
   assert.deepEqual(Object.keys(NOTICE_LEVELS).sort(), Object.keys(RECOVERY_COPY).sort());
@@ -36,8 +36,10 @@ test("noticeLevel: every recovery code has exactly one level; 22 action and 34 w
   }
   const action = levels.filter(([, level]) => level === "action").map(([code]) => code).sort();
   assert.deepEqual(action, [...ACTION_CODES].sort());
-  assert.equal(levels.filter(([, level]) => level === "wait").length, 34);
-  assert.equal(levels.length, 56);
+  assert.equal(NOTICE_LEVELS["identity-check-wait"], "wait");
+  assert.equal(levels.filter(([, level]) => level === "wait").length, 35);
+  assert.equal(NOTICE_LEVELS["target-not-allowed"], "action");
+  assert.equal(levels.length, 58);
 });
 
 test("noticeLevel: fetch verdicts, unknown codes and empty input", () => {
@@ -390,5 +392,15 @@ test("journal seed: corrupt and unavailable journals add one doctor info entry",
     const [entry] = log.list();
     assert.equal(entry.level, "info");
     assert.equal(entry.text, "Earlier recovery history unavailable; run gh-glance --doctor");
+  }
+});
+
+test("collector refusals in Events follow only the rejected subscriptions", () => {
+  const denied = { paused: "target-not-allowed" };
+  const conditions = notificationConditions({ tabs: { actions: denied, issues: denied, prs: {} } });
+  assert.deepEqual([...conditions.values()].map(({ tabs }) => tabs), [["actions"], ["issues"]]);
+  for (const event of conditions.values()) {
+    assert.equal(event.level, "action");
+    assert.match(event.action, /allowed repository/);
   }
 });

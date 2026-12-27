@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import {
+  acquisitionStorePath,
   createCollectorAcquisitionRuntime,
   createSshCollectorClient,
   encodeCollectorFrame,
@@ -460,27 +462,31 @@ test("PC-06 (#170): an older generation or another epoch's frame does not acknow
   assert.deepEqual(fixture.delivered, [5]);
 });
 
-test("PC-07 (#173): follower wakes do not re-send an unchanged generation", async (t) => {
+function collectorTimers(t) {
   const config = normalizeCollectorConfig({ version: 1,
     providers: { personal: { type: "gh", host: "github.com" } },
     targets: [{ host: "github.com", repo: "acme/widget", provider: "personal" }] });
   const timers = new Set();
   let produced = 0;
-  const runtime = createCollectorAcquisitionRuntime({ config, pathOptions: privatePathOptions(t),
+  const pathOptions = privatePathOptions(t);
+  let at = 1_800_000_000_000;
+  let checks = 0;
+  const provider = { host: "github.com", kind: "user", id: 7, login: "octo",
+    quotaKey: "q".repeat(64), accessKey: "a".repeat(64), credentialKey: "c".repeat(64),
+    generation: 1, observedAt: 1 };
+  const runtime = createCollectorAcquisitionRuntime({ config, pathOptions, now: () => at,
     setTimeout(callback, delay) { const timer = { callback, delay, unref() {} }; timers.add(timer); return timer; },
     clearTimeout(timer) { timers.delete(timer); },
-    resolveProvider: async () => ({ host: "github.com", kind: "user", id: 7, login: "octo",
-      quotaKey: "q".repeat(64), accessKey: "a".repeat(64), credentialKey: "c".repeat(64),
-      generation: 1, observedAt: 1 }),
+    resolveProvider: async () => provider,
+    refreshProvider: async () => { checks += 1; return provider; },
     resolveTargetIdentity: async () => ({ id: "R_widget", nameWithOwner: "acme/widget" }),
     async produce({ markStarted }) {
       produced += 1;
       await markStarted();
-      const at = Date.now();
-      // Fresh for an hour, so every wake below is a follower read.
-      return { rows: [{ number: produced }], entities: [], raw: JSON.stringify(produced),
+      const rows = Array.from({ length: 50 }, (_, i) => ({ number: i + 1, title: `Issue ${i} v${produced}` }));
+      return { rows, entities: [], raw: JSON.stringify(produced),
         pageInfo: { loadedPages: 1, hasNextPage: false }, lastSuccessAt: at, lastChangedAt: at,
-        nextDueAt: at + 3_600_000, hold: null, capabilities: {}, requestMetrics: {},
+        nextDueAt: at + 30_000, hold: null, capabilities: {}, requestMetrics: {},
         uncertainReceipts: [], repositoryIdentity: { id: "R_widget", nameWithOwner: "acme/widget" },
         meta: { at, truncated: false }, securityNotes: [], securityBlind: false };
     },
@@ -488,21 +494,31 @@ test("PC-07 (#173): follower wakes do not re-send an unchanged generation", asyn
   t.after(() => runtime.close());
   const subscribe = () => {
     const deliveries = [];
+    const holds = [];
     let notify = () => {};
     const handle = runtime.subscribe({ target: config.targets[0], resource: "issues", demand: DEMAND,
-      onSnapshot(snapshot) { deliveries.push(snapshot.generation); notify(); }, onHold() {} });
+      onSnapshot(snapshot) { deliveries.push(snapshot.generation); notify(); }, onHold(reason) { holds.push(reason); } });
     const next = (count) => within(new Promise((resolve) => {
       notify = () => { if (deliveries.length >= count) resolve(); };
       notify();
     }), 5_000, "collector delivery");
-    return { handle, deliveries, next };
+    return { handle, deliveries, holds, next };
   };
-  const wake = async (subscribers) => {
+  const wake = async (subscribers, delay = 5_000, staggered = false) => {
+    at += delay;
     const due = [...timers];
     timers.clear();
-    for (const timer of due) timer.callback();
+    for (const timer of due) {
+      const pending = timer.callback();
+      if (staggered) await pending;
+    }
     for (const { handle } of subscribers) await handle.whenCurrentPollSettled();
   };
+  return { subscribe, wake, timers, path: acquisitionStorePath(pathOptions), produced: () => produced, checks: () => checks };
+}
+
+test("PC-07 (#173): follower wakes do not re-send an unchanged generation", async (t) => {
+  const { subscribe, wake, produced } = collectorTimers(t);
   const producer = subscribe();
   await producer.next(1);
   await producer.handle.whenCurrentPollSettled();
@@ -511,7 +527,7 @@ test("PC-07 (#173): follower wakes do not re-send an unchanged generation", asyn
   await follower.next(1);
   await follower.handle.whenCurrentPollSettled();
   for (let index = 0; index < 3; index += 1) await wake([producer, follower]);
-  assert.equal(produced, 1);
+  assert.equal(produced(), 1);
   assert.deepEqual(follower.deliveries, [1],
     "an unchanged generation must not be re-sent on each follower wake");
   assert.deepEqual(producer.deliveries, [1]);
@@ -528,4 +544,128 @@ test("PC-07 (#173): follower wakes do not re-send an unchanged generation", asyn
   await reconnected.handle.whenCurrentPollSettled();
   await wake([producer, follower, reconnected]);
   assert.deepEqual(reconnected.deliveries, [2]);
+});
+
+for (const damage of ["missing", "truncated"]) {
+  test(`collector resumes on the next poll after a ${damage} snapshot is restored`, async (t) => {
+    const { subscribe, wake, timers, path, produced } = collectorTimers(t);
+    const reader = subscribe();
+    await reader.handle.whenCurrentPollSettled();
+    const record = () => Object.values(JSON.parse(readFileSync(path)).queries)[0];
+    const artifact = join(`${path}.snapshots`, record().snapshot.artifact);
+    const saved = readFileSync(artifact);
+    for (let i = 0; i < 5; i += 1) await wake([reader]);
+    if (damage === "missing") unlinkSync(artifact);
+    else writeFileSync(artifact, "{");
+    assert.equal(reader.handle.inspect().status, "unavailable");
+    await wake([reader]);
+    assert.deepEqual(reader.holds, ["disconnected"]);
+    assert.equal(produced(), 1);
+    assert.deepEqual(reader.deliveries, [1]);
+    assert.equal(record().claim, null, "failed read must release the unstarted producer claim");
+    assert.deepEqual([...timers].map((timer) => timer.delay), [1_000]);
+    writeFileSync(artifact, saved);
+    await wake([reader], 1_000);
+    assert.equal(produced(), 2);
+    assert.deepEqual(reader.deliveries, [1, 2]);
+    assert.deepEqual(reader.holds, ["disconnected"]);
+    reader.handle.close();
+    assert.equal(record().claim, null);
+  });
+}
+
+function countPollReads(t, path) {
+  const counts = { metadata: 0, payload: 0, bytes: 0 };
+  const read = fs.readFileSync;
+  const intercept = t.mock.method(fs, "readFileSync", (file, ...args) => {
+    const data = read(file, ...args);
+    if (file === path) counts.metadata += 1;
+    if (String(file).startsWith(`${path}.snapshots/`)) {
+      counts.payload += 1;
+      counts.bytes += Buffer.byteLength(data);
+    }
+    return data;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    intercept.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return counts;
+}
+
+for (const [size, staggered] of [[1, false], [10, false], [10, true]]) {
+  test(`unchanged timer polls read only metadata for ${size} readers, staggered=${staggered}`, async (t) => {
+    const { subscribe, wake, timers, path, produced, checks } = collectorTimers(t);
+    const reads = countPollReads(t, path);
+    const readers = [];
+    for (let i = 0; i < size; i += 1) {
+      const before = reads.bytes;
+      const reader = subscribe();
+      readers.push(reader);
+      await reader.handle.whenCurrentPollSettled();
+      assert.deepEqual(reader.deliveries, [1]);
+      if (i > 0) assert.ok(reads.bytes > before, "a late reader must validate the payload");
+    }
+    const initial = { ...reads, checks: checks() };
+    for (let i = 0; i < 5; i += 1) {
+      assert.deepEqual([...timers].map((timer) => timer.delay), Array(size).fill(5_000));
+      await wake(readers, 5_000, staggered);
+    }
+    assert.equal(checks() - initial.checks, size * 5);
+    assert.equal(reads.metadata - initial.metadata, size * 5);
+    assert.equal(reads.payload - initial.payload, 0, "delivered snapshots should not be read again");
+    assert.equal(reads.bytes, initial.bytes);
+    assert.equal(produced(), 1);
+    for (const reader of readers) {
+      assert.deepEqual(reader.deliveries, [1]);
+      assert.equal(reader.handle.inspect().lastSuccessAt, 1_800_000_000_000);
+    }
+    assert.deepEqual([...timers].map((timer) => timer.delay), Array(size).fill(5_000));
+    await wake(readers, 5_000, staggered);
+    await wake(readers, 5_000, staggered);
+    assert.equal(produced(), 2);
+    for (const reader of readers) {
+      assert.deepEqual(reader.deliveries, [1, 2]);
+      assert.equal(reader.handle.inspect().lastSuccessAt, 1_800_000_030_000);
+    }
+  });
+}
+
+test("page growth and demand transitions still read the delivered snapshot", async (t) => {
+  const { subscribe, wake, timers, path, produced } = collectorTimers(t);
+  const reader = subscribe();
+  await reader.handle.whenCurrentPollSettled();
+  const reads = countPollReads(t, path);
+  reader.handle.updateDemand({ ...DEMAND, pages: 2 });
+  await wake([reader]);
+  assert.ok(reads.payload > 0);
+  reader.handle.updateDemand({ ...DEMAND, active: false, background: false });
+  assert.equal(timers.size, 0);
+  const before = reads.payload;
+  reader.handle.updateDemand(DEMAND);
+  await reader.handle.whenCurrentPollSettled();
+  assert.ok(reads.payload > before, "resuming demand must check the file");
+  assert.deepEqual(reader.deliveries, [1]);
+  assert.equal(produced(), 1);
+});
+
+test("a late reader validates a fresh generation before its first delivery", async (t) => {
+  const { subscribe, wake, path, produced } = collectorTimers(t);
+  const first = subscribe();
+  await first.handle.whenCurrentPollSettled();
+  first.handle.close();
+  const record = Object.values(JSON.parse(readFileSync(path)).queries)[0];
+  const artifact = join(`${path}.snapshots`, record.snapshot.artifact);
+  const bytes = readFileSync(artifact);
+  writeFileSync(artifact, Buffer.alloc(bytes.length));
+  const late = subscribe();
+  await late.handle.whenCurrentPollSettled();
+  assert.deepEqual(late.deliveries, []);
+  assert.deepEqual(late.holds, ["disconnected"]);
+  assert.equal(produced(), 1);
+  writeFileSync(artifact, bytes);
+  await wake([late], 1_000);
+  assert.deepEqual(late.deliveries, [1]);
+  assert.equal(produced(), 1);
 });

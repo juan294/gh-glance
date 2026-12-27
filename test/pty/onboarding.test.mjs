@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { capture, waitForAwk, waitForScreen } from "./capture.mjs";
+import { createIdentityCoordinator } from "../../index.mjs";
 
 const RUNS = "repos/acme/widget/actions/runs?exclude_pull_requests=true&per_page=60";
 function fixture(t, overrides = {}) {
@@ -303,4 +304,62 @@ test("P1-F09: a future source clock renders Cached without a fabricated footer a
   assert.ok(footer, "expected a real Cached footer after successful on-demand observation");
   assert.doesNotMatch(footer, /Cached\s+\d|0s|just now/);
   assert.equal(result.exitCode, 0);
+});
+
+test("cold unavailable login shows one automatic wait across tabs and Events", (t) => {
+  const box = fixture(t);
+  const result = capture({ cols: 100, rows: 18, signal: "none", settle: 30, configHome: box.root,
+    args: "--repo acme/widget --background off", env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1",
+      GH_GLANCE_FIXTURE_FAIL: "private proof error", GH_GLANCE_FIXTURE_FAIL_ON: "api" },
+    stdin: waitForShown(/Login check unavailable/) + "printf 2; " +
+      waitForShown(/\[2:Issues[\s\S]*Login check unavailable/) + "printf r; sleep 1.5; printf 5; " +
+      waitForShown(/GitHub status/) + "sleep .3; printf q" });
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.everShown(/Retry automatically.*next[\s\S]*Login check unavailable/), true);
+  assert.match(result.finalFrame.lines.join("\n"), /Login check unavailable.*next/);
+  assert.doesNotMatch(result.raw, /gh auth status|private proof error|budget check failed/);
+  assert.equal(result.fixtureCalls.filter((line) => /api -i user/.test(line)).length, 1);
+});
+
+for (const [cols, key] of [[45, "r"], [110, "R"]]) {
+  test(`cold pause at ${cols} columns survives restart until ${key} on a data tab`, async (t) => {
+    const box = fixture(t);
+    const now = Date.now();
+    let at = now - 4_800_000;
+    const seed = createIdentityCoordinator({ pathOptions: { env: { XDG_CONFIG_HOME: box.root } },
+      host: "github.com", env: { GH_TOKEN: "fixture-keyring-token" }, now: () => at,
+      requestIdentity: async () => ({ status: 429, retryAfter: "60" }) });
+    for (let i = 0; i < 5; i++) {
+      await seed.refresh();
+      at += 960_000;
+    }
+    seed.close();
+    const result = capture({ cols, rows: 20, signal: "none", settle: 45, configHome: box.root,
+      args: "--repo acme/widget --background off", env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1" },
+      stdin: waitForShown(/Press r on a data tab/) + "printf a; " + waitForShown(/Personal attention/) +
+        "printf R; sleep 1.3; printf '\\033'; sleep .4; printf 5; " + waitForShown(/GitHub status/) +
+        "printf r; sleep 1.3; printf 2; " + waitForShown(/\[2[\s\S]*Press r on a data tab/) +
+        `printf 1; sleep .4; printf ${key}; ` + waitForShown(/ci: pin actions/) + "printf q" });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.everShown(/Paused\. Press r on a data tab/), true);
+    assert.equal(result.everShown(/Personal attention/), true);
+    assert.equal(result.everShown(/GitHub status[\s\S]*Press r on a data tab/), true);
+    assert.equal(result.everShown(/\[2[\s\S]*Press r on a data tab/), true);
+    assert.match(result.finalFrame.lines.join("\n"), /ci: pin actions/);
+    assert.doesNotMatch(result.finalFrame.lines.join("\n"), /Paused|Press r on a data tab|gh auth status/);
+    assert.equal(result.fixtureCalls.filter((line) => /api -i user/.test(line)).length, 1);
+  });
+}
+
+test("Focus remains visible over a compact login wait and returns to it", (t) => {
+  const box = fixture(t);
+  const result = capture({ cols: 45, rows: 10, signal: "none", settle: 25, configHome: box.root,
+    args: "--repo acme/widget --tab issues --background off", env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1",
+      GH_GLANCE_FIXTURE_FAIL: "offline", GH_GLANCE_FIXTURE_FAIL_ON: "api" },
+    stdin: waitForShown(/Login check unavailable/) + "printf /; " + waitForScreen(/Focus >/, 30) +
+      "printf 'updated:>=2026-02-30'; sleep .4; printf '\\r'; " + waitForScreen(/valid UTC[\s\S]*calendar date/, 30) +
+      "printf '\\033'; sleep .5; printf q" });
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.everShown(/Focus > updated:>=2026-02-30[\s\S]*valid UTC[\s\S]*calendar date/), true);
+  assert.match(result.finalFrame.lines.join("\n"), /Login check unavailable/);
 });

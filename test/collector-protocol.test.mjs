@@ -520,3 +520,41 @@ test("declared assembly size accepts the byte limit and rejects the next byte", 
     assembler.reset();
   }
 });
+
+test("a refusal ends on socket loss even before readiness and retired frames have no effect", () => {
+  const timers = [];
+  const sockets = [];
+  const heard = [];
+  const client = createLocalCollectorClient({
+    pathOptions: { env: { XDG_CONFIG_HOME: "/tmp/unused" }, platform: "linux" },
+    createConnection_() {
+      const socket = Object.assign(new EventEmitter(), { writable: true, write() {}, destroy() { this.emit("close"); } });
+      sockets.push(socket);
+      return socket;
+    },
+    setTimeout(callback, delay) { if (delay === 1000) timers.push(callback); return 1; },
+    clearTimeout() {},
+    onReady: (ready) => heard.push(ready),
+    onTeardown: () => heard.push("lost"),
+  });
+  const welcome = { type: "welcome", protocolVersion: 1, serverEpoch: "11111111-1111-4111-8111-111111111111",
+    capabilities: { chunks: true, maxSubscriptions: 64 } };
+  const error = { type: "error", id: "one", serverEpoch: welcome.serverEpoch, generation: 0, code: "target-not-allowed" };
+  const send = (index, frame) => sockets[index].emit("data", Buffer.from(encodeCollectorFrame(frame)));
+  client.subscribe({ id: "one", host: "github.com", repo: "acme/other", resource: "actions",
+    demand: { active: true, background: true, floorMs: 5000, pages: 1 },
+    onSnapshot() {}, onError: (code) => heard.push(code) });
+  send(0, welcome);
+  send(0, error);
+  sockets[0].destroy();
+  assert.deepEqual(heard, ["target-not-allowed", "lost"]);
+  timers.shift()();
+  send(1, welcome);
+  send(0, error);
+  sockets[0].emit("close");
+  send(1, { ...error, code: "unknown-subscription" });
+  assert.deepEqual(heard, ["target-not-allowed", "lost", "unknown-subscription"]);
+  client.close();
+  assert.deepEqual(collectorDisplayDecision({ connected: true, hasSnapshot: true, refused: true }),
+    { mode: "paused", reason: "target-not-allowed" });
+});

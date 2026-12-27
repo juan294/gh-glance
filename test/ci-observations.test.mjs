@@ -173,3 +173,28 @@ test('CI first render projection fences source/access/run/job/log/range changes 
   const expired=app.projectCiView(view,{...context,nowMs:601000});
   assert.equal(expired.semantic.result,undefined);assert.match(expired.semantic.message,/expired/);
 });
+
+test('CI consent retains every logical JSON line and refuses a pane without room for review', () => {
+  for (const text of ['Error: ' + 'word '.repeat(20) + 'ENDPROBE', 'x'.repeat(512),
+    'Error: ' + '  界e\u0301 "\\ '.repeat(40) + 'ENDPROBE']) {
+    const view = {semantic: {identity, consent: true, manifest: manifest('\x1b[31m' + text)}};
+    const expected = {excerpt: {s1: {lineStart: 1, lineEnd: 1, text}}, failedSteps: []};
+    for (const cols of [50, 80, 150, 500]) {
+      const tiny = app.ciSemanticPanel(view, {cols, rows: 8});
+      assert.equal(tiny.capacity, 0);
+      assert.match(tiny.lines.join(' '), /Resize/);
+      const {lines} = app.ciSemanticPanel(view, {cols, rows: 400});
+      let position = lines.indexOf('{');
+      for (const line of JSON.stringify(expected, null, 2).split('\n')) {
+        let visible = '';
+        while (visible.length < line.length && position >= 0 && position < lines.length) {
+          const fragment = lines[position++];
+          assert.doesNotMatch(fragment, /^\p{Mark}/u);
+          assert.ok([...fragment.replaceAll('界', 'xx').replaceAll('\u0301','')].length <= cols - 5);
+          visible += fragment;
+        }
+        assert.equal(visible, line);
+      }
+    }
+  }
+});

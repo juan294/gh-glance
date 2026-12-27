@@ -5,6 +5,8 @@
 # than wait for it. GH_GLANCE_FIXTURE_STALL_VIEW is what makes that testable.
 : "${GH_GLANCE_FIXTURE_LOG:=/dev/null}"
 echo "open $*" >> "$GH_GLANCE_FIXTURE_LOG"
+if [ -n "${GH_GLANCE_FIXTURE_OPEN_DELAY:-}" ]; then sleep "$GH_GLANCE_FIXTURE_OPEN_DELAY"; fi
+if [ -n "${GH_GLANCE_FIXTURE_OPEN_PID:-}" ]; then echo $$ > "$GH_GLANCE_FIXTURE_OPEN_PID"; fi
 if [ -f "${GH_GLANCE_FIXTURE_OPEN_FAILURE_FILE:-}" ]; then
   echo "fixture browser unavailable" >&2
   exit 1

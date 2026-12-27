@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createServer } from "node:net";
 import { test } from "node:test";
 
-import { createCollectorService, normalizeCollectorConfig } from "../../index.mjs";
-import { captureAsync, waitForAwk } from "./capture.mjs";
+import {
+  collectorSocketPath, createCollectorFrameDecoder, createCollectorService, encodeCollectorFrame, normalizeCollectorConfig,
+} from "../../index.mjs";
+import { captureAsync, waitForAwk, waitForScreen } from "./capture.mjs";
 
 const ENTRY = new URL("../../index.mjs", import.meta.url).pathname;
 const FIXTURES = new URL("./fixtures/", import.meta.url).pathname;
@@ -152,7 +155,7 @@ test("COL-01/06: foreground collector performs governor-backed acquisition while
   const result = await captureAsync({
     cols: 80, rows: 20, signal: "none", settle: 20, configHome: root,
     args: "--connect local --repo acme/widget --tab actions --background all",
-    env: { PATH: fixturePath, GH_GLANCE_FIXTURE_LOG: clientCalls },
+    env: { PATH: fixturePath, GH_GLANCE_FIXTURE_LOG: clientCalls, GH_GLANCE_CAPTURE_LIVE_FLUSH: "1" },
     stdin: waitForAwk('"$GH_GLANCE_CAPTURE_OUT"', 'index($0, "Shared") && index($0, "ago") { ok=1 }', 200) +
       "sleep .2; printf q",
   });
@@ -163,6 +166,14 @@ test("COL-01/06: foreground collector performs governor-backed acquisition while
   assert.match(serverLog, /(?:actions\/runs|issues\.page|pulls\.page)/);
   assert.doesNotMatch(serverLog, /lists\.keys/);
   assert.equal(clientLog, "");
+  const opened = await captureAsync({
+    cols: 100, rows: 24, signal: "none", settle: 20, configHome: root,
+    args: "--connect local --repo acme/widget --tab actions --background off",
+    env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1" },
+    stdin: waitForScreen([/Shared/, /pin actions/]) + "printf j; sleep .2; printf d; " +
+      waitForScreen(/standalone only/) + "printf '\\r'; sleep .5; printf q",
+  });
+  assert.deepEqual(opened.fixtureCalls, ["open https://github.com/acme/widget/actions/runs/101"]);
   service.kill("SIGTERM");
   await waitForExit(service);
 });
@@ -302,3 +313,99 @@ for (const [background, label, failure] of [["all", "Stale", "disconnect"], ["on
     assert.equal(result.exitCode, 0);
   });
 }
+
+test("collector refusal survives refresh and Events, then clears on reconnect to an allowed repository", async (t) => {
+  const root = mkdtempSync("/tmp/ggc-refusal-");
+  const subscribed = [];
+  const start = (repo) => createCollectorService({
+    config: normalizeCollectorConfig({ ...CONFIG, targets: [{ ...CONFIG.targets[0], repo }] }),
+    pathOptions: { env: { XDG_CONFIG_HOME: root }, platform: process.platform },
+    runtime: { subscribe({ resource, onSnapshot }) {
+      subscribed.push(resource);
+      const at = Date.now();
+      if (resource === "actions") queueMicrotask(() => onSnapshot({ generation: 1, rows: [],
+        pageInfo: { loadedPages: 1, hasNextPage: false }, lastSuccessAt: at, lastChangedAt: at, nextDueAt: at + 60_000,
+        hold: null, meta: { at, truncated: false }, securityNotes: [], securityBlind: false, capabilities: {} }));
+      return { updateDemand() {}, refresh() {}, inspect() {}, close() {} };
+    } },
+  });
+  let service;
+  t.after(async () => { await service?.close(); rmSync(root, { recursive: true, force: true }); });
+  service = await start("acme/widget");
+  const common = { rows: 22, signal: "none", configHome: root, env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1" } };
+  const allowed = await captureAsync({ ...common, cols: 80, settle: 15,
+    args: "--connect local --repo acme/widget",
+    stdin: waitForScreen(/Shared/) + "printf q" });
+  assert.equal(allowed.everShown(/Shared/), true);
+  assert.deepEqual(allowed.fixtureCalls, []);
+  assert.equal(subscribed.length, 4);
+  const marker = join(root, "refusal-seen");
+  const run = captureAsync({ ...common, cols: 105, settle: 45,
+    args: "--connect local --repo acme/other",
+    stdin: waitForScreen(/Choose an allowed repository/, 45) +
+      "printf r; sleep 1.4; printf 5; " + waitForScreen(/Actions: Collector does not serve/, 45) +
+      "printf 1; sleep .4; touch \"$HOME/refusal-seen\"; " +
+      waitForScreen(/Shared/, 130) + "printf q" });
+  for (let i = 0; i < 500 && !existsSync(marker); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  const before = subscribed.length;
+  await service.close();
+  await new Promise((resolve) => setTimeout(resolve, 1300));
+  service = await start("acme/other");
+  const result = await run;
+  assert.equal(before, 4);
+  assert.equal(subscribed.length, 8);
+  assert.equal(result.everShown(/Choose an allowed repository[\s\S]*Collector does not serve this repository/), true);
+  assert.equal(result.everShown(/GitHub status[\s\S]*Actions: Collector does not serve/), true);
+  assert.equal(result.everShown(/Collector connection unavailable/), true);
+  assert.equal(result.everShown(/unknown-subscription|target-not-allowed/), false);
+  assert.match(result.finalFrame.lines.join("\n"), /Shared/);
+  assert.doesNotMatch(result.finalFrame.lines.join("\n"), /allowed repository|Restore connection/);
+  assert.deepEqual(result.fixtureCalls, []);
+  assert.equal(result.exitCode, 0);
+});
+
+test("sibling readiness leaves rejected tabs alone until their own snapshot", async (t) => {
+  const root = mkdtempSync("/tmp/ggc-mixed-");
+  const path = collectorSocketPath({ env: { XDG_CONFIG_HOME: root } });
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const serverEpoch = "11111111-1111-4111-8111-111111111111";
+  // A scripted peer can reject just two subscriptions on the same connection.
+  const server = createServer((socket) => {
+    const send = (frame) => socket.write(encodeCollectorFrame({ ...frame, serverEpoch }));
+    let actionId;
+    const decoder = createCollectorFrameDecoder({ onFrame({ type, id, resource, force }) {
+      if (type === "hello") send({ type: "welcome", protocolVersion: 1, capabilities: { chunks: true, maxSubscriptions: 64 } });
+      if (type === "subscribe" && resource === "actions") actionId = id;
+      if (type === "subscribe" && ["actions", "issues"].includes(resource)) {
+        send({ type: "error", id, generation: 0, code: "target-not-allowed" });
+      }
+      if (type === "subscribe" && resource === "prs" || type === "refresh" && id === actionId && force) {
+        const at = Date.now();
+        send({ type: "snapshot", id, generation: 1, serverNow: at, snapshot: {
+          resource: resource ?? "actions", generation: 1, rows: [], pageInfo: null, lastSuccessAt: at,
+          lastChangedAt: at, nextDueAt: at + 60_000, hold: null, meta: { at, truncated: false },
+          securityNotes: [], securityBlind: false, capabilities: {} } });
+      }
+    } });
+    socket.on("data", (chunk) => decoder.push(chunk));
+  });
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  });
+  server.listen(path);
+  await once(server, "listening");
+  const result = await captureAsync({ cols: 140, rows: 22, signal: "none", configHome: root, settle: 35,
+    args: "--connect local --repo acme/widget", env: { GH_GLANCE_CAPTURE_LIVE_FLUSH: "1" },
+    stdin: waitForScreen(/Choose an allowed repository/) + "sleep 1.3; printf 3; " +
+      waitForScreen(/\[3:Pull requests[\s\S]*Shared/) + "printf 1; sleep .4; printf R; " +
+      waitForScreen(/\[1:Actions[\s\S]*Shared/) + "sleep .3; printf 5; " +
+      waitForScreen(/Actions: Cleared: Collector/) + "printf q" });
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.everShown(/\[3:Pull requests[\s\S]*Shared/), true);
+  const events = result.finalFrame.lines.join("\n");
+  assert.match(events, /Actions: Cleared: Collector/);
+  assert.match(events, /Issues: Collector does not serve/);
+  assert.doesNotMatch(events, /Issues: Cleared: Collector/);
+  assert.deepEqual(result.fixtureCalls, []);
+});

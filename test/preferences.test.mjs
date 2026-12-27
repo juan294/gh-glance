@@ -195,3 +195,18 @@ test("a failed atomic rename removes only its exact temporary file", () => {
     );
   });
 });
+
+test("an invalid width lock preserves the old widths until the next successful save", () => {
+  withTemporaryRoot((root) => {
+    const path = join(root, "preferences.json");
+    const first = { actions: { branch: 18 } };
+    const next = { actions: { branch: 20 } };
+    assert.equal(saveWidthPreferences(path, first).ok, true);
+    mkdirSync(path + ".lock");
+    assert.equal(saveWidthPreferences(path, next).ok, false);
+    assert.deepEqual(loadWidthPreferences(path).preferences, first);
+    rmSync(path + ".lock", { recursive: true });
+    assert.equal(saveWidthPreferences(path, next).ok, true);
+    assert.deepEqual(loadWidthPreferences(path).preferences, next);
+  });
+});

@@ -2288,7 +2288,7 @@ async function loadCiEvidence({scope,leaseId,host,repository,selected,signal,now
   }finally{clearTimeout(timer);}
 }
 function ciEvidenceLines(view) {
-  const lines=[];
+  const lines = view.openNotice ? [view.openNotice] : [];
   if(view.run)lines.push(`Run ${view.run.id}; attempt ${view.run.attempt}; SHA ${view.run.headSha}`);
   if(view.jobs)lines.push(`${view.jobs.length}/${view.total} jobs loaded${view.complete?'; complete':'; partial coverage; open GitHub for remaining jobs'}.`);
   if(view.message)lines.push(view.message);
@@ -4054,23 +4054,30 @@ function inspectLegacyMigration(root, state, now) {
   return { ok: true };
 }
 
+// The first failed response and a later claim must report the same deadline.
+function bootstrapWindow(state, { host, credentialKey, resource }, now) {
+  const transport = state.hosts[host];
+  const attempts = Object.values(state.attempts);
+  const recent = attempts.filter((attempt) => attempt.startedAt > now - IDENTITY_ATTEMPT_WINDOW_MS);
+  const own = recent.filter((attempt) => attempt.credentialKey === credentialKey && attempt.resource === resource && attempt.exceptional);
+  const unknown = recent.filter((attempt) => attempt.host === host && attempt.exceptional);
+  const retryAt = Math.max(transport.cooldownUntil, transport.lastStartedAt + HTTP_START_GAP_MS,
+    ...attempts.filter((attempt) => attempt.credentialKey === credentialKey && attempt.resource === resource).map((attempt) => attempt.retryAt),
+    own.length >= IDENTITY_ATTEMPT_LIMIT ? Math.min(...own.map((attempt) => attempt.startedAt)) + IDENTITY_ATTEMPT_WINDOW_MS : 0,
+    unknown.length >= IDENTITY_HOST_ATTEMPT_LIMIT ? Math.min(...unknown.map((attempt) => attempt.startedAt)) + IDENTITY_ATTEMPT_WINDOW_MS : 0);
+  return { attempts, own, retryAt };
+}
+
 function claimIdentityBootstrap(root, { credentialKey, host, resource = "core", now: clock = Date.now, kill = process.kill.bind(process) } = {}) {
   return withIdentityRegistry(root, (state, now) => {
     const migration = inspectLegacyMigration(root, state, now);
     if (!migration.ok) return migration;
     const transport = state.hosts[host] ??= emptyIdentityTransport();
     transport.permits = transport.permits.filter((permit) => !staleHttpPermit(permit, now, kill));
-    if (transport.throttle.paused) return { ok: false, reason: "throttle-paused", retryAt: transport.cooldownUntil };
-    if (transport.permits.some((permit) => permit.kind !== "legacy") || transport.waiters.length) return { ok: false, reason: "identity-busy", retryAt: now + 1000 };
-    const attempts = Object.values(state.attempts);
-    const recent = attempts.filter((attempt) => attempt.startedAt > now - IDENTITY_ATTEMPT_WINDOW_MS);
-    const own = recent.filter((attempt) => attempt.credentialKey === credentialKey && attempt.resource === resource && attempt.exceptional);
-    const unknown = recent.filter((attempt) => attempt.host === host && attempt.exceptional);
-    const retryAt = Math.max(transport.cooldownUntil, transport.lastStartedAt + HTTP_START_GAP_MS,
-      ...attempts.filter((attempt) => attempt.credentialKey === credentialKey && attempt.resource === resource).map((attempt) => attempt.retryAt),
-      own.length >= IDENTITY_ATTEMPT_LIMIT ? Math.min(...own.map((attempt) => attempt.startedAt)) + IDENTITY_ATTEMPT_WINDOW_MS : 0,
-      unknown.length >= IDENTITY_HOST_ATTEMPT_LIMIT ? Math.min(...unknown.map((attempt) => attempt.startedAt)) + IDENTITY_ATTEMPT_WINDOW_MS : 0);
+    const { attempts, own, retryAt } = bootstrapWindow(state, { host, credentialKey, resource }, now);
+    if (transport.throttle.paused) return { ok: false, reason: "throttle-paused", retryAt: retryAt > now ? retryAt : null };
     if (retryAt > now) return { ok: false, reason: "identity-backoff", retryAt };
+    if (transport.permits.some((permit) => permit.kind !== "legacy") || transport.waiters.length) return { ok: false, reason: "identity-busy", retryAt: now + 1000 };
     if (attempts.length >= IDENTITY_MAX_ATTEMPTS) return { ok: false, reason: "identity-capacity" };
     const id = governorId();
     const nonce = governorId();
@@ -4149,7 +4156,11 @@ function finishIdentityBootstrap(root, { credentialKey, id, nonce, response = nu
     }
     if (!isCurrent()) return { ok: false, reason: "stale" };
     if ((response?.status ?? 200) !== 200 || !isRecord(parsed) || !Number.isSafeInteger(parsed.id) || parsed.id <= 0 || typeof parsed.login !== "string" ||
-        parsed.login.length === 0 || !evidence || evidence.resource !== "core" || !normalizeBudgetResource(evidence, now)) return { ok: false, reason: "identity-unavailable" };
+        parsed.login.length === 0 || !evidence || evidence.resource !== "core" || !normalizeBudgetResource(evidence, now)) {
+      const reason = transport.throttle.paused ? "throttle-paused"
+        : response?.status === 401 ? "credential-unavailable" : "identity-check-wait";
+      return { ok: false, reason, retryAt: bootstrapWindow(state, attempt, now).retryAt };
+    }
     const generation = state.identities[credentialKey]?.generation ?? 1;
     const identity = { host: attempt.host, kind: "user", id: parsed.id, login: safe(parsed.login),
       quotaKey: privateIdentityDigest("quota-v2", attempt.host, "user", parsed.id),
@@ -4204,6 +4215,8 @@ function createIdentityCoordinator({ host, pathOptions = {}, env = process.env, 
   let pending = null;
   let failure = null;
   let resolvedCredential = null;
+  let pausedBootstrap = null;
+  let deniedCredential = null;
   let closed = false;
   const bootstrapAbort = new AbortController();
   const completions = new Map();
@@ -4244,9 +4257,15 @@ function createIdentityCoordinator({ host, pathOptions = {}, env = process.env, 
         ? resolvedCredential : await resolveEffectiveCredential({ host: selectedHost, env, runLocalToken });
       if (resolved.ok) resolvedCredential = resolved;
       if (closed) return { ok: false, reason: "closed" };
-      if (!resolved.ok) { current = null; failure = resolved; return resolved; }
+      if (!resolved.ok) {
+        current = pausedBootstrap = deniedCredential = null;
+        failure = resolved;
+        return resolved;
+      }
       revision = resolved.value.configurationRevision;
       const { credentialKey } = resolved.value;
+      if (credentialKey !== deniedCredential) deniedCredential = null;
+      if (pausedBootstrap && !pausedBootstrap.isCurrent()) pausedBootstrap = null;
       const stored = withIdentityRegistry(root, (state, at) => {
         const migration = inspectLegacyMigration(root, state, at);
         if (!migration.ok) return migration;
@@ -4257,17 +4276,31 @@ function createIdentityCoordinator({ host, pathOptions = {}, env = process.env, 
       // `current` for one makes ensureScope retire the lease and blank every
       // tab -- discarding the ETags that make the next round cheap.
       if (!stored.ok) { if (!retryableCoordination(stored.reason)) current = null; failure = stored; return stored; }
-      if (stored.value) { current = stored.value; failure = null; return { ok: true, value: current }; }
+      if (stored.value) {
+        current = stored.value;
+        failure = pausedBootstrap = deniedCredential = null;
+        return { ok: true, value: current };
+      }
       if (!allowBootstrap) {
         failure = { ok: false, reason: "identity-unavailable" };
         return failure;
       }
-      const claim = claimIdentityBootstrap(root, { credentialKey, host: selectedHost, now, kill });
-      if (!claim.ok) { if (!retryableCoordination(claim.reason)) current = null; failure = claim; return claim; }
       const proofRevision = resolved.value.configurationRevision;
       // Check after claim lock waits as well as inside deferred completion:
       // either wait can outlive the host/configuration that selected this token.
       const isCurrent = () => !closed && resolveHost() === selectedHost && credentialConfigurationRevision(selectedHost, env) === proofRevision;
+      const rememberFailure = (result) => {
+        if (result.reason === "throttle-paused") pausedBootstrap = { host: selectedHost, credentialKey, isCurrent, retryAt: result.retryAt };
+        failure = result.reason === "identity-backoff"
+          ? { ...result, reason: deniedCredential ? "credential-unavailable" : "identity-check-wait" } : result;
+        return failure;
+      };
+      const claim = claimIdentityBootstrap(root, { credentialKey, host: selectedHost, now, kill });
+      if (!claim.ok) {
+        if (!retryableCoordination(claim.reason)) current = null;
+        return rememberFailure(claim);
+      }
+      pausedBootstrap = deniedCredential = null;
       let response = null;
       try {
         if (isCurrent()) response = await (requestIdentity ?? (async (requestHost, { signal }) => {
@@ -4284,18 +4317,39 @@ function createIdentityCoordinator({ host, pathOptions = {}, env = process.env, 
             retryAfter: parsed.headers["retry-after"] ?? null, secondary: SECONDARY_LIMIT_PATTERN.test(String(body?.message ?? "")) };
         }))(selectedHost, { signal: bootstrapAbort.signal });
       } catch { /* raw authentication errors never leave the credential seam */ }
-      const finish = () => finishIdentityBootstrap(root, { credentialKey, ...claim.value, response, now, isCurrent });
+      const finish = () => {
+        const result = finishIdentityBootstrap(root, { credentialKey, ...claim.value, response, now, isCurrent });
+        // Settlement may run later, after the registry lock becomes available.
+        if (result.reason === "credential-unavailable" && isCurrent()) deniedCredential = credentialKey;
+        return result;
+      };
       const settled = await retryIdentityCompletion(finish, { shouldRetry: () => !closed });
       if (!settled.ok && ["busy", "unwritable"].includes(settled.reason)) deferCompletion(`bootstrap:${claim.value.id}`, finish);
       if (!isCurrent()) { current = null; return { ok: false, reason: "stale" }; }
       current = settled.ok ? settled.value : null;
-      if(settled.ok)observeUserProof(current,response?.body);
-      failure = settled.ok ? null : settled;
+      if (!settled.ok) return rememberFailure(settled);
+      observeUserProof(current, response?.body);
+      failure = null;
       return settled;
     })().finally(() => { pending = null; });
     return pending;
   };
-  return { root, current: snapshot, humanIdentity, observeUserProof, refresh, deferCompletion, flushCompletions, inspect: () => failure, isClosed: () => closed, close: () => { closed = true; current = null; bootstrapAbort.abort(); } };
+  // Only an explicit data-tab retry can resume an unverified login. The
+  // lock wait may outlive either the selected credential or the pause.
+  const resumeBootstrap = () => {
+    const binding = pausedBootstrap;
+    if (!binding?.isCurrent() || current || pending) return { ok: true, value: { resumed: false } };
+    const result = retryThrottledTransport(root, binding.host, { now,
+      eligible: (state) => binding.isCurrent() && !state.identities[binding.credentialKey] });
+    if (!result.ok) failure = result;
+    else {
+      pausedBootstrap = null;
+      failure = binding.isCurrent()
+        ? { ok: false, reason: "identity-check-wait", retryAt: binding.retryAt > now() ? binding.retryAt : null } : null;
+    }
+    return result;
+  };
+  return { root, current: snapshot, humanIdentity, observeUserProof, refresh, resumeBootstrap, deferCompletion, flushCompletions, inspect: () => failure, isClosed: () => closed, close: () => { closed = true; current = null; bootstrapAbort.abort(); } };
 }
 
 async function retryIdentityCompletion(operation, { timeoutMs = GH_TIMEOUT_MS, shouldRetry = () => true } = {}) {
@@ -4653,10 +4707,10 @@ function releaseIdentityHttpPermit(coordinator, permit, error = null, now = Date
 // out. The registry lock is the election: only the first caller resumes a given
 // pause. A reset recovers only a pause whose last throttle predates that reset,
 // so one primary window elects at most one recovery.
-function retryThrottledTransport(root, host, { now = Date.now, resetAt = null } = {}) {
+function retryThrottledTransport(root, host, { now = Date.now, resetAt = null, eligible = null } = {}) {
   return withIdentityRegistry(root, (state, at) => {
     const transport = state.hosts[host];
-    if (!transport?.throttle?.paused) return { ok: true, value: { resumed: false } };
+    if (!transport?.throttle?.paused || eligible && !eligible(state)) return { ok: true, value: { resumed: false } };
     if (resetAt !== null &&
         !(Number.isFinite(resetAt) && at >= resetAt && transport.throttle.lastAt < resetAt)) {
       return { ok: true, value: { resumed: false } };
@@ -4668,6 +4722,7 @@ function retryThrottledTransport(root, host, { now = Date.now, resetAt = null } 
 
 function retryPausedTransport(coordinator, options = {}) {
   const host = coordinator?.current?.()?.host;
+  if (!host && options.manual && coordinator?.resumeBootstrap) return coordinator.resumeBootstrap();
   if (typeof coordinator?.root !== "string" || !host) return { ok: true, value: { resumed: false } };
   return retryThrottledTransport(coordinator.root, host, options);
 }
@@ -4696,7 +4751,8 @@ function identityCoordinationMessage(reason) {
   if (reason === "legacy-unresolved") return "Upgrade blocked: older spend cannot be settled or waited out";
   if (["legacy-corrupt", "corrupt"].includes(reason)) return "Coordination state unavailable; evidence preserved";
   if (reason === "transport-busy") return "Shared HTTP request or cooldown in progress";
-  if (reason === "throttle-paused") return "Paused after repeated rate limits; refresh to retry";
+  if (reason === "throttle-paused") return "Paused. Press r on a data tab.";
+  if (reason === "identity-check-wait") return "Login check unavailable. Retrying automatically.";
   if (retryableCoordination(reason)) return "Coordinating with your other panes";
   if (reason === "identity-capacity") return "Coordination state full; retrying after the current window";
   if (reason === "debt-journal-full") return "Coordination journal full; retrying after older requests settle";
@@ -8075,6 +8131,7 @@ function createOpenRequestRegistry() {
       requests.set(key, { controller, promise });
       return promise;
     },
+    abort(key) { requests.get(key)?.controller.abort(); },
     abortAll() {
       for (const { controller } of requests.values()) controller.abort();
     },
@@ -10918,15 +10975,15 @@ function createCollectorAcquisitionRuntime({
 
   // Identifies one delivered generation for one engine subscription and
   // binding. A rebind or a new subscription (a new connection) changes it.
-  function collectorDeliveryKey(subscriptionId, bindingRevision, snapshot) {
-    return Number.isSafeInteger(snapshot?.generation)
-      ? `${subscriptionId}\0${bindingRevision}\0${snapshot.generation}` : null;
+  function collectorDeliveryKey(subscriptionId, bindingRevision, generation) {
+    return Number.isSafeInteger(generation)
+      ? `${subscriptionId}\0${bindingRevision}\0${generation}` : null;
   }
 
   function deliverCollectorSnapshot(item, snapshot, bindingRevision, { publication = false } = {}) {
     if (bindingRevision !== item.bindingRevision) return false;
     item.nextDueAt = snapshot.nextDueAt;
-    item.lastDeliveryKey = collectorDeliveryKey(item.id, bindingRevision, snapshot);
+    item.lastDeliveryKey = collectorDeliveryKey(item.id, bindingRevision, snapshot.generation);
     if (Number.isSafeInteger(snapshot.generation)) item.lastDeliveredGeneration = snapshot.generation;
     if (Number.isFinite(snapshot.lastSuccessAt)) item.lastDeliveredSuccessAt = snapshot.lastSuccessAt;
     if (publication && item.requestedAt !== null && snapshot.lastSuccessAt >= item.requestedAt) {
@@ -10954,7 +11011,7 @@ function createCollectorAcquisitionRuntime({
     return true;
   }
 
-  function startPoll(item, { manual = false, force = false } = {}) {
+  function startPoll(item, { manual = false, force = false, timedDemand = null } = {}) {
     if (closed || item.closed) return null;
     if (manual && !demandEnabled(item.demand)) item.requestedAt ??= now();
     if (!item.id) {
@@ -10966,7 +11023,7 @@ function createCollectorAcquisitionRuntime({
       return item.pollPromise;
     }
     if (!demandEnabled(item.demand) && item.requestedAt === null) return null;
-    item.pollPromise = poll(item, { manual, force }).finally(() => {
+    item.pollPromise = poll(item, { manual, force, timedDemand }).finally(() => {
       item.pollPromise = null;
       if (item.promotionGeneration !== null) {
         if (item.demand.active && ((item.lastDeliveredGeneration ?? 0) <= item.promotionGeneration ||
@@ -10993,7 +11050,7 @@ function createCollectorAcquisitionRuntime({
     item.timer?.unref?.();
   }
 
-  async function poll(item, { manual = false, force = false } = {}) {
+  async function poll(item, { manual, force, timedDemand }) {
     if (closed || item.closed || !item.id || item.polling) return;
     if (item.timer !== null) {
       clearTimeout_(item.timer);
@@ -11021,13 +11078,24 @@ function createCollectorAcquisitionRuntime({
       }
       const provider = refreshedProvider;
       item.provider = provider;
-      const ownership = await engine.refresh(subscriptionId, { force: manual });
+      // Only a routine timer can reuse delivery evidence. Demand can change while the provider resolves.
+      const generation = item.lastDeliveredGeneration;
+      const delivered = timedDemand === item.demand && demandEnabled(item.demand) && item.demand.pages === 1 &&
+        !manual && !force && !item.queuedRefresh && item.requestedAt === null && item.promotionGeneration === null &&
+        !item.invalidations.size && item.id === subscriptionId && item.bindingRevision === bindingRevision &&
+        item.lastDeliveryKey && item.lastDeliveryKey === collectorDeliveryKey(subscriptionId, bindingRevision, generation)
+        ? { generation, lastSuccessAt: item.lastDeliveredSuccessAt, nextDueAt: item.nextDueAt } : null;
+      const ownership = await engine.refresh(subscriptionId, { force: manual, delivered });
       if (!ownership.ok) { item.onHold?.("disconnected"); retryIn = 1_000; return; }
+      if (ownership.value.role === "unchanged") {
+        if (item.id === subscriptionId && item.bindingRevision === bindingRevision) {
+          retryIn = ownership.value.nextDueAt - now();
+        }
+        return;
+      }
       if (ownership.value.role !== "producer") {
-        // A follower wake re-reads the shared record; re-send only a
-        // generation this subscription has not already delivered.
         if (ownership.value.snapshot && item.lastDeliveryKey !==
-            collectorDeliveryKey(subscriptionId, bindingRevision, ownership.value.snapshot)) {
+            collectorDeliveryKey(subscriptionId, bindingRevision, ownership.value.snapshot.generation)) {
           deliverCollectorSnapshot(item, ownership.value.snapshot, bindingRevision);
         }
         if (ownership.value.reason !== "fresh") {
@@ -11154,8 +11222,9 @@ function createCollectorAcquisitionRuntime({
     } finally {
       item.polling = false;
       item.pollPhase = null;
+      const timedDemand = item.demand;
       schedule(item, retryIn, item.id
-        ? () => startPoll(item, { manual: item.requestedAt !== null })
+        ? () => startPoll(item, { manual: item.requestedAt !== null, timedDemand })
         : () => startInitialize(item));
     }
   }
@@ -11492,7 +11561,7 @@ async function runCollectorStdioBridge({
   });
 }
 
-function createCollectorProtocolClient({ createTransport, onReady = () => {},
+function createCollectorProtocolClient({ createTransport, onReady = () => {}, onTeardown = () => {},
   reconnectDelay = () => 1_000, now = Date.now, monotonicNow = () => performance.now(),
   handshakeTimeoutMs = 10_000, requireServerNow = false,
   setTimeout: setTimeout_ = setTimeout, clearTimeout: clearTimeout_ = clearTimeout } = {}) {
@@ -11618,16 +11687,19 @@ function createCollectorProtocolClient({ createTransport, onReady = () => {},
       handshakeTimer = setTimeout_(() => candidate.destroy(), handshakeTimeoutMs);
       handshakeTimer?.unref?.();
     });
-    candidate.on("data", (chunk) => decoder.push(chunk));
+    candidate.on("data", (chunk) => { if (!closed && socket === candidate) decoder.push(chunk); });
     candidate.on("error", () => {});
     candidate.on("close", () => {
+      if (socket !== candidate) return;
       if (handshakeTimer !== null) { clearTimeout_(handshakeTimer); handshakeTimer = null; }
       decoder.end();
       assembler.reset();
-      if (socket === candidate) socket = null;
+      socket = null;
       welcomed = false;
       const wasReady = ready;
       ready = false;
+      // A refused subscription can lose its transport before any snapshot.
+      if (!closed) onTeardown();
       if (wasReady) onReady(false);
       if (!closed && reconnectTimer === null) {
         const delay = reconnectDelay(reconnectAttempt);
@@ -11707,7 +11779,8 @@ function createSshCollectorClient({ alias, createTransport = null, random = Math
   });
 }
 
-function collectorDisplayDecision({ connected, hasSnapshot, hold = null }) {
+function collectorDisplayDecision({ connected, hasSnapshot, hold = null, refused = false }) {
+  if (refused) return { mode: "paused", reason: "target-not-allowed" };
   if (hold === "app-auth") return { disconnected: true, reason: "app-auth" };
   if (!connected || hold === "disconnected") return { disconnected: true };
   if (hold === "shared-wait") return { mode: "waiting", waitCause: "shared-lane" };
@@ -14240,23 +14313,28 @@ const PERSISTENCE_STALE_LOCK_MS = 5000;
 
 function withPersistenceLock(path, operation) {
   const lockPath = `${path}.lock`;
-  const deadline = Date.now() + PERSISTENCE_LOCK_WAIT_MS;
+  const deadline = performance.now() + PERSISTENCE_LOCK_WAIT_MS;
   let descriptor = null;
   while (descriptor === null) {
     try {
       descriptor = openSync(lockPath, "wx", 0o600);
     } catch (error) {
       if (error?.code !== "EEXIST") return { ok: false, error };
+      let reclaimed = false;
       try {
-        if (Date.now() - statSync(lockPath).mtimeMs > PERSISTENCE_STALE_LOCK_MS) {
+        const lock = lstatSync(lockPath);
+        if (!lock.isFile()) return { ok: false, error };
+        if (Date.now() - lock.mtimeMs > PERSISTENCE_STALE_LOCK_MS) {
           unlinkSync(lockPath);
-          continue;
+          reclaimed = true;
         }
-      } catch {
-        continue;
+      } catch (conflict) {
+        if (conflict?.code !== "ENOENT") return { ok: false, error: conflict };
       }
-      if (Date.now() >= deadline) return { ok: false, busy: true, error };
-      Atomics.wait(persistenceWaitCell, 0, 0, 10);
+      // A disappearing lock or repeated stale replacement spends the same budget.
+      const remaining = deadline - performance.now();
+      if (!reclaimed && remaining > 0) Atomics.wait(persistenceWaitCell, 0, 0, Math.min(10, remaining));
+      if (performance.now() >= deadline) return { ok: false, busy: true, error };
     }
   }
   try {
@@ -14301,8 +14379,10 @@ function mergeWidthPreferenceSnapshots(base, disk, next) {
   return merged;
 }
 
-function mergeDashboardCacheSnapshots(base, disk, next) {
-  const merged = isRecord(disk) ? structuredClone(disk) : {};
+function mergeDashboardCacheSnapshots(base, disk, next, { normalized = false } = {}) {
+  // The writer just decoded a private snapshot under the lock. Untouched
+  // entries already meet the cache limits and cannot alias the live pane.
+  const merged = isRecord(disk) ? (normalized ? { ...disk } : structuredClone(disk)) : {};
   const base_ = isRecord(base) ? base : {};
   const next_ = isRecord(next) ? next : {};
   for (const target of new Set([...Object.keys(base_), ...Object.keys(next_)])) {
@@ -14315,10 +14395,10 @@ function mergeDashboardCacheSnapshots(base, disk, next) {
     const baseEntry = isRecord(base_[target]) ? base_[target] : {};
     const diskEntry = isRecord(merged[target]) ? merged[target] : {};
     const nextEntry = isRecord(next_[target]) ? next_[target] : {};
-    const mergedEntry = structuredClone(diskEntry);
+    const mergedEntry = { ...diskEntry };
     const baseTabs = isRecord(baseEntry.tabs) ? baseEntry.tabs : {};
     const nextTabs = isRecord(nextEntry.tabs) ? nextEntry.tabs : {};
-    const mergedTabs = isRecord(mergedEntry.tabs) ? mergedEntry.tabs : {};
+    const mergedTabs = isRecord(mergedEntry.tabs) ? { ...mergedEntry.tabs } : {};
     for (const tabKey of new Set([...Object.keys(baseTabs), ...Object.keys(nextTabs)])) {
       if (samePersistedValue(baseTabs[tabKey], nextTabs[tabKey])) continue;
       if (Object.hasOwn(nextTabs, tabKey)) mergedTabs[tabKey] = nextTabs[tabKey];
@@ -14332,7 +14412,9 @@ function mergeDashboardCacheSnapshots(base, disk, next) {
       if (Object.hasOwn(nextEntry, field)) mergedEntry[field] = nextEntry[field];
       else delete mergedEntry[field];
     }
-    merged[target] = mergedEntry;
+    const entry = normalized ? normalizeDashboardCacheEntry(mergedEntry) : mergedEntry;
+    if (normalized && (!target || !entry)) delete merged[target];
+    else merged[target] = entry;
   }
   return merged;
 }
@@ -14856,10 +14938,12 @@ function saveDashboardCache(path, cache, { normalized = false, base = null } = {
     return withPersistenceLock(path, () => {
       let tempPath = null;
       try {
-        const disk = base === null ? {} : loadDashboardCache(path, "").cache;
+        const disk = base === null ? null : loadDashboardCache(path, "");
+        // An unreadable snapshot is not an empty store. Keep the prior base for retry.
+        if (normalized && disk?.error) return { ok: false, error: disk.error };
         const merged = base === null
           ? cache
-          : limitDashboardCache(mergeDashboardCacheSnapshots(base, disk, cache));
+          : limitDashboardCache(mergeDashboardCacheSnapshots(base, disk.cache, cache, { normalized }));
         dashboardCacheTempSequence += 1;
         tempPath = `${path}.${process.pid}.${Date.now()}.${dashboardCacheTempSequence}.tmp`;
         writeFileSync(tempPath, serializeDashboardCache(merged, { normalized }), {
@@ -14868,7 +14952,7 @@ function saveDashboardCache(path, cache, { normalized = false, base = null } = {
           flag: "wx",
         });
         renameSync(tempPath, path);
-        return { ok: true, persisted: normalizeDashboardCache(merged) };
+        return { ok: true, persisted: normalized && base !== null ? merged : normalizeDashboardCache(merged) };
       } catch (error) {
         if (tempPath !== null) {
           try {
@@ -15894,6 +15978,7 @@ function createAcquisitionEngine({
     const loaded = loadRecordSnapshot(record);
     if (!loaded.ok) return loaded;
     item.generation = loaded.value.generation;
+    item.deliveredQueryKey = item.queryKey;
     try { item.callback?.(loaded.value); } catch { /* subscriber callback is isolated */ }
     return { ok: true, value: true, snapshot: loaded.value };
   }
@@ -15902,6 +15987,7 @@ function createAcquisitionEngine({
     for (const [id, item] of local) {
       if (item.queryKey !== queryKey || item.detached || item.generation === snapshot.generation) continue;
       item.generation = snapshot.generation;
+      item.deliveredQueryKey = queryKey;
       try { item.callback?.(snapshot); } catch { /* subscriber callback is isolated */ }
       releaseDetachedLocal(id, item);
     }
@@ -16134,6 +16220,7 @@ function createAcquisitionEngine({
       result.value.queryKey = shared.queryKey;
       result.value.snapshot = loadedSnapshot.value;
       item.generation = loadedSnapshot.value?.generation ?? record.generation;
+      item.deliveredQueryKey = loadedSnapshot.value ? shared.queryKey : null;
       return result;
     }
     unsubscribe(id);
@@ -16395,7 +16482,7 @@ function createAcquisitionEngine({
   }
 
   async function refresh(id, { force = false, newerThan, backgroundList = false, acquire = null, claim = null, publish: publication,
-    cancel: cancellation = null, failure = null, started = null } = {}) {
+    cancel: cancellation = null, failure = null, started = null, delivered = null } = {}) {
     const item = local.get(id);
     if (!item && cancellation !== null && isRecord(cancellation)) {
       return { ok: false, reason: "stale" };
@@ -16411,6 +16498,7 @@ function createAcquisitionEngine({
     if (started !== null) return markStarted(id, started);
     if (item.detached || closing) return { ok: false, reason: closing ? "closed" : "invalid" };
     if (item.pending) {
+      delivered = null;
       const pending = item.pending;
       const retried = retryPending(id, item);
       if (!retried.ok || pending.kind === "publish") return retried;
@@ -16453,6 +16541,14 @@ function createAcquisitionEngine({
           covered = pageInfo?.loadedPages >= pages || pageInfo?.hasNextPage === false;
         }
         if (covered) {
+          // A timing result confirms no rows. Remapping a query cannot transfer its delivery evidence.
+          if (delivered && !storage && !force && newerThan === undefined && !backgroundList && !acquire && !transport &&
+              pages === 1 && snapshot?.artifact && !record.claim && !record.hold && item.claimNonce === null &&
+              subscription.waitingGeneration === null && item.deliveredQueryKey === queryKey &&
+              item.generation === record.generation && delivered.generation === record.generation &&
+              delivered.lastSuccessAt === snapshot.lastSuccessAt && delivered.nextDueAt === snapshot.nextDueAt) {
+            return { changed: reaped > 0, value: { role: "unchanged", queryKey, nextDueAt: snapshot.nextDueAt } };
+          }
           return { changed: reaped > 0 || demandChanged,
             value: { role: "follower", reason: "fresh", queryKey, snapshot,
               sharingCount: acquisitionSharingCount(state, queryKey) } };
@@ -16494,7 +16590,8 @@ function createAcquisitionEngine({
         leaseUntil: now() + ACQUISITION_CLAIM_TTL_MS,
         started: false,
       };
-      record.hold = null;
+      // A file-backed claim still has to read its previous rows. Publication clears the hold.
+      if (!snapshot?.artifact) record.hold = null;
       subscription.waitingGeneration = null;
       subscription.waitingSinceAt = null;
       record.lastUsedAt = now();
@@ -16503,18 +16600,24 @@ function createAcquisitionEngine({
         demand: aggregateAcquisitionDemand(state, queryKey),
         sharingCount: acquisitionSharingCount(state, queryKey) } };
     });
-    if (claimed.ok && claimed.value?.queryKey) item.queryKey = claimed.value.queryKey;
-    if (claimed.ok && claimed.value?.snapshot && !Array.isArray(claimed.value.snapshot.rows)) {
+    if (!claimed.ok) return claimed;
+    item.queryKey = claimed.value.queryKey;
+    const producer = claimed.value.role === "producer";
+    if (producer) item.claimNonce = claimed.value.nonce;
+    if (claimed.value.snapshot && !Array.isArray(claimed.value.snapshot.rows)) {
       const record = claimed.state.queries[claimed.value.queryKey];
       const loadedSnapshot = loadRecordSnapshot(record);
-      if (!loadedSnapshot.ok) return loadedSnapshot;
+      if (!loadedSnapshot.ok) {
+        // The claim is durable but transport has not started. A busy cancellation retries at heartbeat.
+        if (producer) cancel(id, { nonce: claimed.value.nonce, generation: claimed.value.generation });
+        return loadedSnapshot;
+      }
       claimed.value.snapshot = loadedSnapshot.value;
     }
-    if (!claimed.ok || claimed.value.role !== "producer") {
+    if (!producer) {
       if (claimed.value?.snapshot) deliver(id, { generation: claimed.value.snapshot.generation, snapshot: claimed.value.snapshot });
       return claimed;
     }
-    item.claimNonce = claimed.value.nonce;
     const acquire_ = acquire ?? transport;
     if (acquire_ === null) return claimed;
     let produced;
@@ -17257,7 +17360,7 @@ function rateLimitBlockDecision(results, resetMs) {
 // without exposing internal vocabulary" in test/unit.test.mjs pins.
 const IDENTITY_COORDINATION_REASONS = [
   "restart-required", "migration-hold", "legacy-unresolved", "legacy-corrupt",
-  "credential-unavailable", "identity-backoff", "identity-busy",
+  "credential-unavailable", "identity-backoff", "identity-busy", "identity-check-wait",
   "identity-unavailable", "identity-capacity", "transport-busy", "throttle-paused",
 ];
 
@@ -17301,6 +17404,7 @@ const RECOVERY_COPY = Object.freeze({
   "legacy-corrupt": ["Older coordination evidence is corrupt", "Run gh-glance --doctor; preserve the reported state file", "Old state; doctor"],
   "migration-hold": ["Older session still uses coordination", "Wait for the older quota reset; retry automatically at the shown time", "Old quota; wait"],
   "restart-required": ["Older session still uses coordination", "Restart all gh-glance panes with this version; keep the shared quota ledger", "Old pane; restart"],
+  "identity-check-wait": ["Login check unavailable", "Retry automatically", "Login check unavailable"],
   "identity-backoff": ["GitHub budget check failed", "Retry automatically at the shown time", "Budget check; retry"],
   "identity-capacity": ["GitHub budget check allowance is full", "Retry automatically when the rolling window renews", "Budget check; retry"],
   "budget-unknown": ["GitHub budget check pending", "Retry automatically", "Budget check; retry"],
@@ -17319,10 +17423,11 @@ const RECOVERY_COPY = Object.freeze({
   secondary: ["GitHub request limit", "Retry after GitHub's hold; refresh only if the pause asks", "Limit; retry"],
   "secondary-rate-limit": ["GitHub request limit", "Retry after GitHub's hold; refresh only if the pause asks", "Limit; retry"],
   "abuse-limit": ["GitHub request limit", "Retry after GitHub's hold; refresh only if the pause asks", "Limit; retry"],
-  "throttle-paused": ["Repeated GitHub request limit", "Press r to retry after checking the hold", "Limit; press r"],
+  "throttle-paused": ["Repeated GitHub request limit", "Paused. Press r on a data tab.", "Limit; press r"],
   "network-outage": ["GitHub connection failed", "Retry automatically when the connection returns", "Network; retry"],
   "credential-unavailable": ["GitHub login unavailable", "Run gh auth status, then restore login", "Login; gh auth status"],
   "identity-unavailable": ["GitHub login unavailable", "Run gh auth status, then restore login", "Login; gh auth status"],
+  "target-not-allowed": ["Collector does not serve this repository", "Choose an allowed repository or check collector configuration", "Repository refused"],
   disconnected: ["Collector connection unavailable", "Restore the selected collector connection", "Collector; connection"],
   "app-auth": ["GitHub App authorization unavailable", "Restore the selected App authorization", "App; restore auth"],
   "security-incomplete": ["Security data incomplete", "Run gh-glance --doctor --probe for endpoint access", "Security; doctor"],
@@ -17442,7 +17547,9 @@ function presentRecovery(cause, { nowMs = Date.now(), cols = 80, hasSnapshot } =
     ? `Older requests still reserve ${cause.debtUnits} units` : cause.summary;
   if (width < 60) {
     const action = cause.action.toLowerCase();
-    const narrowAction = cause.code === "backup-conflict" ? "Archive backup; doctor" : cause.code === "legacy-unresolved" ? "Check children; restart"
+    const narrowAction = cause.code === "target-not-allowed" ? "Choose an allowed repo"
+      : cause.code === "throttle-paused" ? "Press r on a data tab"
+      : cause.code === "backup-conflict" ? "Archive backup; doctor" : cause.code === "legacy-unresolved" ? "Check children; restart"
       : action.includes("gh-glance --doctor") ? "Run gh-glance --doctor"
       : action.includes("gh auth") ? "Run gh auth status"
         : action.includes("selected repository") ? "Check repository access"
@@ -17454,7 +17561,9 @@ function presentRecovery(cause, { nowMs = Date.now(), cols = 80, hasSnapshot } =
               : "Retry automatically";
     const narrowDeadline = Number.isFinite(cause.retryAt)
       ? statusInterval(cause.retryAt, nowMs) : null;
-    const timedAction = narrowDeadline && cause.code === "migration-hold"
+    const timedAction = narrowDeadline && cause.code === "throttle-paused"
+      ? `Press r on a data tab (hold ${narrowDeadline})`
+      : narrowDeadline && cause.code === "migration-hold"
       ? `Wait; next ${narrowDeadline}`
       : narrowDeadline && narrowAction === "Retry automatically"
         ? `Retry; next ${narrowDeadline}`
@@ -17521,16 +17630,20 @@ function dashboardPresentation({ tab, rows = null, hasSnapshot = rows !== null,
   } else if ((failed || held) && !hasSnapshot) {
     explanation = "No successful check is available yet.";
   }
+  let compactRemedy;
   if (recovery) {
     explanation = `${recovery.summary}. ${explanation}`;
-    action = recovery.action + (Number.isFinite(recovery.retryAt)
-      ? `; next ${statusInterval(recovery.retryAt, nowMs)}` : "");
+    const next = Number.isFinite(recovery.retryAt) ? `; next ${statusInterval(recovery.retryAt, nowMs)}` : "";
+    action = recovery.action + next;
+    if (recovery.code === "identity-check-wait") compactRemedy = [recovery.summary, `Auto retry${next}`];
+    if (recovery.code === "throttle-paused") compactRemedy = [`${recovery.action}${next}`];
+    if (recovery.code === "target-not-allowed") compactRemedy = ["Collector refused repository", "Choose an allowed repository"];
   }
   if (tab === "security" && securityAllUnavailable) {
     if (!failed && !held) title = "No alert sources available";
     explanation = `${recovery ? `${recovery.summary}. ` : ""}No alert source returned data for this check.`;
   }
-  return { state, title, explanation, sourceCheck, action, showTable, target,
+  return { state, title, explanation, sourceCheck, action, showTable, target, compactRemedy,
     notes: [...(diagnostic ? [diagnostic] : []), ...(tab === "security" ? securityNotes : [])] };
 }
 
@@ -17583,6 +17696,9 @@ function wrapUnclippedText(text, width) {
 function contextualPanelLayout(view, { cols, rows } = {}) {
   const width = Math.max(1, cols - 5);
   const capacity = Math.max(1, rows - 6);
+  if (view.compactRemedy && (capacity < 8 || width < 60)) {
+    return [...view.compactRemedy, view.sourceCheck, ...view.notes].flatMap((line) => wrapPanelText(line, width)).slice(0, capacity);
+  }
   const title = wrapPanelText(view.title, width);
   // Keep a short required remedy before explanation when the body is cramped.
   const action = capacity < 8 && /gh-glance --doctor/.test(view.action)
@@ -17793,7 +17909,7 @@ const NOTICE_ACTION_CODES = Object.freeze([
   "unwritable", "corrupt", "capacity", "accounting-overflow", "reservations-invalid",
   "external-factor-invalid", "pacing-invalid", "budget-resource", "legacy-unresolved",
   "legacy-corrupt", "restart-required", "throttle-paused", "credential-unavailable",
-  "identity-unavailable", "disconnected", "app-auth", "auth-problem", "unavailable",
+  "identity-unavailable", "disconnected", "target-not-allowed", "app-auth", "auth-problem", "unavailable",
   "backup-conflict", "version-mismatch", "unsafe-permissions", "disk-full",
 ]);
 // `coordination` is the fallback copy for unmapped reasons (an external quota
@@ -17801,7 +17917,7 @@ const NOTICE_ACTION_CODES = Object.freeze([
 // storage and login failures have their own action codes above.
 const NOTICE_WAIT_CODES = Object.freeze([
   "busy", "stale", "identity-busy", "transport-busy", "debt-journal-full", "migration-hold",
-  "identity-backoff", "identity-capacity", "budget-unknown", "budget-stale", "budget-future",
+  "identity-check-wait", "identity-backoff", "identity-capacity", "budget-unknown", "budget-stale", "budget-future",
   "probe-failed", "block-unpublished", "budget-reset", "reset", "priority", "rate-limit",
   "rate-limited", "local-reserve", "reserve", "blocked", "secondary", "secondary-rate-limit",
   "abuse-limit", "network-outage", "security-incomplete", "receipt-retry", "interrupted-request",
@@ -17958,7 +18074,7 @@ function notificationConditions(snapshot) {
     // Same normalization as recoveryCause: unknown reasons use the fallback copy.
     const code = Object.hasOwn(RECOVERY_COPY, reason) ? reason : "coordination";
     const [summary, action] = RECOVERY_COPY[code];
-    const key = `cause:${code}`;
+    const key = code === "target-not-allowed" ? `cause:${code}:${tabs[0]}` : `cause:${code}`;
     const existing = conditions.get(key);
     if (existing) {
       for (const tab of tabs) if (!existing.tabs.includes(tab)) existing.tabs.push(tab);
@@ -18098,7 +18214,7 @@ function notificationTime(at, today) {
 // waits show their live retry time (`liveRetry`, keyed by cause code) because
 // the time a condition began says nothing about when it will clear. Ended,
 // informational and earlier-session entries are dimmed.
-function notificationViewLines({ entries, statusLine, nowMs = Date.now(), capacity, offset = 0,
+function notificationViewLines({ entries, statusLine, nowMs = Date.now(), capacity, offset = 0, width = Infinity,
   liveRetry = {}, profile = ICON_PROFILE === "ascii" ? "ascii" : "unicode" }) {
   const glyphs = REFRESH_STATUS_GLYPHS[profile] ?? REFRESH_STATUS_GLYPHS.unicode;
   const glyph = { action: glyphs.failed, problem: glyphs.failed, wait: glyphs.paused, info: glyphs.watching };
@@ -18115,8 +18231,24 @@ function notificationViewLines({ entries, statusLine, nowMs = Date.now(), capaci
     const retry = Number.isFinite(retryAt) ? `; next ${statusInterval(retryAt, nowMs)}` : "";
     const action = entry.level === "action" && entry.action ? `; ${entry.action}` : "";
     const count = entry.count > 1 ? ` x${entry.count}` : "";
+    const marker = glyph[entry.level] ?? glyph.info;
+    let text = `${notificationTime(entry.lastAt, today)} ${marker} ${entry.source}: ${entry.text}${action}${retry}${count}`;
+    if (open && text.length > width) {
+      const interval = statusInterval(retryAt, nowMs);
+      if (entry.code === "identity-check-wait") {
+        text = `${marker} Login check unavailable${retry}`;
+        if (text.length > width) text = interval ? `Login retry ${interval}` : "Checking login";
+      } else if (entry.code === "throttle-paused") {
+        text = `${marker} Press r on a data tab${retry}`;
+        if (text.length > width) text = interval ? `Data tab r in ${interval}` : "Data tab: press r";
+      } else if (entry.code === "target-not-allowed") {
+        text = `${marker} ${entry.source}: ${entry.text}. Choose an allowed repo`;
+        if (text.length > width) text = `${marker} ${entry.source}: Choose an allowed repo`;
+        if (text.length > width) text = `${TABS.find((tab) => tab.label === entry.source)?.short ?? entry.source}: pick repo`;
+      }
+    }
     lines.push({
-      text: `${notificationTime(entry.lastAt, today)} ${glyph[entry.level] ?? glyph.info} ${entry.source}: ${entry.text}${action}${retry}${count}`,
+      text,
       level: entry.level,
       dim: !open || entry.level === "info" || entry.source === EARLIER_SESSION_SOURCE,
     });
@@ -20758,7 +20890,7 @@ function ciJevIdentity(view,prepared,accessPartition,context={}) {
 }
 function projectCiView(view,context) {
   if(view?.mode!=='ci')return view;
-  const retired=()=>({...view,identity:null,run:null,jobs:null,log:null,prepared:null,semantic:null,ciRange:null,busy:false,logBusy:false,message:CI_ERRORS.changed});
+  const retired=()=>({...view,openNotice:null,identity:null,run:null,jobs:null,log:null,prepared:null,semantic:null,ciRange:null,busy:false,logBusy:false,message:CI_ERRORS.changed});
   if(!view.identity)return view.log || view.prepared || view.semantic?.identity?retired():view;
   if(!context.accessPartition || context.accessPartition!==view.identity.accessPartition || context.host?.toLowerCase()!==view.identity.host?.toLowerCase() || context.repo?.toLowerCase()!==view.identity.repo?.toLowerCase() ||
     !context.sourceRows?.some(row=>row.databaseId===view.identity.runId && ciSourceDigest(row)===view.identity.sourceDigest) || view.run && view.run.id!==view.identity.runId)return retired();
@@ -20780,11 +20912,42 @@ function ciRangeFromText(text,lineCount) {
   return range;
 }
 function ciRangeText(ranges) { return ranges.map(range=>range.startLine===range.endLine?String(range.startLine):`${range.startLine}-${range.endLine}`).join(', '); }
-function ciSemanticPanel(view,{cols=80,rows=24}={}) {
+// Only call on the bounded, already cleaned JSON from buildCiQuestions.
+// Ordinary field wrapping clips long values and trims significant spaces.
+function ciPreviewLines(text, width) {
+  const lines = [];
+  const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  for (const line of text.split("\n")) {
+    let fragment = "", cells = 0;
+    for (const { segment } of graphemes.segment(line)) {
+      // The usual panel estimate counts some emoji (e.g. ✅) as one.
+      // Reserve two cells per non-ASCII base and keep clusters together.
+      const size = segment.length === 1 && segment <= "~" ? 1 :
+        2 * Math.max(1, [...segment.replace(/[\p{Mn}\p{Me}]/gu, "")].length);
+      if (size > width) return null;
+      if (cells + size > width) {
+        lines.push(fragment);
+        fragment = "";
+        cells = 0;
+      }
+      fragment += segment;
+      cells += size;
+    }
+    lines.push(fragment);
+  }
+  return lines;
+}
+function ciSemanticPanel(view,{cols=80,rows=24,closureNotice=null}={}) {
   const width=Math.max(1,cols-5),wrap=lines=>lines.flatMap(line=>wrapPanelText(line,width));
   const job=view.jobs?.[view.jobIndex??0],semantic=view.semantic;
   const header=wrap(['CI evidence',...(view.run?[`Run ${view.run.id}; attempt ${view.run.attempt}; Job ${job?.id??'?'} (${job?.conclusion??job?.status??'unknown'})`,`SHA ${view.run.headSha}`]:[])]);
+  if (closureNotice) header.unshift(...wrap([closureNotice]));
+  if (view.openNotice && !semantic?.consent && !view.ciRange) header.unshift(...wrap([view.openNotice]));
   const body=[];
+  const content = [];
+  const preview = semantic?.consent && ciPreviewLines(semantic.manifest.previewText, width);
+  const resize = () => ({ lines: wrap(['Resize to review. Esc Cancel.']), capacity: 0, offset: 0, total: 0 });
+  if (preview === null) return resize();
   if(view.ciRange){
     body.push(`CI range > ${view.ciRange.draft}`,view.ciRange.error??'Choose start-end, one line, or all. q is text; Ctrl+C quits.');
   }else{
@@ -20792,8 +20955,9 @@ function ciSemanticPanel(view,{cols=80,rows=24}={}) {
     if(semantic?.consent){
       body.push(`TypeSafe destination: ${JEV_ENDPOINT}`,
         `Scope ${semantic.identity.host}/${semantic.identity.repo}; access ${semantic.identity.accessPartition}; CI log excerpt.`,
-        'Review exact sanitized state below. Fixed questions ask only listed observations; step facts stay local. Redaction does not guarantee secret-free content.',
-        ...semantic.manifest.previewText.split('\n'));
+        'Review exact sanitized state below. Fixed questions ask only listed observations; step facts stay local. Redaction does not guarantee secret-free content.');
+      content.push(...wrap(body), ...preview);
+      body.length = 0;
     }else if(semantic?.result){
       for(const observation of semantic.result.observations){
         const span=view.prepared?.spans.find(candidate=>candidate.id===observation.spanId);
@@ -20807,7 +20971,10 @@ function ciSemanticPanel(view,{cols=80,rows=24}={}) {
       ...(view.prepared.truncatedRanges.length?[`Truncated lines: ${ciRangeText(view.prepared.truncatedRanges)}.`]:[]));
   }
   const footer=wrap([view.ciRange?'Enter Apply range; Esc Cancel; Ctrl+C Quit.':semantic?.consent?'Enter Send; Esc Cancel; x Revoke; PgUp/PgDn Review.':'J Review again; e Range; x Revoke; Esc Back; PgUp/PgDn Scroll.']);
-  const content=wrap(body),capacity=Math.max(1,rows-6-header.length-footer.length-1);
+  const available = rows - 6 - header.length - footer.length - 1;
+  if (semantic?.consent && (width < 2 || available < 1)) return resize();
+  content.push(...wrap(body));
+  const capacity = Math.max(1, available);
   const offset=Math.max(0,Math.min(Math.max(0,content.length-capacity),semantic?.offset??0));
   return {lines:[...header,...content.slice(offset,offset+capacity),`View ${offset+1}-${Math.min(content.length,offset+capacity)}/${content.length}; PgUp/PgDn.`,...footer],capacity,offset,total:content.length};
 }
@@ -21548,6 +21715,8 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const collectorLostRef = useRef(false);
   const [waiting, setWaiting] = useState({ actions: true, issues: true, prs: true, security: true });
   const [governorDecisions, setGovernorDecisions] = useState(probingGovernorDecisions);
+  // A cold proof belongs to the whole pane, before any resource has a ledger.
+  const [loginHold, setLoginHold] = useState(null);
   const [acquisitionFailures, setAcquisitionFailures] = useState({});
   const [recoveryCauses, setRecoveryCauses] = useState({ core: null, graphql: null });
   const recoveryRef = useRef(recoveryCauses);
@@ -21579,12 +21748,12 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const tab = TABS[activeIndex];
   const tabError = errors[tab.key];
   const activeFailure = acquisitionFailures[tab.key] ?? null;
-  const activeGovernorDecision = activeFailure &&
+  const activeGovernorDecision = loginHold ?? (activeFailure &&
       !(governorDecisions[tab.key]?.mode === "paused" &&
         governorDecisions[tab.key]?.coordinationError !== true)
     ? { mode: "paused", reason: activeFailure, coordinationError: true,
       cause: acquisitionFailureCopy(activeFailure).short }
-    : governorDecisions[tab.key];
+    : governorDecisions[tab.key]);
   const activeResource = RATE_RESOURCES.find((resource) => tabRequestCost(tab.key)[resource] > 0) ?? null;
   const retainedRecovery = activeResource ? recoveryCauses[activeResource] : null;
   const activeRecovery = retainedRecovery?.origin === "source" && retainedRecovery.tab !== tab.key
@@ -21658,7 +21827,8 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const displayError = formatTabErrorForWidth(tabError, failureContext, Math.max(1, cols - 5));
   const coordinationError = activeGovernorDecision?.coordinationError && !remoteSetup;
   const coordinationReason = activeFailure ?? activeGovernorDecision?.reason ?? "unavailable";
-  const noticeReason = activeRecovery?.code ??
+  const specificHold = loginHold?.reason ?? (activeGovernorDecision?.reason === "target-not-allowed" ? activeGovernorDecision.reason : null);
+  const noticeReason = specificHold ?? activeRecovery?.code ??
     (tabError?.kind === "fetch" ? tabError.verdict : null) ??
     (coordinationError || activeGovernorDecision?.mode === "paused" ? coordinationReason : null) ??
     (statusDisconnected ? runtime.connect === null ? "identity-unavailable"
@@ -21682,7 +21852,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
     ? now.getTime() - collectorSourceAgeRef.current[tab.key].ageMs -
       Math.max(0, performance.now() - collectorSourceAgeRef.current[tab.key].measuredAt)
     : lastOkRef.current[tab.key] ?? null;
-  const noticeCause = activeRecovery ?? (noticeReason ? recoveryCause({
+  const noticeCause = (!specificHold && activeRecovery) || (noticeReason ? recoveryCause({
     reason: noticeReason === "other" ? "network-outage" : noticeReason,
     resource: noticeResource, sourceAt: noticeSourceAt,
     retryAt: decisionRetryAt(activeGovernorDecision),
@@ -21736,7 +21906,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
       setupView.action = `${statusDisconnected ? "Restore connection;" : presentation.action} g Actions; ? Help`;
     }
     const showSetupPanel = !presentation.showTable && !remoteSetup &&
-      ((presentation.state === "ready" && !showCoordinationNotice) || runtime.connect !== null);
+      ((presentation.state === "ready" && !showCoordinationNotice) || runtime.connect !== null && noticeReason !== "target-not-allowed");
     presentation.notes.push(...(setupView.title && !showSetupPanel ? [setupView.title] : []), ...setupView.notes,
       "Close help with ?, then press s for a read-only setup check or g to open Actions.",
       ...(url ? [url] : ["Restart with gh-glance --repo owner/name."]));
@@ -21755,6 +21925,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const focusMessage = focus ? focusCoverage({rows:data[tab.key], matches:localFocusItems,
     sourceAt:lastOk, nowMs:presentationNow, hasNextPage:meta[tab.key]?.hasNextPage || meta[tab.key]?.truncated || meta[tab.key]?.incomplete}) : featureNotice;
   if (focus) {
+    presentation.compactRemedy = null;
     presentation.showTable = focusItems.length > 0;
     presentation.explanation = "Matches among loaded title/metadata only; ordinary source rows remain available with Esc.";
     const queryDisplay = wrapPanelText(focus.editing ? focus.draft : focus.query || "all loaded rows", Math.max(1,cols-14)).at(-1) ?? "";
@@ -21765,9 +21936,13 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const attentionView=feature?.mode==='attention'&&feature.tab===tab.key?projectAttentionView(feature,{...attentionContext(),activeTab:tab.key},data):null;
   const ciView=feature?.mode==='ci' && tab.key==='actions' ? projectCiView(feature,ciContextRef.current()) : null;
   const closureDeadline=ciView?.closureError && ciClosureRecoveryRef.current?ciClosureRecoveryRef.current():null;
-  const ciDisplay=ciView?.closureError && closureDeadline===null?{...ciView,message:'Closure hold resolved. Press l to retry or Enter to open GitHub.'}:ciView;
-  const ciLines=ciDisplay?ciEvidenceLines(ciDisplay):[];
-  if(Number.isFinite(closureDeadline))ciLines.unshift(`Quota charge held; uncertainty window until ${new Date(closureDeadline).toISOString()}. Restarting does not refund it.`);
+  const closureNotice = !ciView?.closureError ? null : Number.isFinite(closureDeadline)
+    ? `Quota charge held; uncertainty window until ${new Date(closureDeadline).toISOString()}. Restarting does not refund it.`
+    : 'Closure hold resolved. Press l to retry or Enter to open GitHub.';
+  const ciLines = ciView ? ciEvidenceLines(closureNotice && closureDeadline === null
+    ? {...ciView, message: null} : ciView) : [];
+  if (closureNotice) ciLines.unshift(closureNotice);
+  const ciPanel = ciView?.semantic || ciView?.ciRange ? ciSemanticPanel(ciView, {cols, rows, closureNotice}) : null;
   if(ciView){
     presentation.showTable=false;
     presentation.title='CI evidence';
@@ -21781,17 +21956,17 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
     presentation.notes.push(featureNotice);
   }
   const panelLines = attentionView ? attentionPanel(attentionView,{cols,rows}).lines : presentation.showTable ? [] : ciView
-    ? ciView.semantic || ciView.ciRange ? ciSemanticPanel(ciView,{cols,rows}).lines
+    ? ciPanel ? ciPanel.lines
       : ['CI evidence',...ciLines].flatMap(line=>wrapPanelText(line,Math.max(1,cols-5))).slice(0,Math.max(1,rows-6))
     : contextualPanelLayout(presentation, { cols, rows });
 
   // One snapshot per render feeds the notification history; diffing it in an
   // effect avoids instrumenting every error, recovery and Security-note writer.
-  const notificationDisconnected = statusDisconnected ? runtime.connect === null ? "identity-unavailable"
-    : activeGovernorDecision?.reason === "app-auth" ? "app-auth" : "disconnected" : null;
+  const notificationDisconnected = loginHold?.reason ?? (statusDisconnected ? runtime.connect === null ? "identity-unavailable"
+    : activeGovernorDecision?.reason === "app-auth" ? "app-auth" : "disconnected" : null);
   notificationSnapshotRef.current = {
     // Everything the snapshot is built from, compared by identity before diffing.
-    inputs: [errors, acquisitionFailures, governorDecisions, recoveryCauses, securityNotes, failureContext,
+    inputs: [errors, acquisitionFailures, governorDecisions, recoveryCauses, securityNotes, failureContext, loginHold,
       notificationDisconnected, ...TABS.map(({ key }) => lastOkRef.current[key] ?? null)],
     tabs: Object.fromEntries(TABS.map(({ key }) => {
       const decision = governorDecisions[key];
@@ -21829,6 +22004,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   if (notificationsOpen) {
     // Open waits show when they retry next, from the live cause or hold.
     const liveRetry = {};
+    if (loginHold?.retryAt) liveRetry[loginHold.reason] = loginHold.retryAt;
     for (const cause of Object.values(recoveryCauses)) {
       if (cause?.code && Number.isFinite(cause.retryAt)) liveRetry[cause.code] = cause.retryAt;
     }
@@ -21837,8 +22013,8 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
       if (decision?.reason && Number.isFinite(retryAt)) liveRetry[decision.reason] ??= retryAt;
     }
     notificationView = notificationViewLines({
-      entries: notificationLogRef.current.list(), statusLine: notificationStatusLine, nowMs: now.getTime(),
-      capacity: panelRows, offset: notificationsOffset, liveRetry,
+      entries: notificationLogRef.current.list(), statusLine: notificationStatusLine, nowMs: presentationNow,
+      capacity: panelRows, width: cols - 5, offset: notificationsOffset, liveRetry,
     });
   }
   notificationPageRef.current = { pageRows: notificationView?.pageRows ?? 1,
@@ -22247,6 +22423,30 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
   const [openRequests] = useState(() => createOpenRequestRegistry());
   useEffect(() => () => openRequests.abortAll(), [openRequests]);
 
+  const ciPage = ciView && (ciView.jobs?.[ciView.jobIndex ?? 0]?.url ?? ciView.run?.url ??
+    rowBrowserUrl("actions", ciView.selected));
+  const ciOpenKey = ciPage && `ci:${ciView.identity?.generation ?? "selected"}:${ciPage}`;
+  useEffect(() => () => { if (ciOpenKey) openRequests.abort(ciOpenKey); }, [ciOpenKey, openRequests]);
+
+  function openCiPage() {
+    const current = featureRef.current;
+    if (current !== ciView || projectCiView(current, ciContextRef.current()) !== current) return;
+    // Scrolling can replace the view while the same job is still open.
+    const notice = (openNotice) => setFeature(view => {
+      if (view?.mode !== "ci" || view.identity !== current.identity || view.selected !== current.selected ||
+          view.run !== current.run || view.jobIndex !== current.jobIndex || view.openNotice === openNotice) return view;
+      return { ...view, openNotice };
+    });
+    if (!ciPage) {
+      notice("No page available. Esc returns to Actions.");
+      return;
+    }
+    openRequests.start(ciOpenKey, ({ signal }) => openInBrowser("actions", { url: ciPage }, signal))
+      ?.then(() => notice(null), error => {
+        if (error?.name !== "AbortError") notice("Could not open GitHub. Enter retries.");
+      });
+  }
+
   function openActionsPage() {
     const target = dashboardTarget();
     const url = actionsPageUrl(target);
@@ -22490,7 +22690,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
       } else if(featureRef.current?.mode==='attention'&&input==='/'){
         return;
       } else if(featureRef.current?.mode==='ci' && featureRef.current.semantic?.consent && key.return){
-        startCiJevRef.current(true);
+        if (ciPanel?.capacity > 0) startCiJevRef.current(true);
       } else if(featureRef.current?.mode==='ci' && input==='J'){
         startCiJevRef.current(false);
       } else if(featureRef.current?.mode==='ci' && input==='e'){
@@ -22507,16 +22707,14 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         if(!featureRef.current.jobs?.length)return;
         ciControllerRef.current?.abort();attentionControllerRef.current?.abort();jevOperationRef.current=null;runtimeJevSession?.clear();
         const direction=key.downArrow || input==='j'?1:-1;
-        setFeature(current=>({...current,jobIndex:Math.max(0,Math.min((current.jobs?.length??1)-1,(current.jobIndex??0)+direction)),log:null,prepared:null,semantic:null,range:null,ciRange:null,logOffset:0,busy:false,logBusy:false,message:null}));
+        setFeature(current=>({...current,openNotice:null,jobIndex:Math.max(0,Math.min((current.jobs?.length??1)-1,(current.jobIndex??0)+direction)),log:null,prepared:null,semantic:null,range:null,ciRange:null,logOffset:0,busy:false,logBusy:false,message:null}));
       } else if (featureRef.current?.mode==='ci' && (key.pageDown || key.pageUp)) {
-        if(featureRef.current.semantic){
-          const panel=ciSemanticPanel(featureRef.current,{cols,rows});
-          setFeature(current=>({...current,semantic:{...current.semantic,offset:Math.max(0,panel.offset+(key.pageDown?panel.capacity:-panel.capacity))}}));
+        if (ciPanel && featureRef.current.semantic) {
+          const {offset, capacity} = ciPanel;
+          setFeature(current=>({...current,semantic:{...current.semantic,offset:Math.max(0,offset+(key.pageDown?capacity:-capacity))}}));
         }else setFeature(current=>({...current,logOffset:Math.max(0,Math.min(Math.max(0,(current.log?.lines.length??1)-1),(current.logOffset??0)+(key.pageDown?8:-8)))}));
       } else if (featureRef.current?.mode==='ci' && key.return) {
-        const current=featureRef.current;
-        const url=current.jobs?.[current.jobIndex??0]?.url ?? current.run?.url ?? current.selected?.url;
-        if(url)void openInBrowser('actions',{url});
+        openCiPage();
       } else if (featureRef.current?.mode==='ci' && input==='l') {
         void ciEvidenceRef.current?.('log');
       } else if (input==='d' && TABS[activeIndexRef.current].key==='actions') {
@@ -22576,7 +22774,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         const request = manualRefreshRequest(refreshIntent(input));
         // The explicit retry a paused transport waits for. A collector client has
         // no local coordinator; its collector resumes on the refresh it receives.
-        if (request) retryPausedTransport(runtimeIdentityCoordinator);
+        if (request) retryPausedTransport(runtimeIdentityCoordinator, { manual: inOrdinaryTab() });
         if (request) fetchTabRef.current?.(TABS[activeIndexRef.current].key, request);
       } else if (input.length === 1 && input >= "1" && input <= String(TABS.length + 1)) {
         selectPosition(Number(input) - 1);
@@ -22750,6 +22948,13 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
     }
 
     function pauseCoordination(key, reason, diagnosticHold = null, acquisitionFailure = false, retryAt = null) {
+      if (!scope && !acquisitionFailure && scopeFailure && scopeFailure.reason === reason) {
+        if (reason === "identity-unavailable") return; // Warm preflight made no request.
+        const hold = { mode: "paused", reason, coordinationError: true, retryAt,
+          cause: RECOVERY_COPY[reason]?.[2] };
+        setLoginHold((previous) => sameVisibleGovernorDecision(previous, hold) ? previous : hold);
+        return;
+      }
       recordRuntimeRecovery(key, acquisitionFailure && reason === "busy" ? "acquisition-busy" : reason,
         { retryAt });
       if (acquisitionFailure) setAcquisitionFailures((current) => current[key] === reason
@@ -23479,12 +23684,18 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         pages: pageStateRef.current[key]?.pages ?? 1,
       });
       let collectorReady = false;
+      const refused = new Set();
       setGovernorDecisions(Object.fromEntries(TAB_KEYS.map((key) => [key, { disconnected: true }])));
       if (!repository || !host) {
         fetchTabRef.current = null;
         return () => { cancelled = true; controller.abort(); };
       }
       const clientOptions = {
+        onTeardown() {
+          if (cancelled || !refused.size) return;
+          refused.clear();
+          if (!collectorReady) setGovernorDecisions(Object.fromEntries(TAB_KEYS.map((key) => [key, { disconnected: true }])));
+        },
         onReady(ready) {
           if (cancelled) return;
           collectorReady = ready;
@@ -23494,7 +23705,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
             collectorLostRef.current = true;
           }
           setGovernorDecisions(Object.fromEntries(TAB_KEYS.map((key) => [key,
-            collectorDisplayDecision({ connected: ready, hasSnapshot: receivedSnapshots.has(key) })])));
+            collectorDisplayDecision({ connected: ready, hasSnapshot: receivedSnapshots.has(key), refused: refused.has(key) })])));
         },
       };
       const client = runtime.connect === "local"
@@ -23514,7 +23725,14 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
           const demand = collectorDemand(key);
           const subscribed = client.subscribe({ host, repo: repository, resource: key, demand,
             sourceCheckpoint: cachedEntry?.tabs[key]?.source ?? null,
+            onError: (code) => {
+              if (cancelled || code !== "target-not-allowed" || refused.has(key)) return;
+              refused.add(key);
+              confirmTab(key, false);
+              setGovernorDecisions((current) => ({ ...current, [key]: collectorDisplayDecision({ refused: true }) }));
+            },
             onSnapshot: (snapshot, receipt) => {
+              refused.delete(key);
               receivedSnapshots.add(key);
               const sourceAdvanced = collectorSourceAdvanced(
                 collectorSourceSuccessRef.current[key], snapshot.lastSuccessAt);
@@ -23540,7 +23758,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
               if (hold) confirmTab(key, false);
               setGovernorDecisions((current) => ({ ...current, [key]:
                 collectorDisplayDecision({ connected: collectorReady,
-                  hasSnapshot: receivedSnapshots.has(key), hold }) }));
+                  hasSnapshot: receivedSnapshots.has(key), hold, refused: refused.has(key) }) }));
             },
           });
           if (subscribed.ok) handles.set(key, subscribed.value);
@@ -23973,6 +24191,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         }
         return null;
       }
+      if (scope === null) setLoginHold(null);
       const migrating = scope !== null && (scope.hash !== nextHash || scope.accessKey !== current.accessKey);
       if (scope?.hash === nextHash && scope.accessKey === current.accessKey && registeredScopeHash === nextHash) {
         if (!maintain) return scope;
@@ -24525,7 +24744,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
         dataRef.current.actions?.some(row=>row.databaseId===selectedRun.databaseId && ciSourceDigest(row)===sourceDigest) &&
         actionsPageUrl(target)===actionsPageUrl() && !remoteSetupRef.current;
       setFeature({...(action==='log'?previous:{}),mode:'ci',tab:'actions',selection:previous?.mode==='ci'?previous.selection:navRef.current.key,
-        selected:selectedRun,identity,busy:true,logBusy:action==='log',closureError:false,message:null,log:action==='log'?null:undefined,prepared:null,semantic:null,range:null,ciRange:null});
+        selected:selectedRun,identity,openNotice:null,busy:true,logBusy:action==='log',closureError:false,message:null,log:action==='log'?null:undefined,prepared:null,semantic:null,range:null,ciRange:null});
       try{
         if(action==='log'){
           const admitted=await runAdmittedOperation({scope:capturedScope,leaseId,operation:'detail:actions-job-log',priority:'manual',signal,waitMs:GOVERNOR_ADMISSION_WAIT_MS,
@@ -24541,6 +24760,9 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
           if(current())setFeature(value=>({...value,...evidence,jobIndex:0,busy:false,logBusy:false}));
         }
       }catch(error){if(current()){
+        // Re-read the hold once the delayed socket close has settled, even
+        // when this pane otherwise has no reason to repaint for a minute.
+        void nativeCiPendingClosure.get(error)?.then(() => { if (current()) setNow(new Date()); });
         ciClosureRecoveryRef.current=error.closureRecovery?()=>ciClosureRecoveryAt(capturedScope,error.closureRecovery,Date.now()):null;
         setFeature(value=>({...value,busy:false,logBusy:false,closureError:error.code==='closure',message:ciFailureMessage(error)}));
       }}
@@ -24644,6 +24866,7 @@ function App({ onCreateRemote = () => {}, terminalReports } = {}) {
       // batch settles. The in-flight guard still coalesces work that overlaps.
       replaceActivePoll(kind, requestedAt);
       const currentScope = ensureScope(requestedAt);
+      if (!currentScope && kind === "manual") armWake("control", requestedAt + 1, controlWake);
       if (currentScope) {
         heartbeatLease(currentScope, leaseId, tabRequestCost(key), requestedAt, key);
         if (kind === "tab-switch") {
@@ -25991,7 +26214,7 @@ export {
   actionsWorkflowsArgs,
   actionsSetupArgs,
   parseActionsSetup,
-  ciClosureRecoveryAt, loadCiEvidence, ciEvidenceLines, ciFailureMessage, parseCiRun, parseCiJobs, ciFailedJob, ciRunArgs, ciJobsArgs, ciProxyApplies, requestGitHubJobLog, CI_ERRORS, CI_LOG_BYTES, CI_METADATA_BYTES,
+  ciClosureRecoveryAt, loadCiEvidence, ciEvidenceLines, ciSemanticPanel, ciFailureMessage, parseCiRun, parseCiJobs, ciFailedJob, ciRunArgs, ciJobsArgs, ciProxyApplies, requestGitHubJobLog, CI_ERRORS, CI_LOG_BYTES, CI_METADATA_BYTES,
   actionsSetupFresh,
   actionsSetupRetryAt,
   actionsPageUrl,
