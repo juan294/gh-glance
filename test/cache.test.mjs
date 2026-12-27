@@ -515,9 +515,12 @@ test("a stale directory at the lock path cannot hang a real save", () => {
     fs.utimesSync(lock, new Date(0), new Date(Date.now() - 60_000));
     const child = spawnSync(process.execPath, ["--input-type=module", "-e",
       `import { saveDashboardCache } from "${new URL("../index.mjs", import.meta.url).href}";
+      const started = performance.now();
       const result = saveDashboardCache(process.argv[1], {});
+      if (performance.now() - started > 1500) process.exitCode = 2;
       if (result.ok || result.busy || !result.error) process.exitCode = 1;`, path],
-    { timeout: 1500, killSignal: "SIGKILL", encoding: "utf8" });
+    // Ends a hang only. A busy computer can need more than a second to start Node.
+    { timeout: 20_000, killSignal: "SIGKILL", encoding: "utf8" });
     assert.ifError(child.error);
     assert.equal(child.status, 0, child.stderr);
     assert.equal(statSync(lock).isDirectory(), true);
@@ -684,6 +687,19 @@ for (const [name, bytes] of [["an empty file", ""], ["damaged JSON", "{not json"
     });
   });
 }
+
+test("a file that is damaged while a pane runs gets back the rows that the pane saved before", () => {
+  withTemporaryRoot((root) => {
+    const path = cachePath(root);
+    const base = { ...cacheFor("one"), ...cacheFor("two") };
+    const persisted = saveDashboardCache(path, base).persisted;
+    writeFileSync(path, "{");
+    const result = saveDashboardCache(path, { ...persisted, ...cacheFor("three") }, { normalized: true, base: persisted });
+    const expected = { ...base, ...cacheFor("three") };
+    assert.deepEqual(result.persisted, expected);
+    assert.deepEqual(loadDashboardCache(path, "").cache, expected);
+  });
+});
 
 for (const fault of ["readFileSync", "renameSync", "future version"]) {
   test(`a failed normalized save preserves the file and both refs after ${fault}`, (t) => {

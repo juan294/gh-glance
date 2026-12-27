@@ -1003,6 +1003,26 @@ test("another credential's active proof preserves the cold deadline and reason",
   }
 });
 
+test("a first login that another pane is checking is a wait, not a failed check", async (t) => {
+  const { pathOptions } = box(t);
+  let at = NOW, calls = 0, answer;
+  const asked = new Promise((resolve) => { answer = resolve; });
+  const pane = () => createIdentityCoordinator({ host: "github.com", pathOptions, env: { GH_TOKEN: "fixture" },
+    now: () => at, requestIdentity: () => { calls++; return asked; } });
+  const [first, second] = [pane(), pane()];
+  const pending = first.refresh();
+  while (calls === 0) await new Promise((resolve) => setImmediate(resolve));
+  at += 5_000;
+  const held = await second.refresh();
+  assert.deepEqual([held.reason, held.retryAt], ["identity-busy", at + 1000]);
+  answer({ status: 503 });
+  assert.equal((await pending).reason, "identity-check-wait");
+  // The request has ended without a login, so its deadline is real now.
+  const late = await second.refresh();
+  assert.deepEqual([late.reason, late.retryAt], ["identity-check-wait", NOW + 60_000]);
+  assert.equal(calls, 1);
+});
+
 test("a deferred 401 keeps its login remedy when the registry becomes writable", async (t) => {
   const { pathOptions } = box(t);
   let tick = 0;

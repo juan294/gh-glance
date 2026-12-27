@@ -1192,6 +1192,9 @@ function panes(t, { at = NOON, seed = null, reply = async () => "0.24.0" } = {})
     const self = { updates, state, place, helpers, view, paint, notice: () => updates.notice(), open: () => updates.isOpen(),
       text: () => plain(view()).join("\n"),
       async press(...inputs) {
+        // A person reads a menu that opened by itself before answering it.
+        if (updates.isOpen() && !self.answered) { paint(); clock.at += 500; }
+        self.answered = true;
         for (const input of inputs) {
           paint();
           const special = { enter: { return: true }, escape: { escape: true }, down: { downArrow: true }, up: { upArrow: true } }[input];
@@ -1471,6 +1474,44 @@ test("each answer is saved, closes the menu and keeps the footer", async (t) => 
     await flush();
     assert.equal(next.open(), false);
   }
+});
+
+test("a key meant for the tab does not answer a menu that just opened by itself", async (t) => {
+  const key = { enter: ["", { return: true }], down: ["", { downArrow: true }], escape: ["", { escape: true }], j: ["j", {}], l: ["L", {}] };
+  const start = async () => {
+    const box = panes(t);
+    const one = box.pane();
+    await flush();
+    assert.equal(one.open(), true);
+    return { box, one, send: async (name) => { assert.equal(one.updates.handleKey(...key[name]), true); await flush(); } };
+  };
+  const { box, one, send } = await start();
+  await box.advance(300); // The time counts from the first frame, not from the opening.
+  one.paint();
+  const before = one.text();
+  for (const wait of [0, 250, 249]) {
+    await box.advance(wait);
+    for (const name of ["j", "down", "l", "enter"]) await send(name);
+    one.updates.click("skip");
+    await flush();
+    one.paint();
+    assert.equal(one.text(), before, `${wait}`);
+  }
+  assert.deepEqual([one.helpers, answers(box.saved())], [[], [null, null]]);
+  await box.advance(1);
+  await send("enter");
+  assert.deepEqual(one.helpers, ["brew upgrade gh-glance"]);
+  const other = await start();
+  other.one.paint();
+  await other.send("escape");
+  assert.equal(other.one.open(), false, "Esc always leaves the menu");
+  const asked = await start();
+  asked.one.paint();
+  await asked.send("escape");
+  asked.one.updates.open();
+  asked.one.paint();
+  await asked.send("enter");
+  assert.deepEqual(asked.one.helpers, ["brew upgrade gh-glance"], "U was a request, so the panel answers at once");
 });
 
 test("a panel opened with U offers the same answers without the explanation, also after a skip", async (t) => {
@@ -2283,7 +2324,7 @@ test("a click on a choice saves exactly what its keys save", async (t) => {
       await flush();
       if (!one.open()) await one.press("U");
       one.paint();
-      if (clicked) { one.updates.click(id); await flush(); } else await one.press(...keys);
+      if (clicked) { await advance(500); one.updates.click(id); await flush(); } else await one.press(...keys);
       records.push([{ ...saved(), attempt: null }, one.helpers]);
       await advance(5_000);
       assert.equal(one.open(), false, `${id} closes the panel`);

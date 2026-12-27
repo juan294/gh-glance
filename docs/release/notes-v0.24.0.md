@@ -25,7 +25,7 @@ If you turned off or redirected the GitHub status check with `GH_GLANCE_GITHUB_S
 - The consent preview for the optional Jev interpretation of a CI log shows the complete request on narrow terminals.
 - gh-glance stays open when the browser cannot start from the CI details view.
 - A damaged lock file can no longer freeze gh-glance during a save.
-- A collector recovers when it cannot read a saved snapshot.
+- If a collector cannot read a saved snapshot, it releases its claim and tries again. It continues when the file is readable.
 
 ## Pasted text
 
@@ -45,11 +45,11 @@ Accepted at S4 (minor) on 27 December 2026.
 
 | ID | Limitation and reason for acceptance |
 | --- | --- |
-| U1 | If a terminal sends the first byte of a paste more than 20 ms before the rest, gh-glance reads it as `Esc`. The byte is the same as the key. |
+| U1 | If a terminal sends the first byte of a paste more than 20 ms before the rest, gh-glance reads it as `Esc`. On a data tab this closes gh-glance, and the shell can receive the rest of the paste. The byte is the same as the key. Before 0.24.0, every paste into a data tab was read as keys. |
 | U2 | A paste that never ends blocks all keys, including `Ctrl+C`. Only a terminal that breaks the paste protocol can cause this. |
 | U3 | With the optional `GH_GLANCE_UPDATE_MOUSE=1`, text selection needs the bypass modifier of the terminal while the notice or the panel is visible, and the wheel does not move the list. Selection was not tested in a real terminal application. |
-| U4 | If a pane closes during the first update check of a day, automatic checks wait until the next day. `U` still works. |
-| U5 | The protection against a held key covers only repeats that follow each other within one second. |
-| C1 | A collector does not read an unchanged snapshot again. Damage to a file that it has already read can stay unnoticed until the next real read or `gh-glance --doctor`. |
+| U4 | If the first update check of a day fails, or its pane closes during the check, automatic checks wait until the next day. `U` still works. |
+| U5 | The protection against a held key covers only a first repeat within one second and later repeats within 250 ms. |
+| C1 | A collector does not read an unchanged snapshot again. Damage to a file that it has already read can stay unnoticed until the next real read or `gh-glance --doctor`. A damaged file is not replaced automatically. |
 
 The S4 limitations accepted for [0.22.0](https://github.com/juan294/gh-glance/blob/v0.22.0/docs/release/notes-v0.22.0.md#known-limitations) and [0.23.0](https://github.com/juan294/gh-glance/blob/v0.23.0/docs/release/notes-v0.23.0.md#known-limitations) still apply.

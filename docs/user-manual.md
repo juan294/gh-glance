@@ -316,7 +316,7 @@ stdout isn't a terminal rather than streaming redraw frames into a pipe.
 Once a day, one pane asks `https://registry.npmjs.org/gh-glance/latest` for the latest published version, and all your panes on this computer share the answer. gh-glance never installs anything. When a newer version is published:
 
 - The footer shows `U Update available` and the version you are **running**. A narrow pane shows `U Update` or `U new`. The notice gives way to the status and to the keys you need.
-- A pane that you just started can open the Updates panel by itself. This happens at most once a day for all panes together, only within eight seconds after the start, only when the first list has loaded, and never after you pressed a key. gh-glance spreads the first requests of its panes over up to five seconds, so the panel can take some seconds to appear. If the first list loads later than that, the pane shows only the notice, and the chance stays open for the next pane that you start.
+- A pane that you just started can open the Updates panel by itself. This happens at most once a day for all panes together, only within eight seconds after the start, only when the first list has loaded, and never after you pressed a key. gh-glance spreads the first requests of its panes over up to five seconds, so the panel can take some seconds to appear. For the first half second it ignores every key except `Esc`, `q` and `Ctrl+C`, so a key that you meant for the list does not answer it. If the first list loads later than that, the pane shows only the notice, and the chance stays open for the next pane that you start.
 
 Press `U` on Actions, Issues, Pull requests or Security to open the Updates panel at any time. It shows the published version beside the one you are running. Without a result of today it asks npm first.
 
@@ -781,8 +781,8 @@ Only successfully parsed, non-blind observations replace saved rows. A failed
 request can add a live error or `?` marker, but it cannot turn known Security
 alerts or other last-known-good rows into an empty result. Missing, corrupt,
 unknown-version, or unwritable cache state is ignored rather than blocking the
-dashboard. The next save replaces a damaged file or one in an older format. It
-leaves a file that could not be read, or that a newer gh-glance wrote, as it is.
+dashboard. The next save replaces a damaged file or one in an older format,
+and keeps the rows that the pane had already saved. It leaves a file that could not be read, or that a newer gh-glance wrote, as it is.
 On POSIX systems, gh-glance restricts its config directory to `0700`
 and the cache file to `0600`. The file contains repository data, including
 titles, authors, branches, and Security findings, but never GitHub credentials.

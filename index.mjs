@@ -4076,7 +4076,10 @@ function claimIdentityBootstrap(root, { credentialKey, host, resource = "core", 
     transport.permits = transport.permits.filter((permit) => !staleHttpPermit(permit, now, kill));
     const { attempts, own, retryAt } = bootstrapWindow(state, { host, credentialKey, resource }, now);
     if (transport.throttle.paused) return { ok: false, reason: "throttle-paused", retryAt: retryAt > now ? retryAt : null };
-    if (retryAt > now) return { ok: false, reason: "identity-backoff", retryAt };
+    // While another pane asks for this login, its retry time is only a reserve.
+    const asking = attempts.some((attempt) => attempt.credentialKey === credentialKey && attempt.resource === resource &&
+      transport.permits.some((permit) => permit.kind === "bootstrap" && permit.nonce === attempt.nonce));
+    if (retryAt > now && !asking) return { ok: false, reason: "identity-backoff", retryAt };
     if (transport.permits.some((permit) => permit.kind !== "legacy") || transport.waiters.length) return { ok: false, reason: "identity-busy", retryAt: now + 1000 };
     if (attempts.length >= IDENTITY_MAX_ATTEMPTS) return { ok: false, reason: "identity-capacity" };
     const id = governorId();
@@ -14946,7 +14949,7 @@ function saveDashboardCache(path, cache, { normalized = false, base = null } = {
         if (normalized && disk?.error && !disk.disposable) return { ok: false, error: disk.error };
         const merged = base === null
           ? cache
-          : limitDashboardCache(mergeDashboardCacheSnapshots(base, disk.cache, cache, { normalized }));
+          : limitDashboardCache(mergeDashboardCacheSnapshots(base, disk.disposable ? base : disk.cache, cache, { normalized }));
         dashboardCacheTempSequence += 1;
         tempPath = `${path}.${process.pid}.${Date.now()}.${dashboardCacheTempSequence}.tmp`;
         writeFileSync(tempPath, serializeDashboardCache(merged, { normalized }), {
@@ -18521,6 +18524,8 @@ const UPDATE_COPIED_MS = 1_500;
 // Both are longer than the common desktop defaults.
 const UPDATE_KEY_HOLD_MS = 1_000;
 const UPDATE_KEY_REPEAT_MS = 250;
+// A key on its way to the tab must not answer a menu that opens by itself.
+const UPDATE_MENU_QUIET_MS = 500;
 const UPDATE_ENV = "GH_GLANCE_UPDATES";
 const UPDATE_POLICIES = ["prompt", "notify", "manual", "off"];
 // The body of a 24x10 pane: the smallest panel that can page its text and still
@@ -19290,6 +19295,8 @@ function createUpdateController({ target, status = () => ({ ready: false, fault:
     changed();
   }
 
+  const unread = () => monotonic() < (panel.quietUntil ?? 0);
+
   function say(notice) {
     panel.notice = notice;
     panel.page = 0;
@@ -19461,7 +19468,7 @@ function createUpdateController({ target, status = () => ({ ready: false, fault:
         leave();
         return true;
       }
-      if (!painted || panel.copied) return true;
+      if (!painted || panel.copied || unread()) return true;
       const step = key.downArrow || input === "j" ? 1 : key.upArrow || input === "k" ? -1 : 0;
       const turn = key.pageDown ? 1 : key.pageUp ? -1 : 0;
       if (step !== 0) {
@@ -19486,7 +19493,7 @@ function createUpdateController({ target, status = () => ({ ready: false, fault:
     // A click on a visible action does what its key does, and leaves a choice
     // selected, so that Enter repeats it after a failure.
     click(id) {
-      if (!panel || panel.saving || panel.copied || !offered(id)) return;
+      if (!panel || panel.saving || panel.copied || unread() || !offered(id)) return;
       if (!panel.busy && painted.choices.some((choice) => choice.id === id)) panel.choice = id;
       act(id);
     },
@@ -19517,6 +19524,7 @@ function createUpdateController({ target, status = () => ({ ready: false, fault:
     // the user can see that action.
     paint() {
       painted = drawn;
+      if (painted && panel?.automatic) panel.quietUntil ??= monotonic() + UPDATE_MENU_QUIET_MS;
     },
     dispose() {
       disposed = true;

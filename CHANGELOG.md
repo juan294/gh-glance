@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- gh-glance tells you when a newer version is published. Once a day, one pane asks npm for the latest version and all panes on the computer share the answer. The footer then shows `U Update available` beside the version you run. A new pane that you have not touched can open the Updates panel by itself, at most once a day.
+- gh-glance tells you when a newer version is published. Once a day, one pane asks npm for the latest version and all panes on the computer share the answer. The footer then shows `U Update available` beside the version you run. A new pane that you have not touched can open the Updates panel by itself, at most once a day. For its first half second, that panel ignores every key except `Esc`, `q` and `Ctrl+C`.
 - `U` opens the Updates panel from a data tab. It shows the published version beside the running one and offers the matching upgrade command to copy: Homebrew, a global npm install, or a link to the installation guide when the installer cannot be confirmed. gh-glance never runs the command. `Remind me tomorrow` and `Skip this version` apply to all panes.
 - `GH_GLANCE_UPDATES` selects `prompt` (default), `notify` (footer only), `manual` (only when you press `U`) or `off`. The check needs an interactive terminal on macOS or Linux and a `github.com` target, and it uses no GitHub quota. If you turned off or redirected the GitHub status check with `GH_GLANCE_GITHUB_STATUS`, the default is `manual`.
 - `GH_GLANCE_UPDATE_MOUSE=1` lets you click the update notice, and the links and choices in the Updates panel. It is off by default, because your terminal then needs its bypass modifier to select text while one of them is visible.
@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If the browser cannot start from the CI details view, gh-glance stays open and you can try again. Before, it closed.
 - A damaged lock file can no longer freeze gh-glance while it saves column widths or rows. A save stops waiting after 250 ms, and a later save tries again.
 - gh-glance no longer replaces a saved-rows file that it could not read or that a newer version wrote. A damaged file, or one from version 0.11.2 or older, is still replaced.
-- If a collector cannot read a saved snapshot, it releases its claim, keeps the rate-limit hold and tries again. Before, the claim could stay until the collector stopped.
+- If a collector cannot read a saved snapshot, it releases its claim, keeps the rate-limit hold and tries again. It continues when the file is readable. Before, the claim could stay until the collector stopped.
 
 ## [0.23.0] - 2026-12-21
 
