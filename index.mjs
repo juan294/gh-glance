@@ -14896,14 +14896,16 @@ function decodeDashboardCache(raw) {
   try {
     document = JSON.parse(raw);
   } catch (error) {
-    return { cache: {}, error };
+    return { cache: {}, error, disposable: true };
   }
   if (
     !isRecord(document) ||
     document.version !== DASHBOARD_CACHE_VERSION ||
     !isRecord(document.targets)
   ) {
-    return { cache: {}, error: new Error("Unsupported dashboard cache document") };
+    // A newer gh-glance can still read its own format. Damage and older formats hold nothing to keep.
+    return { cache: {}, error: new Error("Unsupported dashboard cache document"),
+      disposable: !(document?.version > DASHBOARD_CACHE_VERSION) };
   }
   return { cache: normalizeDashboardCache(document.targets), error: null };
 }
@@ -14927,6 +14929,7 @@ function loadDashboardCache(path, target) {
     cache: decoded.cache,
     entry: pick(decoded.cache, target, null),
     error: decoded.error,
+    disposable: decoded.disposable,
   };
 }
 
@@ -14939,8 +14942,8 @@ function saveDashboardCache(path, cache, { normalized = false, base = null } = {
       let tempPath = null;
       try {
         const disk = base === null ? null : loadDashboardCache(path, "");
-        // An unreadable snapshot is not an empty store. Keep the prior base for retry.
-        if (normalized && disk?.error) return { ok: false, error: disk.error };
+        // A failed read is not an empty store. Keep the prior base for retry.
+        if (normalized && disk?.error && !disk.disposable) return { ok: false, error: disk.error };
         const merged = base === null
           ? cache
           : limitDashboardCache(mergeDashboardCacheSnapshots(base, disk.cache, cache, { normalized }));

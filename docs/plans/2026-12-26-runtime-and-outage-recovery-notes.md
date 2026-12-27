@@ -156,3 +156,7 @@ Private files `c1a.mjs` (SHA-256 `cbf9d1700fc129e9595e9e01224faaf07b58e1ec7a7839
 ## Local integration handoff
 
 The four approved phases are complete on the task branch. The phase 4 candidate includes local `develop` at `f1ca3820c471d5afd94750989659b06f7fc70009`, also the fetched integration tip on 27 December. The merge must keep the tested tree. Find the phase commits with `git log --format="%h %s" -- docs/plans/2026-12-26-runtime-and-outage-recovery-notes.md`. The private evidence directory records exact commit IDs, the integration receipt and cleanup in `ownership`. Remove only the verified task worktree, local branch, temporary dependency links and npm test cache after checking the merged tree and consumers. Keep the primary checkout, private proof and test failure records. No task services are needed. No push, pull request, deployment or release is authorized.
+
+## Release follow-up, 27 December 2026
+
+The v0.24.0 release review found that the phase 3 rule for unreadable cache documents was too wide. A damaged, empty or older-format `dashboard-cache.json` blocked every later save without a message, while 0.23.0 replaced it. A save now keeps the file only after a failed read or when a newer version wrote it. Five cases in `test/cache.test.mjs` ("a normalized save replaces ...") failed before the repair and pass after it. The cases for a failed read, a failed rename and a future version are unchanged. `docs/user-manual.md` describes the rule.

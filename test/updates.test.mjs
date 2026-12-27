@@ -311,8 +311,9 @@ test("a helper receives the exact bytes and no credential, preload or shell sett
     { input: "brew upgrade gh-glance", env });
   assert.equal(readFileSync(join(root, "stdin"), "utf8"), "brew upgrade gh-glance");
   const names = readFileSync(join(root, "env"), "utf8").split("\n").filter(Boolean).map((line) => line.split("=")[0]);
-  // The shell adds these three itself.
-  assert.deepEqual(names.filter((name) => !["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"].includes(name)).sort(),
+  // The shell adds these itself. While coverage is measured, Node adds its own setting to every child.
+  const added = ["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING", ...(process.env.NODE_V8_COVERAGE ? ["NODE_V8_COVERAGE"] : [])];
+  assert.deepEqual(names.filter((name) => !added.includes(name)).sort(),
     ["DISPLAY", "HOME", "LANG", "PATH"]);
 });
 

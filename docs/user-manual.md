@@ -781,7 +781,9 @@ Only successfully parsed, non-blind observations replace saved rows. A failed
 request can add a live error or `?` marker, but it cannot turn known Security
 alerts or other last-known-good rows into an empty result. Missing, corrupt,
 unknown-version, or unwritable cache state is ignored rather than blocking the
-dashboard. On POSIX systems, gh-glance restricts its config directory to `0700`
+dashboard. The next save replaces a damaged file or one in an older format. It
+leaves a file that could not be read, or that a newer gh-glance wrote, as it is.
+On POSIX systems, gh-glance restricts its config directory to `0700`
 and the cache file to `0600`. The file contains repository data, including
 titles, authors, branches, and Security findings, but never GitHub credentials.
 Both persistence files use a bounded advisory lock before atomic replacement.

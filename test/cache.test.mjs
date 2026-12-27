@@ -666,6 +666,25 @@ test("normalized saves commit only valid bounded tabs and retain tie order", () 
   });
 });
 
+// Nothing in these files can be kept, and nobody would remove them by hand.
+for (const [name, bytes] of [["an empty file", ""], ["damaged JSON", "{not json"], ["a document without targets", '{"version":3}'],
+  ["no version", '{"targets":{}}'], ["an older format", '{"version":2,"targets":{"old":{}}}']]) {
+  test(`a normalized save replaces ${name} and keeps saving`, () => {
+    withTemporaryRoot((root) => {
+      const path = cachePath(root);
+      assert.equal(saveDashboardCache(path, {}).ok, true);
+      writeFileSync(path, bytes);
+      assert.notEqual(loadDashboardCache(path, "").error, null);
+      const first = saveDashboardCache(path, cacheFor("first"), { normalized: true, base: {} });
+      assert.equal(first.ok, true);
+      assert.deepEqual(loadDashboardCache(path, "").cache, cacheFor("first"));
+      const next = { ...first.persisted, ...cacheFor("second") };
+      assert.equal(saveDashboardCache(path, next, { normalized: true, base: first.persisted }).ok, true);
+      assert.deepEqual(loadDashboardCache(path, "").cache, { ...cacheFor("first"), ...cacheFor("second") });
+    });
+  });
+}
+
 for (const fault of ["readFileSync", "renameSync", "future version"]) {
   test(`a failed normalized save preserves the file and both refs after ${fault}`, (t) => {
     withTemporaryRoot((root) => {

@@ -113,6 +113,9 @@ const ESC = String.fromCharCode(27);
 const ENTER = "\\r";
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const raw = () => readFileSync(process.env.GH_GLANCE_CAPTURE_OUT, "utf8");
+// GNU script copies its command line, marker included, into the first line of
+// the capture. Only the marker with a number says that gh-glance has ended.
+const exited = () => /EXITCODE=\\d/.test(raw());
 const frame = () => parseCapture(raw(), dimensions).finalFrame.lines;
 const screen = () => frame().join("\\n");
 // The panel body as one line, so an assertion does not depend on wrapping.
@@ -1138,7 +1141,7 @@ test("press, q and release in one write quit and choose nothing", (t) => {
   const { result } = clicking(t, { policy: "prompt", configHome, program: `
 await settled(); send("U"); await until(panel); await pause(200);
 const at = place("Skip this version");
-mark("complete", "yes"); send(down(at) + "q" + up(at)); await until(() => raw().includes("EXITCODE="));
+mark("complete", "yes"); send(down(at) + "q" + up(at)); await until(exited);
 ` });
   assert.equal(savedState(configHome).skippedVersion, null);
   balanced(result, 1);
@@ -1185,7 +1188,7 @@ await settled(); assert.equal(modes(), "h");
     const { result } = clicking(t, { configHome: sharedConfig(t), exitCode,
       ...(afterExit ? { afterExit } : {}), program: `${visible}
 const { pid } = requests()[0];
-mark("complete", "yes"); ${leave} await until(() => raw().includes("EXITCODE="));
+mark("complete", "yes"); ${leave} await until(exited);
 ` });
     balanced(result, 1);
     assert.equal(result.altExit, 1, name);
@@ -1203,7 +1206,7 @@ mark("state.json", { ...JSON.parse(readFileSync(root + "/state.json", "utf8")),
 send("r"); await until(() => /No GitHub remote found/.test(screen()), 40000); await pause(200);
 assert.equal(modes(), "hl");
 send(ENTER); await until(() => existsSync("${started}")); await pause(200);
-send("confirm\\n"); await until(() => raw().includes("accepted confirm") && raw().includes("EXITCODE="));
+send("confirm\\n"); await until(() => raw().includes("accepted confirm") && exited());
 ` });
   balanced(result, 1);
   assert.deepEqual(result.fixtureCalls.filter((call) => call.startsWith("repo create")), ["repo create"]);

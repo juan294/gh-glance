@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-27
+
 ### Added
 
 - gh-glance tells you when a newer version is published. Once a day, one pane asks npm for the latest version and all panes on the computer share the answer. The footer then shows `U Update available` beside the version you run. A new pane that you have not touched can open the Updates panel by itself, at most once a day.
@@ -17,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - On a terminal with bracketed paste, text pasted into Actions, Issues, Pull requests or Security no longer acts as keys. Before, a pasted `q` there quit the dashboard. The Focus and line-range editors still accept pasted text. Other views, for example help and Events, still read a paste as keys.
+- Saving the last-known-good rows takes less time when many repositories are saved. In a local test with 32 repositories, the median save went from 9.5 ms to 5.2 ms. Collector panes no longer read an unchanged snapshot again between two updates.
+
+### Fixed
+
+- A first login that GitHub's rate limits paused can continue. After the wait, press `r` or `R` once on a data tab. Before, the pane stayed paused after that key and after a restart. If the login check fails for another reason, the pane shows `Login check unavailable`, tries again by itself, and Events shows the earliest retry. `GitHub login unavailable` now means that the credential is missing or rejected.
+- A collector that refuses a repository is no longer shown as a lost connection. The pane and Events show `Collector does not serve this repository`.
+- The consent preview for the optional Jev interpretation of a CI log shows the complete request. Before, a narrow terminal could omit text that would be sent.
+- If the browser cannot start from the CI details view, gh-glance stays open and you can try again. Before, it closed.
+- A damaged lock file can no longer freeze gh-glance while it saves column widths or rows. A save stops waiting after 250 ms, and a later save tries again.
+- gh-glance no longer replaces a saved-rows file that it could not read or that a newer version wrote. A damaged file, or one from version 0.11.2 or older, is still replaced.
+- If a collector cannot read a saved snapshot, it releases its claim, keeps the rate-limit hold and tries again. Before, the claim could stay until the collector stopped.
 
 ## [0.23.0] - 2026-12-21
 
@@ -1553,7 +1566,8 @@ engineering, security, QA and UX. What follows is what changed as a result.
 - The `main` field from `package.json`. It advertised the file as importable,
   but importing it took over the terminal or exited the host process.
 
-[Unreleased]: https://github.com/juan294/gh-glance/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/juan294/gh-glance/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/juan294/gh-glance/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/juan294/gh-glance/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/juan294/gh-glance/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/juan294/gh-glance/compare/v0.21.0...v0.22.0
