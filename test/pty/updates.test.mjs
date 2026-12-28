@@ -163,7 +163,8 @@ const menu = async () => { await until(panel); await pause(600); };
 try { ${program}
   mark("complete", "yes");
 } catch (error) { mark("driver-error", String(error?.stack ?? error)); }
-finally { send("\\u0003"); }
+// After the exit the terminal echoes input, and ^C would count as output of the pane.
+finally { if (!exited()) send("\\u0003"); }
 `);
   execFileSync(process.execPath, ["--check", driver]);
   const installed = install ? installation(root, install) : null;
@@ -496,6 +497,7 @@ const { pid } = requests()[0];
 const from = performance.now();
 send("q"); await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
 mark("elapsed", performance.now() - from);
+await until(exited);
 ` });
   assert.equal(shown(io, "registry-abort").length, 1);
   assert.ok(Number(read("elapsed")) < 2500, `quit took ${read("elapsed")} ms`);
