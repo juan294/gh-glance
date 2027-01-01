@@ -28,7 +28,7 @@
         },
         {
           "path": "package-lock.json",
-          "sha256": "02329ed2853790e4c96a3da7f7eb5e882ce1aa6686b66af4f9481add53e42ea0"
+          "sha256": "d81c953be51331d4f05e9aa65d557676fe1c685aaf375c34235bb32c030cc7cb"
         }
       ],
       "nativeNodeVersion": "22.22.2",
